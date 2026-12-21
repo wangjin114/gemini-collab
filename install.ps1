@@ -22,7 +22,7 @@ foreach ($rel in @("plugin.json", "README.md", "LICENSE")) {
   Copy-Item -Force (Join-Path $SourceDir $rel) (Join-Path $InstallDir $rel)
 }
 
-foreach ($sub in @("rules", "skills", "scripts", "server")) {
+foreach ($sub in @("assets", "rules", "skills", "scripts", "server")) {
   $srcSub = Join-Path $SourceDir $sub
   $dstSub = Join-Path $InstallDir $sub
   New-Item -ItemType Directory -Force -Path $dstSub | Out-Null

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="100%" stop-color="#132238"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.25"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% baked margin: outer frame sits inside 24..232 -->
+  <rect x="24" y="24" width="208" height="208" rx="44" fill="url(#bg)" stroke="url(#accent)" stroke-width="5"/>
+  <!-- Subtle bridge ring -->
+  <ellipse cx="128" cy="128" rx="68" ry="34" fill="none" stroke="url(#glow)" stroke-width="8"/>
+  <!-- Dual collaborating nodes: Left (Antigravity local executor) + Right (Gemini Web sparkle) -->
+  <rect x="58" y="98" width="48" height="60" rx="12" fill="#0F172A" stroke="#38BDF8" stroke-width="5"/>
+  <path d="M72 118 L82 128 L72 138 M86 138 L95 138" fill="none" stroke="#38BDF8" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Bidirectional bridge arrows -->
+  <path d="M114 118 H142 M135 111 L142 118 L135 125" fill="none" stroke="#22D3EE" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M142 138 H114 M121 131 L114 138 L121 145" fill="none" stroke="#34D399" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Four-point star (Gemini Web) -->
+  <path d="M174 96 C176 116 184 124 202 128 C184 132 176 140 174 160 C172 140 164 132 146 128 C164 124 172 116 174 96 Z" fill="url(#accent)"/>
+</svg>

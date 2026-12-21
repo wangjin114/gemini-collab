@@ -2,6 +2,7 @@
   "name": "gemini-collab",
   "displayName": "Gemini Collab (Edge Pro)",
   "version": "3.0.0",
+  "logo": "assets/logo.svg",
   "author": "wangjin114",
   "repository": "https://github.com/wangjin114/gemini-collab",
   "description": "Antigravity + Gemini 网页版增强协作插件：基于隔离 Microsoft Edge 持久登录，提供异步后台任务池、多标签受控并发、session_key 自动续聊与历史会话检索，并原生支持本地图片/PDF/文件多模态直传、代码上下文自动打包脱敏、协作模板预设与卡顿自动降级自愈。",
