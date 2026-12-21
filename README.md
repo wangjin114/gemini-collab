@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases"><img src="https://img.shields.io/badge/v3.2.0-111827?style=flat-square&labelColor=090D16" alt="v3.2.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases"><img src="https://img.shields.io/badge/v3.3.0-111827?style=flat-square&labelColor=090D16" alt="v3.3.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
   <a href="#reference"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
@@ -69,7 +69,7 @@
 
 Requires **Windows 10/11**, **Node.js 20+**, and **Google Chrome** or **Microsoft Edge**.
 
-**1. Install or upgrade** *(preserves existing custom `mcp_config.json` overrides; pass `-Browser chrome` or `-Browser edge` to pin a browser)*
+**1. Install or upgrade** *(preserves existing custom `mcp_config.json` & `rules/AGENTS.local.md`; pass `-Browser chrome|edge` or `-CollabMode gemini-first|review-only|balanced` to customize)*
 
 ```powershell
 git clone https://github.com/wangjin114/gemini-collab.git
@@ -91,14 +91,25 @@ Run gemini_web_doctor to verify my Gemini Collab Chrome/Edge connection, login s
 
 <br />
 
-## Division of Labor
+## Division of Labor (Customizable)
 
-Bundled global rules ([`rules/AGENTS.md`](./rules/AGENTS.md)) and runbook ([`skills/gemini-collab/SKILL.md`](./skills/gemini-collab/SKILL.md)) keep responsibilities clean:
+Bundled default rules ([`rules/AGENTS.md`](./rules/AGENTS.md)) and runbook ([`skills/gemini-collab/SKILL.md`](./skills/gemini-collab/SKILL.md)) keep responsibilities clean out of the box—and you can tailor the split to match your own quota and workflow:
 
-| Role | What It Owns |
+| Role | Default Responsibilities |
 | :--- | :--- |
 | **Antigravity** | Requirement breakdown, quick 1–2 file edits, local file writes, builds, tests, Git operations, and final verification |
-| **Gemini Web** | Module & unit-test drafts (`context_files`), specs & docs, visual UI audits (`attachments`), independent `git_diff` & architecture reviews, and parallel side-tasks |
+| **Gemini Web** | Module & unit-test drafts (`context_files`), specs & docs, **image generation & editing (`generate_image`)**, visual UI audits (`attachments`), independent `git_diff` & architecture reviews, and parallel side-tasks |
+
+**Customize your own division of labor (preserved on upgrades):**
+
+- **Switch presets in one command** (`balanced` default · `gemini-first` to route every task & image generation to Gemini Web until quota runs out · `review-only` for audits & visuals only):
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\install.ps1 -CollabMode gemini-first
+  ```
+
+- **Write custom rules manually**: Copy a preset or write your own split into `~/.gemini/config/plugins/gemini-collab/rules/AGENTS.local.md` (template in [`templates/AGENTS.local.example.md`](./templates/AGENTS.local.example.md)). Upgrades default to `-CollabMode keep` and never overwrite it.
+- **Global or project-scoped overrides**: Add rules directly to `~/.gemini/GEMINI.md` (all projects) or a project's `AGENTS.md` / `.agents/rules/` (single repo).
 
 <br />
 
@@ -153,7 +164,7 @@ flowchart TB
 | `gemini_web_read_last` | Read the latest reply on the active tab | — |
 | `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key` |
 
-Built-in `preset` templates: `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `arch_critique`, `bug_diagnosis`, `multimodal_ui`.
+Built-in `preset` templates: `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `arch_critique`, `bug_diagnosis`, `multimodal_ui`, `generate_image`.
 
 </details>
 
@@ -165,7 +176,7 @@ Built-in `preset` templates: `draft_code`, `draft_tests`, `draft_docs`, `review_
 | Dimension | Manual Copy-Paste | Pay-As-You-Go API Key | Gemini Collab |
 | :--- | :--- | :--- | :--- |
 | **Quota Source** | Gemini Web subscription | Extra per-token billing | Separate Gemini Web quota |
-| **Windows Persistence** | Manual tab switching | Static API key | Native isolated Edge session |
+| **Windows Persistence** | Manual tab switching | Static API key | Native isolated Chrome / Edge session |
 | **Context &amp; Parallelism** | Blocks workflow | Manual prompt assembly | 3 async tabs + auto `git_diff` redaction |
 | **Multimodal Uploads** | Manual drag-and-drop | Custom upload code | Direct local `attachments` |
 
@@ -187,9 +198,9 @@ Built-in `preset` templates: `draft_code`, `draft_tests`, `draft_docs`, `review_
 
 - **Loopback Only &amp; Browser Verified**: Binds strictly to `127.0.0.1` and verifies `/json/version` belongs to Google Chrome or Microsoft Edge before connecting.
 - **Human-in-the-Loop Auth**: Pauses immediately with `LOGIN_REQUIRED` or `VERIFICATION_REQUIRED` when Google asks for login or verification—never attempts to bypass checks.
-- **Defense-in-Depth Redaction**: Resolves symlinks via `realpathSync`, blocks `.env`, `cookie.txt`, `oauth_creds.json`, `*.pem`, `*.key`, `.ssh`, `.aws`, `.kube`, `edge-gemini-profile`, skips binaries, and masks API keys, JWTs, Bearer tokens, DB URIs, and PEM private keys.
+- **Defense-in-Depth Redaction**: Resolves symlinks via `realpathSync`, blocks `.env`, `cookie.txt`, `oauth_creds.json`, `*.pem`, `*.key`, `.ssh`, `.aws`, `.kube`, `edge-gemini-profile`, `chrome-gemini-profile`, skips binaries, and masks API keys, JWTs, Bearer tokens, DB URIs, and PEM private keys.
 
-Uninstall cleanly (preserves your Edge login profile by default; pass `-RemoveProfile` to delete it too):
+Uninstall cleanly (preserves your Chrome/Edge login profile by default; pass `-RemoveProfile` to delete it too):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1

@@ -607,7 +607,7 @@ const COMMON_TASK_PROPERTIES = {
     type: "string",
     enum: PRESET_NAMES,
     description:
-      "Optional built-in collaboration template (`draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `arch_critique`, `bug_diagnosis`, `multimodal_ui`).",
+      "Optional built-in collaboration template (`draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `arch_critique`, `bug_diagnosis`, `multimodal_ui`, `generate_image`).",
   },
   context_files: {
     type: "array",
@@ -696,7 +696,7 @@ const COMMON_TASK_PROPERTIES = {
     type: "boolean",
     default: true,
     description:
-      "Auto-launch the dedicated isolated Edge window if not running.",
+      "Auto-launch the dedicated isolated Chrome or Edge window if not running.",
   },
   timeout_seconds: {
     type: "integer",
@@ -707,7 +707,7 @@ const COMMON_TASK_PROPERTIES = {
 };
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.2.0" },
+  { name: "gemini-edge-mcp", version: "3.3.0" },
   { capabilities: { tools: {} } }
 );
 

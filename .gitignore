@@ -7,4 +7,7 @@ server/node_modules/
 .DS_Store
 Thumbs.db
 edge-gemini-profile/
+chrome-gemini-profile/
 edge-gemini-sessions.json
+rules/AGENTS.local.md
+rules/AGENTS.local.md.bak

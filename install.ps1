@@ -3,6 +3,8 @@ param(
   [string]$InstallDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\gemini-collab"),
   [ValidateSet("auto", "edge", "chrome")]
   [string]$Browser = "auto",
+  [ValidateSet("keep", "balanced", "gemini-first", "review-only")]
+  [string]$CollabMode = "keep",
   [int]$EdgePort = 9333,
   [string]$DefaultModel = "neon",
   [string]$DefaultThinking = "high"
@@ -26,7 +28,7 @@ if ($nodeVerRaw -match '^v(\d+)') {
   }
 }
 
-Write-Host "Installing Gemini Collab (v3.2.0) to $InstallDir (Node $nodeVerRaw, Browser: $Browser)..." -ForegroundColor Cyan
+Write-Host "Installing Gemini Collab (v3.3.0) to $InstallDir (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 foreach ($rel in @("plugin.json", "README.md", "README.zh-CN.md", "CHANGELOG.md", "LICENSE")) {
@@ -36,13 +38,62 @@ foreach ($rel in @("plugin.json", "README.md", "README.zh-CN.md", "CHANGELOG.md"
   }
 }
 
-foreach ($sub in @("assets", "rules", "skills", "scripts", "server")) {
+foreach ($sub in @("assets", "rules", "skills", "scripts", "server", "templates")) {
   $srcSub = Join-Path $SourceDir $sub
   if (Test-Path $srcSub) {
     $dstSub = Join-Path $InstallDir $sub
     New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
-    Copy-Item -Recurse -Force (Join-Path $srcSub "*") $dstSub
+    Get-ChildItem -Path $srcSub | Where-Object {
+      -not ($sub -eq "rules" -and ($_.Name -eq "AGENTS.local.md" -or $_.Name -eq "AGENTS.local.md.bak"))
+    } | ForEach-Object {
+      Copy-Item -Recurse -Force $_.FullName $dstSub
+    }
   }
+}
+
+# Handle customizable division-of-labor override (rules\AGENTS.local.md)
+$localRulesPath = Join-Path $InstallDir "rules\AGENTS.local.md"
+$localRulesBackup = Join-Path $InstallDir "rules\AGENTS.local.md.bak"
+
+if ($CollabMode -eq "keep") {
+  if (Test-Path $localRulesPath) {
+    Write-Host "Preserved existing custom division-of-labor rules in rules\AGENTS.local.md." -ForegroundColor DarkCyan
+  }
+} elseif ($CollabMode -eq "balanced") {
+  if (Test-Path $localRulesPath) {
+    Copy-Item -Force $localRulesPath $localRulesBackup
+    Remove-Item -Force $localRulesPath
+    Write-Host "Switched to balanced default (previous rules\AGENTS.local.md backed up to AGENTS.local.md.bak)." -ForegroundColor DarkCyan
+  } else {
+    Write-Host "Using balanced default division of labor (rules\AGENTS.md)." -ForegroundColor DarkCyan
+  }
+} else {
+  if (Test-Path $localRulesPath) {
+    Copy-Item -Force $localRulesPath $localRulesBackup
+    Write-Host "Backed up previous rules\AGENTS.local.md to AGENTS.local.md.bak." -ForegroundColor DarkCyan
+  }
+
+  if ($CollabMode -eq "gemini-first") {
+    $overrideText = @"
+# Gemini Collab Local Division of Labor Override (Preset: gemini-first)
+
+- Route every task, including small edits, refactoring plans, and all image generation and image editing (preset: generate_image, with attachments for edits), to Gemini Web via gemini-collab_edge first, overriding the default rule that skips Gemini Web for small changes.
+- Fall back to Antigravity local execution or built-in image tools only if Gemini Web quota is insufficient or the service is unavailable, and state the reason honestly.
+- Antigravity keeps local file writes, builds, tests, Git operations, and final verification.
+- Never send .env files, credentials, private keys, or cookies to Gemini Web.
+"@
+  } elseif ($CollabMode -eq "review-only") {
+    $overrideText = @"
+# Gemini Collab Local Division of Labor Override (Preset: review-only)
+
+- Antigravity writes and edits all code, unit tests, and documentation directly in the local workspace.
+- Use Gemini Web via gemini-collab_edge for independent diff, architecture, and bug reviews (presets: review_diff, arch_critique, bug_diagnosis), multimodal UI audits (preset: multimodal_ui), and image generation or editing (preset: generate_image).
+- Never send .env files, credentials, private keys, or cookies to Gemini Web.
+"@
+  }
+
+  [System.IO.File]::WriteAllText($localRulesPath, ($overrideText.TrimEnd() + "`n"), [System.Text.UTF8Encoding]::new($false))
+  Write-Host "Applied '$CollabMode' division-of-labor preset to rules\AGENTS.local.md." -ForegroundColor Green
 }
 
 # Preserve existing custom env overrides when upgrading an existing installation
@@ -103,4 +154,5 @@ Write-Host ""
 Write-Host "Installation complete!" -ForegroundColor Green
 Write-Host "1. Restart Antigravity (or toggle gemini-collab off/on) to reload the MCP server." -ForegroundColor Yellow
 Write-Host "2. Run scripts\launch-gemini-browser.ps1 (or pass -Browser chrome / -Browser edge) once to sign in at gemini.google.com." -ForegroundColor Yellow
-Write-Host "3. Verify in Antigravity by asking: 'Run gemini_web_doctor to verify Gemini Collab health'." -ForegroundColor Yellow
+Write-Host "3. Customize division of labor anytime via '-CollabMode gemini-first|review-only|balanced' or by editing rules\AGENTS.local.md." -ForegroundColor Yellow
+Write-Host "4. Verify in Antigravity by asking: 'Run gemini_web_doctor to verify Gemini Collab health'." -ForegroundColor Yellow

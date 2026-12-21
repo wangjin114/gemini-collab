@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases"><img src="https://img.shields.io/badge/v3.2.0-111827?style=flat-square&labelColor=090D16" alt="v3.2.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases"><img src="https://img.shields.io/badge/v3.3.0-111827?style=flat-square&labelColor=090D16" alt="v3.3.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
@@ -69,7 +69,7 @@
 
 环境要求：**Windows 10/11**、**Node.js 20+** 与 **Google Chrome** 或 **Microsoft Edge**。
 
-**1. 一键安装或无损升级** *（重复运行自动保留已有自定义环境变量；可传 `-Browser chrome` 或 `-Browser edge` 固定浏览器）*
+**1. 一键安装或无损升级** *（自动保留已有自定义环境变量与本地分工规则；可传 `-Browser chrome|edge` 或 `-CollabMode gemini-first|review-only|balanced` 自由定制）*
 
 ```powershell
 git clone https://github.com/wangjin114/gemini-collab.git
@@ -91,14 +91,25 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugin
 
 <br />
 
-## 双端实质分工
+## 双端实质分工（支持用户自定义）
 
-内置全局规则 [`rules/AGENTS.md`](./rules/AGENTS.md) 与操作手册 [`skills/gemini-collab/SKILL.md`](./skills/gemini-collab/SKILL.md)：
+插件自带默认规则 [`rules/AGENTS.md`](./rules/AGENTS.md) 与操作手册 [`skills/gemini-collab/SKILL.md`](./skills/gemini-collab/SKILL.md)，开箱即用，同时允许按你的额度与习惯自由调整分工：
 
-| 角色 | 承担工作 |
+| 角色 | 默认承担工作 |
 | :--- | :--- |
 | **Antigravity** | 需求拆解、1–2 文件快速修改、全部本地落盘写入、构建测试、Git 管理与最终验收 |
-| **Gemini 网页版** | 基于 `context_files` 起草模块与单测、撰写方案与 README、截图多模态 UI 走查（`attachments`）、`git_diff` 与架构独立评审、异步支线并行处理 |
+| **Gemini 网页版** | 基于 `context_files` 起草模块与单测、撰写方案与 README、**图像生成与图像编辑（`generate_image`）**、截图多模态 UI 走查（`attachments`）、`git_diff` 与架构独立评审、异步支线并行处理 |
+
+**三种方式自由调整分工（插件升级不覆盖）：**
+
+- **一行命令切换内置分工预设**（`balanced` 均衡默认 · `gemini-first` 每次任务与全部生图优先交给 Gemini 网页版直到额度用尽 · `review-only` 仅用于独立审查与视觉生图）：
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\install.ps1 -CollabMode gemini-first
+  ```
+
+- **手动编写插件本地分工**：复制模板 [`templates/AGENTS.local.example.md`](./templates/AGENTS.local.example.md) 到 `~/.gemini/config/plugins/gemini-collab/rules/AGENTS.local.md` 并自由修改。后续升级默认 `-CollabMode keep`，不会覆盖你的本地规则。
+- **全局或单项目规则覆盖**：也可直接写入 `~/.gemini/GEMINI.md`（对所有项目生效）或仓库内的 `AGENTS.md` / `.agents/rules/`（仅对当前项目生效）。
 
 <br />
 
@@ -153,7 +164,7 @@ flowchart TB
 | `gemini_web_read_last` | 读取当前标签页最新一条回复 | — |
 | `gemini_web_new_chat` | 开启新对话并可选清空指定 `session_key` 绑定 | `session_key` |
 
-内置 `preset` 模板：`draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`arch_critique`、`bug_diagnosis`、`multimodal_ui`。
+内置 `preset` 模板：`draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`arch_critique`、`bug_diagnosis`、`multimodal_ui`、`generate_image`。
 
 </details>
 
@@ -165,7 +176,7 @@ flowchart TB
 | 对比维度 | 手动复制粘贴 | 按量付费 API Key | Gemini Collab |
 | :--- | :--- | :--- | :--- |
 | **额度来源** | 网页端订阅 | 额外按 Token 计费 | 复用独立 Gemini 网页端额度 |
-| **Windows 持久登录** | 频繁切窗口 | 静态 Key | 隔离 Edge 原生维持会话 |
+| **Windows 持久登录** | 频繁切窗口 | 静态 Key | 隔离 Chrome / Edge 原生维持会话 |
 | **并发与上下文** | 阻塞流程 | 需手工拼接 | 3 异步标签 + 原生 `git_diff` 脱敏 |
 | **多模态附件** | 手动拖拽 | 需写上传代码 | 本地 `attachments` 一键直传 |
 
@@ -187,9 +198,9 @@ flowchart TB
 
 - **回环隔离与浏览器归属校验**：仅绑定 `127.0.0.1`，连接前确认归属为 Google Chrome 或 Microsoft Edge。
 - **人工处理校验**：遇登录页、二次验证或人机校验立即暂停提示用户在可见窗口本人操作，绝不绕过校验。
-- **纵深防泄密**：通过 `realpathSync` 拦截敏感软链接，阻断 `.env`、`cookie.txt`、`*.pem`、`*.key`、`.ssh`、`.aws`、`.kube`、`edge-gemini-profile` 与二进制文件，自动脱敏密钥、JWT、数据库连接串与私钥块。
+- **纵深防泄密**：通过 `realpathSync` 拦截敏感软链接，阻断 `.env`、`cookie.txt`、`*.pem`、`*.key`、`.ssh`、`.aws`、`.kube`、`edge-gemini-profile`、`chrome-gemini-profile` 与二进制文件，自动脱敏密钥、JWT、数据库连接串与私钥块。
 
-干净卸载（默认保留你的 Edge 登录目录，如需一并删除请加 `-RemoveProfile`）：
+干净卸载（默认保留你的 Chrome/Edge 登录目录，如需一并删除请加 `-RemoveProfile`）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1

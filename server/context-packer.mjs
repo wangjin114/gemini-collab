@@ -74,6 +74,8 @@ export const COLLAB_PRESETS = {
     "You are acting as a second-opinion debugger collaborating with Antigravity. Based on the logs and code below, rank the top 2-3 root-cause hypotheses with concrete evidence and propose the fastest local falsifying check Antigravity should run first.",
   multimodal_ui:
     "You are acting as a senior UI/UX and frontend engineer collaborating with Antigravity. Inspect the attached screenshot/design image carefully for layout hierarchy, alignment, contrast, overflow, typography, and visual polish defects. Give specific, actionable CSS/component fixes.",
+  generate_image:
+    "You are acting as a visual designer and image generator collaborating with Antigravity. Generate or edit the requested image directly using Gemini Web's built-in image generation tool according to the exact composition, aspect ratio, style, and constraints specified. When reference or source images are attached, preserve requested elements cleanly with zero unintended watermarks or garbled text.",
 };
 
 function isBlockedNameOrDir(targetPath) {

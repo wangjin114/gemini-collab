@@ -2,6 +2,12 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.3.0] - 2026-12-21
+
+### Added
+- **User-customizable division of labor**: Users can now tailor how tasks split between Antigravity and Gemini Web via `install.ps1 -CollabMode keep|balanced|gemini-first|review-only`, by editing `<plugin>/rules/AGENTS.local.md` (with bilingual presets in `templates/AGENTS.local.example.md`, stored outside `rules/` so unused templates are never auto-loaded), or via global `~/.gemini/GEMINI.md` and project `AGENTS.md`. Upgrades default to `-CollabMode keep` and preserve `rules/AGENTS.local.md` (backing up to `.bak` on explicit preset switches).
+- **Image generation & editing preset (`generate_image`)**: Added built-in `generate_image` collaboration preset (8 presets total) and updated default division-of-labor rules and bilingual READMEs to delegate image generation and editing (`attachments` for source/reference images) to Gemini Web.
+
 ## [3.2.0] - 2026-12-21
 
 ### Added
