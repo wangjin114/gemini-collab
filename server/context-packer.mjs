@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -10,20 +11,47 @@ const BLOCKED_BASENAME_PATTERNS = [
   /^secrets?\..+$/i,
   /^\.npmrc$/i,
   /^\.netrc$/i,
+  /^\.git-credentials$/i,
   /^id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/i,
   /\.(pem|key|p12|pfx|jks|keystore)$/i,
 ];
 
+const BLOCKED_DIR_SEGMENT_RX =
+  /(^|[\\/])(\.ssh|\.aws|\.kube|\.gnupg|edge-gemini-profile)([\\/]|$)/i;
+
 const SECRET_REGEXES = [
-  { name: "PEM_PRIVATE_KEY", rx: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
+  {
+    name: "PEM_PRIVATE_KEY",
+    rx: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  },
+  {
+    name: "GCP_JSON_PRIVATE_KEY",
+    rx: /("private_key"\s*:\s*")([^"]{30,})(")/gi,
+    kv: true,
+  },
+  {
+    name: "DB_CONNECTION_URI",
+    rx: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp):\/\/)([^:\s"'`@]+:[^@\s"'`]+)(@)/gi,
+    kv: true,
+  },
   { name: "GOOGLE_API_KEY", rx: /\bAIza[0-9A-Za-z\-_]{30,45}\b/g },
   { name: "OPENAI_KEY", rx: /\bsk-(?:proj-|live-|test-)?[0-9A-Za-z\-_]{20,}\b/g },
   { name: "ANTHROPIC_KEY", rx: /\bsk-ant-[0-9A-Za-z\-_]{20,}\b/g },
-  { name: "GITHUB_TOKEN", rx: /\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b|\bgithub_pat_[0-9A-Za-z_]{20,}\b/g },
+  {
+    name: "GITHUB_TOKEN",
+    rx: /\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b|\bgithub_pat_[0-9A-Za-z_]{20,}\b/g,
+  },
   { name: "AWS_ACCESS_KEY", rx: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
   { name: "SLACK_TOKEN", rx: /\bxox[baprs]-[0-9A-Za-z\-]{15,}\b/g },
-  { name: "JWT", rx: /\beyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\b/g },
-  { name: "BEARER_TOKEN", rx: /(Authorization\s*:\s*Bearer\s+)[^\s"'`]{12,}/gi, keepPrefix: true },
+  {
+    name: "JWT",
+    rx: /\beyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\b/g,
+  },
+  {
+    name: "BEARER_TOKEN",
+    rx: /(Authorization\s*:\s*Bearer\s+)[^\s"'`]{12,}/gi,
+    keepPrefix: true,
+  },
   {
     name: "KEY_VALUE_SECRET",
     rx: /((?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|cookie|session[_-]?id)\s*[:=]\s*["']?)([^\s"'`;,]{10,})(["']?)/gi,
@@ -48,28 +76,72 @@ export const COLLAB_PRESETS = {
     "You are acting as a senior UI/UX and frontend engineer collaborating with Antigravity. Inspect the attached screenshot/design image carefully for layout hierarchy, alignment, contrast, overflow, typography, and visual polish defects. Give specific, actionable CSS/component fixes.",
 };
 
+function isBlockedNameOrDir(targetPath) {
+  const base = path.basename(targetPath);
+  for (const rx of BLOCKED_BASENAME_PATTERNS) {
+    if (rx.test(base)) {
+      return `Blocked sensitive filename (${base}) to prevent secret/credential leakage`;
+    }
+  }
+  if (BLOCKED_DIR_SEGMENT_RX.test(targetPath)) {
+    return `Blocked sensitive directory path (${targetPath}) to prevent credential leakage`;
+  }
+  return null;
+}
+
+export function isLikelyBinaryFile(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const probe = Buffer.alloc(8192);
+    const bytesRead = fs.readSync(fd, probe, 0, probe.length, 0);
+    for (let i = 0; i < bytesRead; i++) {
+      if (probe[i] === 0) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 export function validateSafeFilePath(filePath) {
   if (!filePath || typeof filePath !== "string") {
     return { safe: false, reason: "Empty file path" };
   }
   const resolved = path.resolve(filePath);
-  const base = path.basename(resolved);
-  for (const rx of BLOCKED_BASENAME_PATTERNS) {
-    if (rx.test(base)) {
-      return {
-        safe: false,
-        reason: `Blocked sensitive filename (${base}) to prevent secret/credential leakage`,
-      };
-    }
+  const directBlock = isBlockedNameOrDir(resolved);
+  if (directBlock) {
+    return { safe: false, reason: directBlock };
   }
   if (!fs.existsSync(resolved)) {
     return { safe: false, reason: `File not found: ${resolved}` };
   }
-  const stat = fs.statSync(resolved);
-  if (!stat.isFile()) {
-    return { safe: false, reason: `Not a regular file: ${resolved}` };
+  let realPath = resolved;
+  try {
+    realPath = fs.realpathSync(resolved);
+  } catch {
+    return { safe: false, reason: `Unable to resolve real path: ${resolved}` };
   }
-  return { safe: true, resolved, size: stat.size };
+  const realBlock = isBlockedNameOrDir(realPath);
+  if (realBlock) {
+    return {
+      safe: false,
+      reason: `${realBlock} (detected via resolved symlink target)`,
+    };
+  }
+  const stat = fs.statSync(realPath);
+  if (!stat.isFile()) {
+    return { safe: false, reason: `Not a regular file: ${realPath}` };
+  }
+  return { safe: true, resolved: realPath, size: stat.size };
 }
 
 export function redactSecrets(input) {
@@ -79,7 +151,7 @@ export function redactSecrets(input) {
   for (const rule of SECRET_REGEXES) {
     if (rule.kv) {
       text = text.replace(rule.rx, (_m, prefix, val, suffix) => {
-        if (/^(REDACTED|YOUR_|EXAMPLE|PLACEHOLDER|<)/i.test(val)) {
+        if (/^(REDACTED|YOUR_|EXAMPLE|PLACEHOLDER|<|\[REDACTED)/i.test(val)) {
           return `${prefix}${val}${suffix}`;
         }
         count++;
@@ -132,7 +204,6 @@ function guessLang(filePath) {
 }
 
 function parseFileSpec(spec) {
-  // Support "C:\foo\bar.ts:10-120" while preserving Windows drive letter "C:\"
   const match = String(spec).match(/^(.*):(\d+)-(\d+)$/);
   if (match) {
     return {
@@ -162,6 +233,14 @@ export function packContextFiles(specs = [], maxTotalChars = 48000) {
       skippedFiles.push({
         spec: rawSpec,
         reason: `File exceeds 512KB inline text limit (${check.size} bytes); pass via attachments instead`,
+      });
+      continue;
+    }
+    if (isLikelyBinaryFile(check.resolved)) {
+      skippedFiles.push({
+        spec: rawSpec,
+        reason:
+          "Binary file detected (null bytes in header); pass via attachments instead of context_files",
       });
       continue;
     }
@@ -209,12 +288,121 @@ export function packContextFiles(specs = [], maxTotalChars = 48000) {
 
   return {
     packedMarkdown: sections.length
-      ? `--- Local Workspace Context (auto-packed & redacted) ---\n\n${sections.join("\n\n")}\n\n--- Task ---`
+      ? `--- Local Workspace Context (auto-packed & redacted) ---\n\n${sections.join("\n\n")}`
       : "",
     includedFiles,
     skippedFiles,
     totalRedactions,
   };
+}
+
+export function packGitDiff(gitDiffOpts) {
+  if (!gitDiffOpts || typeof gitDiffOpts !== "object") {
+    return { markdown: "", summary: null, redactions: 0 };
+  }
+  const cwd = path.resolve(String(gitDiffOpts.cwd || ""));
+  if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+    return {
+      markdown: "",
+      summary: { error: `Invalid git_diff.cwd directory: ${cwd}` },
+      redactions: 0,
+    };
+  }
+  if (BLOCKED_DIR_SEGMENT_RX.test(cwd)) {
+    return {
+      markdown: "",
+      summary: { error: `Blocked sensitive directory for git_diff: ${cwd}` },
+      redactions: 0,
+    };
+  }
+
+  const mode = String(gitDiffOpts.mode || "unstaged").toLowerCase();
+  const maxChars = Math.min(
+    Math.max(Number(gitDiffOpts.max_chars) || 36000, 2000),
+    60000
+  );
+
+  let diffArgs;
+  if (mode === "staged") {
+    diffArgs = ["diff", "--cached", "--no-color"];
+  } else if (mode === "all") {
+    diffArgs = ["diff", "HEAD", "--no-color"];
+  } else if (mode === "commit_range") {
+    const ref = String(gitDiffOpts.ref || "").trim();
+    if (!ref || !/^[A-Za-z0-9._/^~-]{1,120}$/.test(ref)) {
+      return {
+        markdown: "",
+        summary: {
+          error:
+            "git_diff mode 'commit_range' requires a safe ref (e.g. 'HEAD~1..HEAD' or 'main...HEAD').",
+        },
+        redactions: 0,
+      };
+    }
+    diffArgs = ["diff", "--no-color", ref];
+  } else {
+    diffArgs = ["diff", "--no-color"];
+  }
+
+  const runGit = (args) =>
+    execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: 4 * 1024 * 1024,
+      timeout: 10000,
+      windowsHide: true,
+    });
+
+  try {
+    const statText = runGit([...diffArgs, "--stat"]).trim();
+    const rawDiff = runGit(diffArgs);
+    if (!rawDiff.trim()) {
+      return {
+        markdown: `--- Git Diff (${mode}, ${cwd}) ---\n(No changes found for mode '${mode}')`,
+        summary: { cwd, mode, chars: 0, truncated: false, empty: true },
+        redactions: 0,
+      };
+    }
+
+    const redacted = redactSecrets(rawDiff);
+    let body = redacted.text;
+    let truncated = false;
+    if (body.length > maxChars) {
+      body = body.slice(0, maxChars) + "\n... [diff truncated to fit budget]";
+      truncated = true;
+    }
+
+    const markdown = [
+      `--- Git Diff (${mode}, ${cwd}) ---`,
+      statText ? `\`\`\`text\n${statText}\n\`\`\`` : "",
+      `\`\`\`diff\n${body}\n\`\`\``,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    return {
+      markdown,
+      summary: {
+        cwd,
+        mode,
+        ref: gitDiffOpts.ref || null,
+        chars: body.length,
+        truncated,
+        redactions: redacted.redaction_count,
+      },
+      redactions: redacted.redaction_count,
+    };
+  } catch (err) {
+    return {
+      markdown: "",
+      summary: {
+        cwd,
+        mode,
+        error: `git diff failed: ${err?.message || String(err)}`,
+      },
+      redactions: 0,
+    };
+  }
 }
 
 export function validateAttachments(attachmentPaths = []) {
@@ -235,7 +423,7 @@ export function validateAttachments(attachmentPaths = []) {
   return { valid, rejected };
 }
 
-export function buildComposedPrompt({ prompt, preset, contextFiles }) {
+export function buildComposedPrompt({ prompt, preset, contextFiles, gitDiff }) {
   const promptRedacted = redactSecrets(prompt);
   const packed =
     Array.isArray(contextFiles) && contextFiles.length > 0
@@ -247,6 +435,10 @@ export function buildComposedPrompt({ prompt, preset, contextFiles }) {
           totalRedactions: 0,
         };
 
+  const diffPacked = gitDiff
+    ? packGitDiff(gitDiff)
+    : { markdown: "", summary: null, redactions: 0 };
+
   const parts = [];
   if (preset && COLLAB_PRESETS[preset]) {
     parts.push(`[Collaboration Role: ${preset}]\n${COLLAB_PRESETS[preset]}`);
@@ -254,12 +446,22 @@ export function buildComposedPrompt({ prompt, preset, contextFiles }) {
   if (packed.packedMarkdown) {
     parts.push(packed.packedMarkdown);
   }
+  if (diffPacked.markdown) {
+    parts.push(diffPacked.markdown);
+  }
+  if (packed.packedMarkdown || diffPacked.markdown) {
+    parts.push("--- Task ---");
+  }
   parts.push(promptRedacted.text);
 
   return {
     finalPrompt: parts.join("\n\n"),
     includedFiles: packed.includedFiles,
     skippedFiles: packed.skippedFiles,
-    totalRedactions: promptRedacted.redaction_count + packed.totalRedactions,
+    gitDiffSummary: diffPacked.summary,
+    totalRedactions:
+      promptRedacted.redaction_count +
+      packed.totalRedactions +
+      diffPacked.redactions,
   };
 }

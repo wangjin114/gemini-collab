@@ -17,6 +17,7 @@ import {
   PROFILE_DIR,
   acquireGeminiTab,
   connectEdge,
+  disconnectSharedBrowser,
   executePromptOnPage,
   extractTurns,
   fetchCdpVersion,
@@ -25,7 +26,9 @@ import {
   launchDedicatedEdge,
   listSidebarChats,
   navigateToNewChat,
+  runDoctorDiagnostics,
   sleep,
+  waitForEditorReady,
 } from "./edge-browser.mjs";
 import {
   COLLAB_PRESETS,
@@ -47,6 +50,12 @@ import {
 
 const PRESET_NAMES = Object.keys(COLLAB_PRESETS);
 
+function stripInternalFields(state) {
+  if (!state || typeof state !== "object") return state;
+  const { _canary, ...rest } = state;
+  return rest;
+}
+
 async function ensureEdgeConnected(autoLaunch = true, url = GEMINI_HOME_URL) {
   let ver = await fetchCdpVersion();
   if (!ver) {
@@ -55,22 +64,32 @@ async function ensureEdgeConnected(autoLaunch = true, url = GEMINI_HOME_URL) {
     }
     const launched = await launchDedicatedEdge(url);
     ver = launched.version;
-    await sleep(2000);
+    await sleep(1200);
   }
   const browser = await connectEdge();
   return { browser, ver };
+}
+
+function normalizeModelAlias(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim().toLowerCase();
+  if (/自动|auto/.test(s)) return "auto";
+  if (/氦|helium|fast|快速/.test(s)) return "helium";
+  if (/neon|pro/.test(s)) return "neon";
+  return null;
 }
 
 async function runGeminiRequest({
   prompt,
   preset,
   context_files,
+  git_diff,
   attachments,
   session_key,
   conversation_url,
   new_chat = false,
-  model = DEFAULT_MODEL,
-  thinking_level = DEFAULT_THINKING,
+  model = undefined,
+  thinking_level = undefined,
   fallback_model = null,
   stall_seconds = 75,
   auto_launch = true,
@@ -90,6 +109,7 @@ async function runGeminiRequest({
     prompt,
     preset,
     contextFiles: context_files,
+    gitDiff: git_diff,
   });
 
   const attCheck = validateAttachments(attachments || []);
@@ -102,7 +122,7 @@ async function runGeminiRequest({
     };
   }
 
-  // Resolve conversation_url from session_key when continuing a session
+  // Priority: explicit arg > session_key bound value > global defaults
   let resolvedUrl = conversation_url || null;
   let effectiveModel = model;
   let effectiveThinking = thinking_level;
@@ -116,13 +136,18 @@ async function runGeminiRequest({
         if (!resolvedUrl && bound.conversation_url) {
           resolvedUrl = bound.conversation_url;
         }
-        if (!model && bound.model) effectiveModel = bound.model;
-        if (!thinking_level && bound.thinking_level) {
+        if (!effectiveModel && bound.model) {
+          effectiveModel = normalizeModelAlias(bound.model) || bound.model;
+        }
+        if (!effectiveThinking && bound.thinking_level) {
           effectiveThinking = bound.thinking_level;
         }
       }
     }
   }
+
+  effectiveModel = effectiveModel || DEFAULT_MODEL;
+  effectiveThinking = effectiveThinking || DEFAULT_THINKING;
 
   const { browser } = await ensureEdgeConnected(
     auto_launch,
@@ -148,12 +173,12 @@ async function runGeminiRequest({
     if (new_chat) {
       await navigateToNewChat(page);
     } else if (resolvedUrl) {
-      await sleep(1600);
+      await waitForEditorReady(page, 6000);
     }
 
     let state = await inspectPageState(page);
     if (state.state === "loading_or_unrecognized") {
-      await sleep(2500);
+      await waitForEditorReady(page, 6000);
       state = await inspectPageState(page);
     }
 
@@ -161,7 +186,7 @@ async function runGeminiRequest({
       return {
         ok: false,
         error: state.state.toUpperCase(),
-        ...state,
+        ...stripInternalFields(state),
       };
     }
 
@@ -179,8 +204,8 @@ async function runGeminiRequest({
       page,
       prompt: composed.finalPrompt,
       attachments: attCheck.valid,
-      model: effectiveModel || DEFAULT_MODEL,
-      thinkingLevel: effectiveThinking || DEFAULT_THINKING,
+      model: effectiveModel,
+      thinkingLevel: effectiveThinking,
       fallbackModel: fallback_model,
       stallSeconds: stall_seconds,
       timeoutSeconds: timeout_seconds,
@@ -194,7 +219,10 @@ async function runGeminiRequest({
       const prev = getSession(session_key);
       upsertSession(session_key, {
         conversation_url: result.conversation_url,
-        model: result.active_model || effectiveModel || DEFAULT_MODEL,
+        model:
+          normalizeModelAlias(result.active_model) ||
+          effectiveModel ||
+          DEFAULT_MODEL,
         thinking_level: result.thinking_level || effectiveThinking,
         turns: (prev?.turns || 0) + 1,
         last_prompt_preview: String(prompt).slice(0, 120),
@@ -208,10 +236,12 @@ async function runGeminiRequest({
       context_packing:
         composed.includedFiles.length > 0 ||
         composed.skippedFiles.length > 0 ||
+        composed.gitDiffSummary ||
         composed.totalRedactions > 0
           ? {
               included_files: composed.includedFiles,
               skipped_files: composed.skippedFiles,
+              git_diff: composed.gitDiffSummary || undefined,
               secrets_redacted: composed.totalRedactions,
             }
           : undefined,
@@ -225,7 +255,6 @@ async function runGeminiRequest({
     };
   } finally {
     if (lease) lease.release();
-    if (browser) await browser.close().catch(() => {});
   }
 }
 
@@ -254,71 +283,62 @@ async function handleStatus({ screenshot_path } = {}) {
     };
   }
 
-  let browser;
-  try {
-    browser = await connectEdge();
-    const pages = browser.contexts()[0]?.pages() || [];
-    const geminiPages = pages.filter((p) =>
-      (p.url() || "").startsWith("https://gemini.google.com")
-    );
-    const geminiPage = geminiPages[0];
-    if (!geminiPage) {
-      return {
-        ok: true,
-        edge_running: true,
-        ready: false,
-        browser_version: ver.Browser,
-        cdp_endpoint: CDP_BASE,
-        profile_dir: PROFILE_DIR,
-        open_gemini_tabs: 0,
-        saved_sessions: Object.keys(sessions).length,
-        running_tasks: countRunningTasks(),
-        state: "no_gemini_tab",
-      };
-    }
-
-    const pageState = await inspectPageState(geminiPage);
-    let savedScreenshot = null;
-    if (screenshot_path) {
-      const resolvedShot = path.resolve(String(screenshot_path));
-      fs.mkdirSync(path.dirname(resolvedShot), { recursive: true });
-      await geminiPage.screenshot({ path: resolvedShot, fullPage: false });
-      savedScreenshot = resolvedShot;
-    }
-
+  const browser = await connectEdge();
+  const pages = browser.contexts()[0]?.pages().filter((p) => !p.isClosed()) || [];
+  const geminiPages = pages.filter((p) =>
+    (p.url() || "").startsWith("https://gemini.google.com")
+  );
+  const geminiPage = geminiPages[0];
+  if (!geminiPage) {
     return {
       ok: true,
       edge_running: true,
+      ready: false,
       browser_version: ver.Browser,
       cdp_endpoint: CDP_BASE,
       profile_dir: PROFILE_DIR,
-      defaults: {
-        model: DEFAULT_MODEL,
-        thinking_level: DEFAULT_THINKING,
-        max_parallel_tabs: MAX_PARALLEL_TABS,
-      },
-      open_gemini_tabs: geminiPages.length,
+      open_gemini_tabs: 0,
       saved_sessions: Object.keys(sessions).length,
       running_tasks: countRunningTasks(),
-      screenshot_saved: savedScreenshot,
-      ...pageState,
+      state: "no_gemini_tab",
     };
-  } finally {
-    if (browser) await browser.close().catch(() => {});
   }
+
+  const pageState = await inspectPageState(geminiPage);
+  let savedScreenshot = null;
+  if (screenshot_path) {
+    const resolvedShot = path.resolve(String(screenshot_path));
+    fs.mkdirSync(path.dirname(resolvedShot), { recursive: true });
+    await geminiPage.screenshot({ path: resolvedShot, fullPage: false });
+    savedScreenshot = resolvedShot;
+  }
+
+  return {
+    ok: true,
+    edge_running: true,
+    browser_version: ver.Browser,
+    cdp_endpoint: CDP_BASE,
+    profile_dir: PROFILE_DIR,
+    defaults: {
+      model: DEFAULT_MODEL,
+      thinking_level: DEFAULT_THINKING,
+      max_parallel_tabs: MAX_PARALLEL_TABS,
+    },
+    open_gemini_tabs: geminiPages.length,
+    saved_sessions: Object.keys(sessions).length,
+    running_tasks: countRunningTasks(),
+    screenshot_saved: savedScreenshot,
+    ...stripInternalFields(pageState),
+  };
 }
 
 async function handleLaunch({ url } = {}) {
   const launchInfo = await launchDedicatedEdge(url || GEMINI_HOME_URL);
-  let browser;
+  const browser = await connectEdge();
   let lease;
   try {
-    browser = await connectEdge();
     lease = await acquireGeminiTab(browser, { targetUrl: url || undefined });
-    await lease.page
-      .waitForLoadState("networkidle", { timeout: 10000 })
-      .catch(() => {});
-    await sleep(1000);
+    await waitForEditorReady(lease.page, 8000);
     const pageState = await inspectPageState(lease.page);
     return {
       ok: true,
@@ -331,23 +351,23 @@ async function handleLaunch({ url } = {}) {
         model: DEFAULT_MODEL,
         thinking_level: DEFAULT_THINKING,
       },
-      ...pageState,
+      ...stripInternalFields(pageState),
     };
   } finally {
     if (lease) lease.release();
-    if (browser) await browser.close().catch(() => {});
   }
 }
 
 async function handleTaskStart(args) {
   const waitSec = Math.min(Math.max(Number(args.wait_seconds ?? 5), 0), 25);
+  const bound = args.session_key && !args.new_chat ? getSession(args.session_key) : null;
   const task = createTask({
     prompt: args.prompt,
     session_key: args.session_key,
     preset: args.preset,
-    model: args.model || DEFAULT_MODEL,
-    thinking_level: args.thinking_level || DEFAULT_THINKING,
-    conversation_url: args.conversation_url,
+    model: args.model || bound?.model || DEFAULT_MODEL,
+    thinking_level: args.thinking_level || bound?.thinking_level || DEFAULT_THINKING,
+    conversation_url: args.conversation_url || bound?.conversation_url || null,
   });
 
   updateTask(task.task_id, { status: "running" });
@@ -474,7 +494,11 @@ async function handleListChats({ keyword = "", limit = 20 } = {}) {
     lease = await acquireGeminiTab(browser);
     const state = await inspectPageState(lease.page);
     if (!state.ready) {
-      return { ok: false, error: state.state.toUpperCase(), ...state };
+      return {
+        ok: false,
+        error: state.state.toUpperCase(),
+        ...stripInternalFields(state),
+      };
     }
     const chats = await listSidebarChats(lease.page, { keyword, limit });
     return {
@@ -485,7 +509,6 @@ async function handleListChats({ keyword = "", limit = 20 } = {}) {
     };
   } finally {
     if (lease) lease.release();
-    if (browser) await browser.close().catch(() => {});
   }
 }
 
@@ -512,11 +535,15 @@ async function handleReadChat({
   try {
     lease = await acquireGeminiTab(browser, { targetUrl: targetUrl || undefined });
     if (targetUrl) {
-      await sleep(1600);
+      await waitForEditorReady(lease.page, 6000);
     }
     const state = await inspectPageState(lease.page);
     if (!state.ready) {
-      return { ok: false, error: state.state.toUpperCase(), ...state };
+      return {
+        ok: false,
+        error: state.state.toUpperCase(),
+        ...stripInternalFields(state),
+      };
     }
     const clampedTurns = Math.min(Math.max(Number(max_turns) || 1, 1), 20);
     const data = await extractTurns(lease.page, { maxTurns: clampedTurns });
@@ -531,7 +558,6 @@ async function handleReadChat({
     };
   } finally {
     if (lease) lease.release();
-    if (browser) await browser.close().catch(() => {});
   }
 }
 
@@ -546,11 +572,10 @@ async function handleNewChat({ session_key } = {}) {
     return {
       ok: pageState.ready,
       cleared_session_key: session_key || null,
-      ...pageState,
+      ...stripInternalFields(pageState),
     };
   } finally {
     if (lease) lease.release();
-    if (browser) await browser.close().catch(() => {});
   }
 }
 
@@ -570,18 +595,47 @@ const COMMON_TASK_PROPERTIES = {
     type: "array",
     items: { type: "string" },
     description:
-      "Optional local file paths (or `path:start-end` line ranges) auto-read, secret-redacted, and packed into Markdown context without burning Antigravity output tokens.",
+      "Optional local file paths (or `path:start-end` line ranges) auto-read, secret-redacted, symlink/binary-checked, and packed into Markdown context without burning Antigravity output tokens.",
+  },
+  git_diff: {
+    type: "object",
+    additionalProperties: false,
+    required: ["cwd"],
+    description:
+      "Optional automatic git diff packer: runs `git diff` locally in `cwd`, redacts secrets, and injects stat + diff directly into Gemini Web.",
+    properties: {
+      cwd: {
+        type: "string",
+        description: "Local git repository directory.",
+      },
+      mode: {
+        type: "string",
+        enum: ["unstaged", "staged", "all", "commit_range"],
+        default: "unstaged",
+      },
+      ref: {
+        type: "string",
+        description:
+          "Required only when `mode` is `commit_range` (e.g. `HEAD~1..HEAD` or `main...HEAD`).",
+      },
+      max_chars: {
+        type: "integer",
+        default: 36000,
+        minimum: 2000,
+        maximum: 60000,
+      },
+    },
   },
   attachments: {
     type: "array",
     items: { type: "string" },
     description:
-      "Optional local image/PDF/data/code file paths uploaded directly to Gemini Web for native multimodal vision or large-file analysis (sensitive filenames blocked automatically).",
+      "Optional local image/PDF/data/code file paths uploaded directly to Gemini Web for native multimodal vision or large-file analysis (sensitive filenames & symlinks blocked automatically).",
   },
   session_key: {
     type: "string",
     description:
-      "Optional stable key (e.g. host conversationId or topic slug) that automatically binds and resumes the same Gemini Web conversation across turns.",
+      "Optional stable key that automatically binds and resumes the same Gemini Web conversation (and remembers its model/thinking level) across turns.",
   },
   conversation_url: {
     type: "string",
@@ -597,16 +651,14 @@ const COMMON_TASK_PROPERTIES = {
   model: {
     type: "string",
     enum: ["auto", "helium", "neon"],
-    default: DEFAULT_MODEL,
     description:
-      "Model mode (`neon` default, `auto` or `helium` for fast drafting).",
+      "Optional model override (`neon` default when not resuming a bound session; `auto` or `helium` for fast drafting).",
   },
   thinking_level: {
     type: "string",
     enum: ["low", "medium", "high"],
-    default: DEFAULT_THINKING,
     description:
-      "Thinking level when using `neon` (`high` default, `medium`, or `low`).",
+      "Optional thinking level override when using `neon` (`high` default when not resuming a bound session).",
   },
   fallback_model: {
     type: "string",
@@ -637,7 +689,7 @@ const COMMON_TASK_PROPERTIES = {
 };
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "2.0.0" },
+  { name: "gemini-edge-mcp", version: "3.1.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -660,6 +712,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: "gemini_web_doctor",
+      description:
+        "Run a comprehensive self-check and live DOM selector canary: verifies Node >=20, Edge binary, CDP port ownership (Edg/), login state, and whether editor/model-picker/file-upload selectors match live.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {},
+      },
+    },
+    {
       name: "gemini_web_launch",
       description:
         "Launch (or reuse) the dedicated isolated Microsoft Edge window on 127.0.0.1 and open gemini.google.com/app.",
@@ -674,7 +736,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_ask",
       description:
-        "Send a synchronous prompt to Gemini Web (defaults to Neon + high thinking) with optional collaboration presets, auto-packed & secret-redacted local `context_files`, native multimodal `attachments`, `session_key` auto-binding, and optional thinking-stall `fallback_model`.",
+        "Send a synchronous prompt to Gemini Web (defaults to Neon + high thinking, or inherits bound `session_key` model) with optional presets, auto-packed `context_files`, automatic `git_diff`, native multimodal `attachments`, and stall `fallback_model`.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -685,7 +747,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_task_start",
       description:
-        "Dispatch an asynchronous background task to Gemini Web (using a controlled multi-tab pool of up to 3 parallel tabs) so Antigravity can keep working locally in parallel. Returns `task_id` immediately or completed result if finished within `wait_seconds`.",
+        "Dispatch an asynchronous background task to Gemini Web (using a race-free multi-tab pool of up to 3 parallel tabs) so Antigravity can keep working locally in parallel.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -793,6 +855,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     let result;
     if (name === "gemini_web_status") {
       result = await handleStatus(args);
+    } else if (name === "gemini_web_doctor") {
+      result = await runDoctorDiagnostics();
     } else if (name === "gemini_web_launch") {
       result = await handleLaunch(args);
     } else if (name === "gemini_web_ask") {
@@ -842,6 +906,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     };
   }
 });
+
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, async () => {
+    await disconnectSharedBrowser().catch(() => {});
+    process.exit(0);
+  });
+}
 
 async function main() {
   const transport = new StdioServerTransport();

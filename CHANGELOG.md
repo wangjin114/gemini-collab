@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to **Gemini Collab (Edge Pro)** are documented in this file.
+
+## [3.1.0] - 2026-12-21
+
+### Fixed (P0 Reliability & Security)
+- **Race-free tab allocation & zero lock leaks**: Serialized `acquireGeminiTab` via an in-process mutex queue, wrapped `page.goto()` in `try/catch` to release locks on navigation errors, cached target IDs via `WeakMap`, and added automatic `close`/`crash` cleanup listeners.
+- **Singleton CDP connection reuse**: Replaced per-call `connectOverCDP` churn with a shared auto-reconnecting browser instance (`disconnected` handler + clean `SIGINT`/`SIGTERM` shutdown).
+- **Fixed `session_key` model inheritance**: Removed eager parameter defaults in `runGeminiRequest` so resuming a session bound to `auto` or `helium` preserves its model instead of silently reverting to `neon`.
+- **Edge CDP ownership verification**: Verified `/json/version` belongs to `Edg/` before connecting, and added Windows profile-lock diagnostics when an existing Edge instance holds the profile without remote debugging enabled.
+- **Hardened secret & file safety**: Resolved symlinks via `fs.realpathSync`, blocked sensitive directories (`.ssh`, `.aws`, `.kube`, `.gnupg`, `edge-gemini-profile`), skipped binary files in `context_files`, and expanded secret redaction to database connection URIs and GCP JSON `private_key` fields.
+
+### Added
+- **`gemini_web_doctor` tool (11th MCP tool)**: One-call diagnostics & live DOM selector canary checking Node >=20, Edge binary, CDP ownership, login state, and live editor/model-picker/file-upload selectors.
+- **Native `git_diff` context packing**: Pass `git_diff: { cwd, mode: "unstaged" | "staged" | "all" | "commit_range", ref }` directly to `gemini_web_ask` or `gemini_web_task_start` with automatic secret redaction and budget capping.
+- **Idle tab reclamation**: Automatically closes excess idle Gemini tabs after 10 minutes while keeping one warm tab resident.
+- **Non-destructive upgrade & uninstaller**: `install.ps1` now enforces Node >=20, preserves custom user `env` settings in `mcp_config.json` during upgrades, and pairs with a new `uninstall.ps1` (preserving your Edge login profile by default).
+- **Light & dark theme-aware release page**: Redesigned `assets/banner-dark.svg` and `assets/banner-light.svg` using single `<text><tspan>` typography (zero cross-OS overlap), added English `README.md` + Chinese `README.zh-CN.md`, vertical grouped Mermaid architecture diagram, value comparison table, and 30-second verification prompt.
+
+## [3.0.0] - 2026-12-21
+
+### Added
+- Modular MCP server (`index.mjs`, `edge-browser.mjs`, `context-packer.mjs`, `session-store.mjs`) with 10 MCP tools.
+- Dedicated isolated Microsoft Edge profile on loopback-only CDP (`127.0.0.1:9333`) for persistent native Windows login.
+- Async background tasks (`gemini_web_task_start`, `gemini_web_task_status`, `gemini_web_task_cancel`) with 3-tab pool.
+- `session_key` persistence, sidebar history search (`gemini_web_list_chats`), and multi-turn Markdown reader (`gemini_web_read_chat`).
+- Native multimodal file/image uploads (`attachments`), local `context_files` line-range packing with automatic secret redaction, 7 built-in collaboration presets, and Neon high-thinking default with optional `fallback_model` stall recovery.
+- UTF-8 without BOM fix in `install.ps1`.

@@ -1,5 +1,5 @@
 import { chromium } from "playwright-core";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,30 +20,58 @@ export const MAX_PARALLEL_TABS = Math.min(
   Math.max(Number(process.env.GEMINI_MAX_TABS || 3), 1),
   4
 );
+const IDLE_TAB_TTL_MS = 10 * 60 * 1000;
 
 const activeTabLocks = new Set();
+const tabLastUsed = new Map();
+const pageTargetIds = new WeakMap();
+const trackedPages = new WeakSet();
+
+let tabAllocChain = Promise.resolve();
+let cachedBrowser = null;
+let connectingPromise = null;
+
+function withTabAllocLock(fn) {
+  const next = tabAllocChain.then(fn, fn);
+  tabAllocChain = next.catch(() => {});
+  return next;
+}
 
 export function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
 export function findEdgeExecutable() {
-  const candidates = [
-    process.env.GEMINI_EDGE_PATH,
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-    process.env.LOCALAPPDATA
-      ? path.join(
-          process.env.LOCALAPPDATA,
-          "Microsoft",
-          "Edge",
-          "Application",
-          "msedge.exe"
-        )
-      : null,
-  ].filter(Boolean);
+  const candidates = [process.env.GEMINI_EDGE_PATH];
+  if (process.platform === "win32") {
+    candidates.push(
+      "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+      process.env.LOCALAPPDATA
+        ? path.join(
+            process.env.LOCALAPPDATA,
+            "Microsoft",
+            "Edge",
+            "Application",
+            "msedge.exe"
+          )
+        : null
+    );
+  } else if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    );
+  } else {
+    candidates.push(
+      "/usr/bin/microsoft-edge",
+      "/usr/bin/microsoft-edge-stable",
+      "/usr/bin/google-chrome",
+      "/usr/bin/chromium"
+    );
+  }
 
-  for (const p of candidates) {
+  for (const p of candidates.filter(Boolean)) {
     if (fs.existsSync(p)) return p;
   }
   return null;
@@ -55,22 +83,52 @@ export async function fetchCdpVersion() {
       signal: AbortSignal.timeout(2000),
     });
     if (!res.ok) return null;
-    return await res.json();
+    const data = await res.json();
+    const browserStr = String(data?.Browser || "");
+    const isEdge = /Edg\/|Microsoft Edge/i.test(browserStr);
+    return {
+      ...data,
+      _isEdge: isEdge,
+    };
   } catch {
     return null;
+  }
+}
+
+function detectProfileHolderOnWindows() {
+  if (process.platform !== "win32") return false;
+  try {
+    const escaped = PROFILE_DIR.replace(/'/g, "''");
+    const out = execFileSync(
+      "powershell",
+      [
+        "-NoProfile",
+        "-Command",
+        `@(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -like '*${escaped}*' }).Count`,
+      ],
+      { encoding: "utf8", timeout: 4000, windowsHide: true }
+    ).trim();
+    return Number(out) > 0;
+  } catch {
+    return false;
   }
 }
 
 export async function launchDedicatedEdge(url = GEMINI_HOME_URL) {
   const existing = await fetchCdpVersion();
   if (existing) {
+    if (!existing._isEdge && process.platform === "win32") {
+      throw new Error(
+        `Port ${EDGE_PORT} is already occupied by a non-Edge browser (${existing.Browser}). Change GEMINI_EDGE_PORT in mcp_config.json to an unused loopback port.`
+      );
+    }
     return { launched: false, already_running: true, version: existing };
   }
 
   const edgeExe = findEdgeExecutable();
   if (!edgeExe) {
     throw new Error(
-      "Microsoft Edge (msedge.exe) not found. Set GEMINI_EDGE_PATH if installed in a custom path."
+      "Microsoft Edge executable not found. Set GEMINI_EDGE_PATH if installed in a custom location."
     );
   }
 
@@ -96,9 +154,21 @@ export async function launchDedicatedEdge(url = GEMINI_HOME_URL) {
   while (Date.now() < deadline) {
     const ver = await fetchCdpVersion();
     if (ver) {
+      if (!ver._isEdge && process.platform === "win32") {
+        throw new Error(
+          `Port ${EDGE_PORT} responded with ${ver.Browser} instead of Microsoft Edge. Pick another GEMINI_EDGE_PORT.`
+        );
+      }
       return { launched: true, already_running: false, version: ver, edgeExe };
     }
     await sleep(400);
+  }
+
+  const profileHeld = detectProfileHolderOnWindows();
+  if (profileHeld) {
+    throw new Error(
+      `An existing msedge.exe process is holding profile "${PROFILE_DIR}" without --remote-debugging-port=${EDGE_PORT}. Close that Edge window first, then retry launch.`
+    );
   }
 
   throw new Error(
@@ -107,112 +177,210 @@ export async function launchDedicatedEdge(url = GEMINI_HOME_URL) {
 }
 
 export async function connectEdge() {
+  if (cachedBrowser && cachedBrowser.isConnected()) {
+    return cachedBrowser;
+  }
+  if (connectingPromise) {
+    return await connectingPromise;
+  }
+
   const ver = await fetchCdpVersion();
   if (!ver) return null;
-  return await chromium.connectOverCDP(CDP_BASE, { timeout: 10000 });
+  if (!ver._isEdge && process.platform === "win32") {
+    throw new Error(
+      `Refusing to connect: ${CDP_BASE} belongs to "${ver.Browser}", not Microsoft Edge. Update GEMINI_EDGE_PORT.`
+    );
+  }
+
+  connectingPromise = chromium
+    .connectOverCDP(CDP_BASE, { timeout: 10000 })
+    .then((browser) => {
+      cachedBrowser = browser;
+      browser.on("disconnected", () => {
+        if (cachedBrowser === browser) {
+          cachedBrowser = null;
+        }
+        activeTabLocks.clear();
+      });
+      return browser;
+    })
+    .finally(() => {
+      connectingPromise = null;
+    });
+
+  return await connectingPromise;
+}
+
+export async function disconnectSharedBrowser() {
+  const b = cachedBrowser;
+  cachedBrowser = null;
+  if (b) {
+    await b.close().catch(() => {});
+  }
 }
 
 async function getPageTargetId(page) {
+  if (pageTargetIds.has(page)) {
+    return pageTargetIds.get(page);
+  }
+  let tid;
   try {
     const client = await page.context().newCDPSession(page);
     const info = await client.send("Target.getTargetInfo");
     await client.detach().catch(() => {});
-    return info?.targetInfo?.targetId || page.url();
+    tid = info?.targetInfo?.targetId || `page_${Date.now()}_${Math.random()}`;
   } catch {
-    return page.url() || String(Math.random());
+    tid = `page_${Date.now()}_${Math.random()}`;
   }
+  pageTargetIds.set(page, tid);
+  if (!trackedPages.has(page)) {
+    trackedPages.add(page);
+    const cleanup = () => {
+      activeTabLocks.delete(tid);
+      tabLastUsed.delete(tid);
+    };
+    page.once("close", cleanup);
+    page.once("crash", () => {
+      cleanup();
+      page.close().catch(() => {});
+    });
+  }
+  return tid;
+}
+
+export async function reclaimIdleTabs(browser) {
+  const context = browser?.contexts?.()[0];
+  if (!context) return 0;
+  const pages = context.pages();
+  const idleGemini = [];
+  for (const p of pages) {
+    if (p.isClosed()) continue;
+    const u = p.url() || "";
+    if (!u.startsWith("https://gemini.google.com")) continue;
+    const tid = await getPageTargetId(p);
+    if (!activeTabLocks.has(tid)) {
+      idleGemini.push({
+        page: p,
+        tid,
+        lastUsed: tabLastUsed.get(tid) || Date.now(),
+      });
+    }
+  }
+  if (idleGemini.length <= 1) return 0;
+
+  // Keep the most recently used warm tab, close excess tabs idle > IDLE_TAB_TTL_MS
+  idleGemini.sort((a, b) => b.lastUsed - a.lastUsed);
+  const now = Date.now();
+  let closed = 0;
+  for (let i = 1; i < idleGemini.length; i++) {
+    if (now - idleGemini[i].lastUsed >= IDLE_TAB_TTL_MS) {
+      await idleGemini[i].page.close().catch(() => {});
+      tabLastUsed.delete(idleGemini[i].tid);
+      closed++;
+    }
+  }
+  return closed;
 }
 
 export async function acquireGeminiTab(
   browser,
   { targetUrl, dedicatedTab = false } = {}
 ) {
-  const context = browser.contexts()[0];
-  if (!context) {
-    throw new Error("No default browser context found in dedicated Edge.");
-  }
-
-  const pages = context.pages();
-  const geminiPages = [];
-  for (const p of pages) {
-    const u = p.url() || "";
-    if (u.startsWith("https://gemini.google.com")) {
-      const tid = await getPageTargetId(p);
-      geminiPages.push({ page: p, tid, url: u });
+  return await withTabAllocLock(async () => {
+    const context = browser.contexts()[0];
+    if (!context) {
+      throw new Error("No default browser context found in dedicated Edge.");
     }
-  }
 
-  // If resuming an exact URL that is already open and idle, reuse it directly
-  if (targetUrl) {
-    const exact = geminiPages.find(
-      (g) => g.url === targetUrl && !activeTabLocks.has(g.tid)
-    );
-    if (exact) {
-      activeTabLocks.add(exact.tid);
-      return {
-        page: exact.page,
-        tid: exact.tid,
-        release: () => activeTabLocks.delete(exact.tid),
-      };
+    await reclaimIdleTabs(browser).catch(() => {});
+
+    const pages = context.pages().filter((p) => !p.isClosed());
+    const geminiPages = [];
+    for (const p of pages) {
+      const u = p.url() || "";
+      if (u.startsWith("https://gemini.google.com")) {
+        const tid = await getPageTargetId(p);
+        geminiPages.push({ page: p, tid, url: u });
+      }
     }
-  }
 
-  // Try an idle existing Gemini tab unless a dedicated tab is explicitly requested and pool has room
-  const idle = geminiPages.find((g) => !activeTabLocks.has(g.tid));
-  if (idle && !dedicatedTab) {
-    activeTabLocks.add(idle.tid);
-    if (targetUrl && idle.url !== targetUrl) {
-      await idle.page.goto(targetUrl, {
+    const makeLease = (page, tid) => ({
+      page,
+      tid,
+      release: () => {
+        activeTabLocks.delete(tid);
+        tabLastUsed.set(tid, Date.now());
+      },
+    });
+
+    // 1. Exact URL match on an idle tab -> reuse directly
+    if (targetUrl) {
+      const exact = geminiPages.find(
+        (g) => g.url === targetUrl && !activeTabLocks.has(g.tid)
+      );
+      if (exact) {
+        activeTabLocks.add(exact.tid);
+        return makeLease(exact.page, exact.tid);
+      }
+    }
+
+    // 2. Reuse an idle Gemini tab if dedicatedTab not requested (or already at max tab count)
+    const idle = geminiPages.find((g) => !activeTabLocks.has(g.tid));
+    if (idle && (!dedicatedTab || geminiPages.length >= MAX_PARALLEL_TABS)) {
+      activeTabLocks.add(idle.tid);
+      try {
+        if (targetUrl && idle.url !== targetUrl) {
+          await idle.page.goto(targetUrl, {
+            waitUntil: "domcontentloaded",
+            timeout: 25000,
+          });
+        }
+        return makeLease(idle.page, idle.tid);
+      } catch (err) {
+        activeTabLocks.delete(idle.tid);
+        throw err;
+      }
+    }
+
+    // 3. Open a new tab if within MAX_PARALLEL_TABS concurrency limit
+    if (activeTabLocks.size >= MAX_PARALLEL_TABS) {
+      throw new Error(
+        `Parallel Gemini tab limit reached (${MAX_PARALLEL_TABS}). Wait for a running task to finish or cancel one first.`
+      );
+    }
+
+    const blankPage = pages.find((p) => {
+      const u = p.url() || "";
+      return u === "about:blank" || u.startsWith("edge://newtab");
+    });
+    const page = blankPage || (await context.newPage());
+    const tid = await getPageTargetId(page);
+    activeTabLocks.add(tid);
+    try {
+      await page.goto(targetUrl || GEMINI_HOME_URL, {
         waitUntil: "domcontentloaded",
-        timeout: 25000,
+        timeout: 30000,
       });
+      return makeLease(page, tid);
+    } catch (err) {
+      activeTabLocks.delete(tid);
+      throw err;
     }
-    return {
-      page: idle.page,
-      tid: idle.tid,
-      release: () => activeTabLocks.delete(idle.tid),
-    };
-  }
-
-  // If pool has room, open a new tab (or reuse a blank tab)
-  if (activeTabLocks.size >= MAX_PARALLEL_TABS) {
-    throw new Error(
-      `Parallel Gemini tab limit reached (${MAX_PARALLEL_TABS}). Wait for a running task to finish or cancel one first.`
-    );
-  }
-
-  // Reuse idle tab if dedicatedTab was requested and we're already at MAX_PARALLEL_TABS total tabs
-  if (idle && geminiPages.length >= MAX_PARALLEL_TABS) {
-    activeTabLocks.add(idle.tid);
-    if (targetUrl && idle.url !== targetUrl) {
-      await idle.page.goto(targetUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: 25000,
-      });
-    }
-    return {
-      page: idle.page,
-      tid: idle.tid,
-      release: () => activeTabLocks.delete(idle.tid),
-    };
-  }
-
-  const blankPage = pages.find((p) => {
-    const u = p.url() || "";
-    return u === "about:blank" || u.startsWith("edge://newtab");
   });
-  const page = blankPage || (await context.newPage());
-  await page.goto(targetUrl || GEMINI_HOME_URL, {
-    waitUntil: "domcontentloaded",
-    timeout: 30000,
-  });
-  const tid = await getPageTargetId(page);
-  activeTabLocks.add(tid);
-  return {
-    page,
-    tid,
-    release: () => activeTabLocks.delete(tid),
-  };
+}
+
+export async function waitForEditorReady(page, timeoutMs = 8000) {
+  try {
+    await page
+      .locator(
+        'rich-textarea div.ql-editor[role="textbox"][contenteditable="true"], div.ql-editor[role="textbox"][contenteditable="true"], div[role="textbox"][contenteditable="true"]:not(.ql-clipboard)'
+      )
+      .first()
+      .waitFor({ state: "visible", timeout: timeoutMs });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function inspectPageState(page) {
@@ -279,11 +447,11 @@ export async function inspectPageState(page) {
       'div.ql-editor[role="textbox"][contenteditable="true"]',
       'div[role="textbox"][contenteditable="true"]:not(.ql-clipboard)',
     ];
-    let hasEditor = false;
+    let matchedEditorSelector = null;
     for (const sel of editorSelectors) {
       const el = document.querySelector(sel);
       if (isVisible(el)) {
-        hasEditor = true;
+        matchedEditorSelector = sel;
         break;
       }
     }
@@ -305,11 +473,13 @@ export async function inspectPageState(page) {
     const isLoggedOut = signInLinks.length > 0 || signInButtons.length > 0;
 
     let activeModel = null;
+    let hasModelPicker = false;
     const pickerCandidates = document.querySelectorAll(
       'button[data-test-id="bard-mode-menu-button"], button[data-test-id*="bard-mode"], button[aria-label*="模式选择器"], button[aria-label*="已选模型"], button[aria-label*="model" i], button[aria-label*="模型"]'
     );
     for (const el of pickerCandidates) {
       if (isVisible(el)) {
+        hasModelPicker = true;
         const raw = (el.innerText || "")
           .replace(
             /\b(keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down)\b/gi,
@@ -334,13 +504,20 @@ export async function inspectPageState(page) {
       )
     ).find(isVisible);
 
+    const fileInputCount = document.querySelectorAll('input[type="file"]').length;
+    const sidebarLinkCount = document.querySelectorAll('a[href*="/app/"]').length;
+
     return {
       captchaFound,
-      hasEditor,
+      hasEditor: Boolean(matchedEditorSelector),
+      matchedEditorSelector,
       isLoggedOut,
       activeModel,
+      hasModelPicker,
       responseCount: responseEls.length,
       isGenerating: Boolean(stopBtn),
+      fileInputCount,
+      sidebarLinkCount,
     };
   });
 
@@ -390,7 +567,113 @@ export async function inspectPageState(page) {
     active_model: domInfo.activeModel,
     response_count: domInfo.responseCount,
     is_generating: domInfo.isGenerating,
+    _canary: {
+      editor_selector: domInfo.matchedEditorSelector,
+      model_picker_visible: domInfo.hasModelPicker,
+      file_inputs_present: domInfo.fileInputCount,
+      sidebar_chats_present: domInfo.sidebarLinkCount,
+    },
   };
+}
+
+export async function runDoctorDiagnostics() {
+  const nodeMajor = Number(process.versions.node.split(".")[0]);
+  const edgeExe = findEdgeExecutable();
+  const ver = await fetchCdpVersion();
+
+  const report = {
+    ok: true,
+    checks: {
+      node_version: {
+        ok: nodeMajor >= 20,
+        value: process.version,
+        required: ">=20.0.0",
+      },
+      edge_executable: {
+        ok: Boolean(edgeExe),
+        path: edgeExe,
+      },
+      profile_dir: {
+        ok: fs.existsSync(PROFILE_DIR),
+        path: PROFILE_DIR,
+      },
+      cdp_endpoint: {
+        ok: Boolean(ver && (ver._isEdge || process.platform !== "win32")),
+        url: CDP_BASE,
+        browser: ver?.Browser || null,
+        is_edge: ver ? ver._isEdge : null,
+      },
+      gemini_page: null,
+      dom_canary: null,
+    },
+    active_tab_locks: activeTabLocks.size,
+    recommendations: [],
+  };
+
+  if (nodeMajor < 20) {
+    report.recommendations.push("Upgrade Node.js to version 20 or newer.");
+  }
+  if (!edgeExe) {
+    report.recommendations.push(
+      "Install Microsoft Edge or set GEMINI_EDGE_PATH in mcp_config.json."
+    );
+  }
+  if (!ver) {
+    report.recommendations.push(
+      "Dedicated Edge is not running yet. Run gemini_web_launch or scripts/launch-gemini-edge.ps1."
+    );
+    report.ok = false;
+    return report;
+  }
+  if (!ver._isEdge && process.platform === "win32") {
+    report.recommendations.push(
+      `Port ${EDGE_PORT} is occupied by ${ver.Browser}. Change GEMINI_EDGE_PORT to another free port.`
+    );
+    report.ok = false;
+    return report;
+  }
+
+  const browser = await connectEdge();
+  const pages = browser.contexts()[0]?.pages() || [];
+  const geminiPage = pages.find(
+    (p) => !p.isClosed() && (p.url() || "").startsWith("https://gemini.google.com")
+  );
+  if (!geminiPage) {
+    report.checks.gemini_page = { ok: false, state: "no_gemini_tab" };
+    report.recommendations.push(
+      "Open https://gemini.google.com/app via gemini_web_launch or gemini_web_new_chat."
+    );
+    report.ok = false;
+    return report;
+  }
+
+  const state = await inspectPageState(geminiPage);
+  report.checks.gemini_page = {
+    ok: state.ready,
+    state: state.state,
+    logged_in: state.logged_in,
+    url: state.url,
+    active_model: state.active_model || null,
+  };
+  report.checks.dom_canary = state._canary || null;
+
+  if (!state.ready) {
+    report.ok = false;
+    if (state.message) report.recommendations.push(state.message);
+  } else {
+    if (!state._canary?.model_picker_visible) {
+      report.recommendations.push(
+        "Model picker button was not detected; Gemini Web UI selectors may have changed."
+      );
+    }
+    if ((state._canary?.file_inputs_present || 0) === 0) {
+      report.recommendations.push(
+        "Direct <input type='file'> not detected; attachment uploads will fall back to input menu filechooser."
+      );
+    }
+  }
+
+  return report;
 }
 
 export async function switchModelAndThinking(
@@ -441,7 +724,7 @@ export async function switchModelAndThinking(
     const anyItem = page.locator('[role="menuitemradio"]').first();
     if (!(await anyItem.isVisible().catch(() => false))) {
       await menuBtn.click({ timeout: 5000 });
-      await sleep(500);
+      await anyItem.waitFor({ state: "visible", timeout: 3000 }).catch(() => {});
     }
   };
 
@@ -457,7 +740,7 @@ export async function switchModelAndThinking(
       .first();
     if (await option.isVisible().catch(() => false)) {
       await option.click({ timeout: 5000 });
-      await sleep(600);
+      await sleep(500);
     }
   }
 
@@ -477,14 +760,14 @@ export async function switchModelAndThinking(
         } else {
           await thinkingTrigger.hover().catch(() => {});
           await thinkingTrigger.click({ timeout: 5000 }).catch(() => {});
-          await sleep(550);
+          await sleep(450);
           const levelOpt = page
             .locator('[role="menuitemradio"], [role="option"]')
             .filter({ hasText: thinkingRx })
             .last();
           if (await levelOpt.isVisible().catch(() => false)) {
             await levelOpt.click({ timeout: 5000 });
-            await sleep(500);
+            await sleep(450);
             appliedThinking = thinkingKey;
           }
         }
@@ -499,7 +782,7 @@ export async function switchModelAndThinking(
     .catch(() => false);
   if (stillOpen) {
     await page.keyboard.press("Escape").catch(() => {});
-    await sleep(250);
+    await sleep(200);
   }
 
   const finalLabel = (await menuBtn.innerText().catch(() => ""))
@@ -517,7 +800,7 @@ export async function navigateToNewChat(page) {
   const stopBtn = page.locator('button[data-test-id="stop-button"]').first();
   if (await stopBtn.isVisible().catch(() => false)) {
     await stopBtn.click().catch(() => {});
-    await sleep(400);
+    await sleep(350);
   }
   const newChatBtn = page
     .locator(
@@ -526,38 +809,36 @@ export async function navigateToNewChat(page) {
     .first();
   if (await newChatBtn.isVisible().catch(() => false)) {
     await newChatBtn.click({ timeout: 5000 }).catch(() => {});
-    await sleep(900);
+    await waitForEditorReady(page, 6000);
     return;
   }
   await page.goto(GEMINI_HOME_URL, {
     waitUntil: "domcontentloaded",
     timeout: 25000,
   });
-  await sleep(1500);
+  await waitForEditorReady(page, 8000);
 }
 
 export async function attachFilesToPage(page, filePaths = []) {
   if (!filePaths || filePaths.length === 0) return { attached: 0 };
 
-  // Prefer direct hidden <input type="file" multiple> to avoid OS file-dialog flash
   const multiInput = page.locator('input[type="file"][multiple]').first();
   const anyInput = page.locator('input[type="file"]').first();
 
   if ((await multiInput.count()) > 0) {
     await multiInput.setInputFiles(filePaths);
-    await sleep(1500);
+    await sleep(1400);
     return { attached: filePaths.length, method: "multi_file_input" };
   }
 
   if ((await anyInput.count()) > 0) {
     for (const fp of filePaths) {
       await anyInput.setInputFiles(fp);
-      await sleep(1000);
+      await sleep(900);
     }
     return { attached: filePaths.length, method: "single_file_input" };
   }
 
-  // Fallback: open "+" input menu and trigger local uploader filechooser
   const plusBtn = page
     .locator(
       'button[aria-label*="打开输入菜单"], button[aria-label*="上传和工具"], button[aria-label*="Upload" i]'
@@ -565,7 +846,7 @@ export async function attachFilesToPage(page, filePaths = []) {
     .first();
   if (await plusBtn.isVisible().catch(() => false)) {
     await plusBtn.click({ timeout: 5000 });
-    await sleep(500);
+    await sleep(450);
     const localUploadBtn = page
       .locator(
         'button[data-test-id="local-images-files-uploader-button"], [role="menuitem"]:has-text("上传文件"), [role="menuitem"]:has-text("Upload")'
@@ -577,7 +858,7 @@ export async function attachFilesToPage(page, filePaths = []) {
         localUploadBtn.click({ timeout: 5000 }),
       ]);
       await chooser.setFiles(filePaths);
-      await sleep(1500);
+      await sleep(1400);
       return { attached: filePaths.length, method: "filechooser" };
     }
   }
@@ -785,7 +1066,6 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
 }
 
 export async function listSidebarChats(page, { keyword = "", limit = 20 } = {}) {
-  // Ensure sidebar is visible if collapsed
   const firstLink = page.locator('a[href*="/app/"]').first();
   if (!(await firstLink.isVisible().catch(() => false))) {
     const menuToggle = page
@@ -795,7 +1075,7 @@ export async function listSidebarChats(page, { keyword = "", limit = 20 } = {}) 
       .first();
     if (await menuToggle.isVisible().catch(() => false)) {
       await menuToggle.click().catch(() => {});
-      await sleep(700);
+      await sleep(600);
     }
   }
 
@@ -879,13 +1159,9 @@ export async function executePromptOnPage({
     Math.max(Number(timeoutSeconds) || 240, 20),
     600
   );
-  const stallLimitMs = Math.min(
-    Math.max(Number(stallSeconds) || 75, 25),
-    clampedTimeout
-  ) * 1000;
+  const stallLimitMs =
+    Math.min(Math.max(Number(stallSeconds) || 75, 25), clampedTimeout) * 1000;
 
-  let currentModel = model;
-  let currentThinking = thinkingLevel;
   let fallbackUsed = false;
 
   onRegisterStopper(async () => {
@@ -933,7 +1209,7 @@ export async function executePromptOnPage({
       }
     }
 
-    await sleep(300);
+    await sleep(250);
     await clickSendButton(page, editor);
 
     const attemptStart = Date.now();
@@ -986,7 +1262,6 @@ export async function executePromptOnPage({
 
       if (!sawNewTurn) continue;
 
-      // Thinking stall detection + optional graceful auto-fallback
       if (
         canFallback &&
         !snap.text &&
@@ -998,7 +1273,7 @@ export async function executePromptOnPage({
           .first();
         if (await stopBtn.isVisible().catch(() => false)) {
           await stopBtn.click().catch(() => {});
-          await sleep(800);
+          await sleep(700);
         }
         return { stalled: true };
       }
@@ -1045,13 +1320,9 @@ export async function executePromptOnPage({
 
   const canFallback =
     Boolean(fallbackModel) &&
-    String(fallbackModel).toLowerCase() !== String(currentModel).toLowerCase();
+    String(fallbackModel).toLowerCase() !== String(model).toLowerCase();
 
-  let outcome = await runSingleAttempt(
-    currentModel,
-    currentThinking,
-    canFallback
-  );
+  let outcome = await runSingleAttempt(model, thinkingLevel, canFallback);
 
   if (outcome.stalled && canFallback) {
     fallbackUsed = true;
