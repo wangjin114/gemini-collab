@@ -1,75 +1,122 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="./assets/banner-light.svg" />
-  <img alt="Gemini Collab Edge Pro Banner" src="./assets/banner-dark.svg" width="100%" />
-</picture>
+<br />
+
+<img src="./assets/logo.png" alt="Gemini Collab" width="84" height="84" />
+
+<h1>Gemini Collab</h1>
+
+<p>
+  <strong>Antigravity × Gemini Web, bridged through an isolated Microsoft Edge profile.</strong><br />
+  Sign in once. Run up to three async Gemini Web tabs in parallel while Antigravity codes locally.
+</p>
+
+<p>
+  <a href="https://github.com/wangjin114/gemini-collab/releases"><img src="https://img.shields.io/badge/v3.1.0-111827?style=flat-square&labelColor=090D16" alt="v3.1.0" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Windows%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Windows Edge" /></a>
+  <a href="#reference"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
+</p>
+
+<p>
+  <strong>English</strong> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="https://github.com/wangjin114/gemini-collab/releases">Releases</a> &nbsp;·&nbsp; <a href="./CHANGELOG.md">Changelog</a>
+</p>
 
 <br />
 
-[![Release](https://img.shields.io/badge/release-v3.1.0-0284C7?style=flat-square)](https://github.com/wangjin114/gemini-collab/releases)
-[![License](https://img.shields.io/badge/license-MIT-059669?style=flat-square)](./LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Edge-0891B2?style=flat-square)](#quick-start)
-[![MCP](https://img.shields.io/badge/MCP-11%20Tools-0EA5E9?style=flat-square)](#mcp-tools-reference)
-[![Node](https://img.shields.io/badge/node-%3E%3D20-10B981?style=flat-square)](#quick-start)
-
-<p>
-  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
-</p>
-
-<p>
-  <strong>Turn Antigravity and Gemini Web into a real dual-agent engineering team.</strong><br />
-  Sign in once in an isolated Microsoft Edge profile, then offload drafting, multimodal UI inspection, and independent code/diff reviews to your separate Gemini Web quota—without blocking local coding.
-</p>
-
-<p>
-  <a href="#why-gemini-collab">Why It Matters</a> ·
-  <a href="#core-capabilities">Capabilities</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="#mcp-tools-reference">MCP Tools</a> ·
-  <a href="#security--boundaries">Security</a> ·
-  <a href="./CHANGELOG.md">Changelog</a>
-</p>
+<img src="./assets/hero.png" alt="Gemini Collab Edge Pro" width="100%" />
 
 </div>
 
----
+<br />
 
-## Why Gemini Collab?
+## Designed for Dual-Agent Flow
 
-| Dimension | Manual Copy-Paste | Pay-As-You-Go API Key | Gemini Collab (Edge Pro) |
-| :--- | :--- | :--- | :--- |
-| **Quota Source** | Gemini Web subscription | Extra per-token API billing | Uses your existing Gemini Web quota separately from Antigravity |
-| **Windows Login Persistence** | Manual tab switching | Static API key | Native Edge session persistence in an isolated profile (no cookie scraping) |
-| **Parallelism & Context** | Blocks workflow, manual copy | Fast, manual prompt assembly | Up to 3 async Edge tabs + auto `git_diff` / `context_files` packing & redaction |
-| **Multimodal Attachments** | Manual drag-and-drop | Requires base64 / upload code | Direct local PNG/PDF/CSV/code upload via `attachments` |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <br />
+      <strong>Persistent Native Edge Login</strong><br /><br />
+      Runs inside a dedicated <code>--user-data-dir</code> on loopback CDP (<code>127.0.0.1:9333</code>). Sign in once in a real Edge window—Edge maintains its own session without touching your daily browser or scraping cookies.
+      <br /><br />
+    </td>
+    <td width="50%" valign="top">
+      <br />
+      <strong>Race-Free 3-Tab Async Pool</strong><br /><br />
+      Dispatch long Neon high-thinking tasks via <code>gemini_web_task_start</code> across up to 3 isolated tabs while Antigravity edits and tests locally. Excess idle tabs automatically reclaim after 10 minutes.
+      <br /><br />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <br />
+      <strong>Auto <code>git_diff</code> &amp; Secret Redaction</strong><br /><br />
+      Pass <code>git_diff</code> or <code>context_files</code> line slices directly. The local MCP reads files without burning Antigravity output tokens, blocks symlinks, sensitive directories, and binaries, and redacts API keys, JWTs, DB URIs, and PEM keys.
+      <br /><br />
+    </td>
+    <td width="50%" valign="top">
+      <br />
+      <strong>Native Vision &amp; Self-Healing</strong><br /><br />
+      Upload local screenshots, mockups, PDFs, or CSVs directly via <code>attachments</code>. Defaults to Neon high thinking with session model inheritance, optional stall <code>fallback_model</code>, and one-call <code>gemini_web_doctor</code> diagnostics.
+      <br /><br />
+    </td>
+  </tr>
+</table>
 
----
+<br />
 
-## Core Capabilities
+## Quick Start
 
-- **Persistent Native Edge Login**: Runs a dedicated `--user-data-dir` profile on loopback-only CDP (`127.0.0.1:9333`). Sign in once in a normal visible Edge window; Edge naturally maintains and rotates cookies without touching your daily browser.
-- **Race-Free 3-Tab Async Pool**: Dispatch background tasks via `gemini_web_task_start` while Antigravity keeps editing and running tests locally. Serialized lock allocation prevents tab collisions, and excess idle tabs auto-reclaim after 10 minutes.
-- **Auto `git_diff` & `context_files` Packing + Secret Redaction**: Pass `git_diff: { cwd, mode }` or `context_files: ["file.ts:1-120"]` so the MCP server reads files locally (zero Antigravity output-token burn), blocks symlinks to sensitive files, `.ssh`/`.aws`/`.kube`/`edge-gemini-profile`, and binary files, and masks API keys, JWTs, DB URIs, and PEM private keys before anything reaches the browser.
-- **Native Multimodal File & Screenshot Uploads**: Pass local images, mockups, PDFs, or CSVs via `attachments` to unlock Gemini Web's vision and large-file analysis directly.
-- **Neon High-Thinking Defaults + Stall Auto-Fallback**: Defaults to `neon` with `high` thinking on new chats, inherits the bound model when resuming a `session_key`, and optionally falls back to `auto` or `helium` if thinking stalls with zero output.
-- **One-Call Diagnostics (`gemini_web_doctor`)**: Verifies Node >= 20, Edge binary, CDP `Edg/` ownership, login readiness, and runs a live DOM selector canary.
-- **7 Built-In Collaboration Presets**: `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `arch_critique`, `bug_diagnosis`, `multimodal_ui`.
+Requires **Windows 10/11**, **Node.js 20+**, and **Microsoft Edge**.
 
----
+**1. Install or upgrade** *(preserves existing custom `mcp_config.json` overrides)*
 
-## Architecture
+```powershell
+git clone https://github.com/wangjin114/gemini-collab.git
+cd gemini-collab
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+**2. Sign in once in the isolated Edge window**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-edge.ps1"
+```
+
+**3. Verify in Antigravity** *(restart Antigravity or toggle the plugin once first)*
+
+```text
+Run gemini_web_doctor to verify my Gemini Collab Edge connection, login state, and live DOM selectors.
+```
+
+<br />
+
+## Division of Labor
+
+Bundled global rules ([`rules/AGENTS.md`](./rules/AGENTS.md)) and runbook ([`skills/gemini-collab/SKILL.md`](./skills/gemini-collab/SKILL.md)) keep responsibilities clean:
+
+| Role | What It Owns |
+| :--- | :--- |
+| **Antigravity** | Requirement breakdown, quick 1–2 file edits, local file writes, builds, tests, Git operations, and final verification |
+| **Gemini Web** | Module & unit-test drafts (`context_files`), specs & docs, visual UI audits (`attachments`), independent `git_diff` & architecture reviews, and parallel side-tasks |
+
+<br />
+
+## Reference
+
+<details>
+<summary><strong>Architecture Overview</strong></summary>
+
+<br />
 
 ```mermaid
 flowchart TB
-    subgraph LOCAL["Local Control Plane (Antigravity + MCP)"]
+    subgraph LOCAL["Local Control Plane"]
         direction LR
-        AGY["Antigravity<br/>Sole Local Writer · Shell · Tests · Git"]
+        AGY["Antigravity<br/>Local Writer · Shell · Tests · Git"]
         MCP["gemini-collab_edge MCP<br/>11 Tools · Singleton CDP"]
         PACK["context-packer.mjs<br/>git_diff · Line Slicing · Secret Redactor"]
-        STORE["session-store.mjs<br/>session_key Map · Async Task Queue"]
+        STORE["session-store.mjs<br/>session_key Map · Async Queue"]
         AGY <--> MCP
         MCP --> PACK
         MCP --> STORE
@@ -78,108 +125,79 @@ flowchart TB
     subgraph EDGE["Isolated Edge Runtime (127.0.0.1:9333)"]
         direction LR
         POOL["Race-Free 3-Tab Pool<br/>Idle Tab Auto-GC"]
-        WEB["gemini.google.com<br/>Neon High · Vision Upload · 2026 Markdown Extractor"]
+        WEB["gemini.google.com<br/>Neon High · Vision Upload · Markdown Extractor"]
         POOL <--> WEB
     end
 
     MCP <-->|Loopback CDP| POOL
 ```
 
----
+</details>
 
-## Quick Start
+<details>
+<summary><strong>All 11 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
 
-### Prerequisites
+<br />
 
-- Windows 10 / 11
-- Node.js 20+
-- Microsoft Edge (pre-installed on Windows)
+| Tool | Purpose | Key Parameters |
+| :--- | :--- | :--- |
+| `gemini_web_doctor` | Environment self-check & live DOM selector canary | — |
+| `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
+| `gemini_web_launch` | Launch or reuse the isolated Edge window | `url` |
+| `gemini_web_ask` | Synchronous turn (Neon High default; inherits bound `session_key` model) | `prompt`, `preset`, `context_files`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model` |
+| `gemini_web_task_start` | Async background task in the 3-tab pool | Same as above + `dedicated_tab`, `wait_seconds` |
+| `gemini_web_task_status` | Poll `task_id` (up to 25s) or list recent tasks | `task_id`, `wait_seconds` |
+| `gemini_web_task_cancel` | Cancel a running task and click Stop in Edge | `task_id` |
+| `gemini_web_list_chats` | Search sidebar history + bound `session_key` entries | `keyword`, `limit` |
+| `gemini_web_read_chat` | Read last N turns by URL or `session_key` as Markdown | `conversation_url`, `session_key`, `max_turns` |
+| `gemini_web_read_last` | Read the latest reply on the active tab | — |
+| `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key` |
 
-### 1. Install or Upgrade (Non-Destructive)
+Built-in `preset` templates: `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `arch_critique`, `bug_diagnosis`, `multimodal_ui`.
 
-```powershell
-git clone https://github.com/wangjin114/gemini-collab.git
-cd gemini-collab
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
+</details>
 
-`install.ps1` verifies Node >= 20, deploys the plugin to `%USERPROFILE%\.gemini\config\plugins\gemini-collab`, writes a UTF-8 (no BOM) `mcp_config.json`, preserves any custom `env` overrides on upgrade, and installs runtime dependencies without downloading extra browser binaries.
+<details>
+<summary><strong>Comparison &amp; Environment Variables</strong></summary>
 
-### 2. Sign In Once
+<br />
 
-1. Restart Antigravity (or toggle **Gemini Collab** off and on in Plugins) to load `gemini-collab_edge`.
-2. Launch the isolated Edge window and sign in to `https://gemini.google.com/app` once:
+| Dimension | Manual Copy-Paste | Pay-As-You-Go API Key | Gemini Collab |
+| :--- | :--- | :--- | :--- |
+| **Quota Source** | Gemini Web subscription | Extra per-token billing | Separate Gemini Web quota |
+| **Windows Persistence** | Manual tab switching | Static API key | Native isolated Edge session |
+| **Context &amp; Parallelism** | Blocks workflow | Manual prompt assembly | 3 async tabs + auto `git_diff` redaction |
+| **Multimodal Uploads** | Manual drag-and-drop | Custom upload code | Direct local `attachments` |
 
-```powershell
-powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-edge.ps1"
-```
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `GEMINI_EDGE_PORT` | `9333` | Loopback CDP port (`127.0.0.1` only) |
+| `GEMINI_EDGE_PROFILE` | `%USERPROFILE%\.gemini\edge-gemini-profile` | Isolated Edge profile path |
+| `GEMINI_DEFAULT_MODEL` | `neon` | Default model (`neon` / `auto` / `helium`) |
+| `GEMINI_DEFAULT_THINKING` | `high` | Default Neon thinking (`high` / `medium` / `low`) |
+| `GEMINI_MAX_TABS` | `3` | Concurrent tab cap (1–4) |
 
-### 3. 30-Second First Verification
+</details>
 
-In any Antigravity chat, paste this prompt:
+<details>
+<summary><strong>Security Boundaries &amp; Uninstall</strong></summary>
 
-```text
-Run gemini_web_doctor to verify my Gemini Collab Edge connection, login state, and live DOM selectors.
-```
+<br />
 
-To uninstall cleanly (keeping your Edge login profile by default):
+- **Loopback Only &amp; Edge Verified**: Binds strictly to `127.0.0.1` and verifies `/json/version` belongs to `Edg/` before connecting.
+- **Human-in-the-Loop Auth**: Pauses immediately with `LOGIN_REQUIRED` or `VERIFICATION_REQUIRED` when Google asks for login or verification—never attempts to bypass checks.
+- **Defense-in-Depth Redaction**: Resolves symlinks via `realpathSync`, blocks `.env`, `cookie.txt`, `oauth_creds.json`, `*.pem`, `*.key`, `.ssh`, `.aws`, `.kube`, `edge-gemini-profile`, skips binaries, and masks API keys, JWTs, Bearer tokens, DB URIs, and PEM private keys.
+
+Uninstall cleanly (preserves your Edge login profile by default; pass `-RemoveProfile` to delete it too):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
----
+</details>
 
-## Dual-Agent Division of Labor
+<br />
 
-Bundled rules ([`rules/AGENTS.md`](./rules/AGENTS.md)) and runbook ([`skills/gemini-collab/SKILL.md`](./skills/gemini-collab/SKILL.md)) establish a clear, practical split:
-
-| Agent | Responsibilities |
-| :--- | :--- |
-| **Gemini Web** (Separate Web Quota) | Draft new modules & unit tests from `context_files`, write specs & READMEs, inspect attached UI screenshots (`multimodal_ui`), review `git_diff` before delivery, run parallel background side-tasks |
-| **Antigravity** (Sole Local Executor) | Break down requirements, handle quick 1–2 file edits directly, select redacted context, review and write all local code/docs to disk, run builds & tests, manage Git, and perform final verification |
-
----
-
-## MCP Tools Reference
-
-Registered server name: `gemini-collab_edge`
-
-| Tool | Purpose | Key Parameters |
-| :--- | :--- | :--- |
-| `gemini_web_doctor` | Full environment self-check & live DOM selector canary | None |
-| `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
-| `gemini_web_launch` | Launch or reuse the isolated Edge window | `url` |
-| `gemini_web_ask` | Synchronous turn (Neon High default; inherits bound `session_key` model) | `prompt`, `preset`, `context_files`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model` |
-| `gemini_web_task_start` | Async background task using the 3-tab pool | Same as above + `dedicated_tab`, `wait_seconds` |
-| `gemini_web_task_status` | Poll `task_id` (long-poll up to 25s) or list recent tasks | `task_id`, `wait_seconds` |
-| `gemini_web_task_cancel` | Cancel a running task and click Stop in its Edge tab | `task_id` |
-| `gemini_web_list_chats` | Search recent sidebar chats + bound `session_key` registry | `keyword`, `limit` |
-| `gemini_web_read_chat` | Read last N turns by `conversation_url` or `session_key` as Markdown | `conversation_url`, `session_key`, `max_turns` |
-| `gemini_web_read_last` | Read the latest reply on the active tab | None |
-| `gemini_web_new_chat` | Open a clean new chat and optionally clear a `session_key` | `session_key` |
-
-### Environment Variables
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `GEMINI_EDGE_PORT` | `9333` | Loopback CDP port (strictly bound to `127.0.0.1`) |
-| `GEMINI_EDGE_PROFILE` | `%USERPROFILE%\.gemini\edge-gemini-profile` | Isolated Edge user-data directory |
-| `GEMINI_DEFAULT_MODEL` | `neon` | Default model (`neon` / `auto` / `helium`) |
-| `GEMINI_DEFAULT_THINKING` | `high` | Default Neon thinking level (`high` / `medium` / `low`) |
-| `GEMINI_MAX_TABS` | `3` | Maximum concurrent Gemini tabs (1–4) |
-
----
-
-## Security & Boundaries
-
-- **Loopback Only & Edge Verified**: CDP binds strictly to `127.0.0.1` and verifies `/json/version` reports Microsoft Edge (`Edg/`) before attaching.
-- **Zero Cookie Scraping**: Never reads or decrypts your daily browser profile.
-- **Human-in-the-Loop Auth**: Immediately pauses with `LOGIN_REQUIRED` or `VERIFICATION_REQUIRED` when Google prompts for login or verification—never attempts to bypass checks.
-- **Defense-in-Depth Redaction**: Resolves symlinks via `realpathSync`, blocks `.env`, `cookie.txt`, `oauth_creds.json`, `*.pem`, `*.key`, `.ssh`, `.aws`, `.kube`, `edge-gemini-profile`, skips binary files, and redacts API keys, JWTs, Bearer tokens, DB URIs, and private key blocks.
-
----
-
-## License
-
-Released under the [MIT License](./LICENSE).
+<div align="center">
+  <sub>Released under the <a href="./LICENSE">MIT License</a> · Built for <a href="https://antigravity.google">Antigravity</a></sub>
+</div>
