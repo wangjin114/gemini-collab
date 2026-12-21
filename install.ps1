@@ -47,7 +47,7 @@ $mcpConfig = @{
   }
 }
 $mcpJson = $mcpConfig | ConvertTo-Json -Depth 5
-Set-Content -Path (Join-Path $InstallDir "mcp_config.json") -Value $mcpJson -Encoding UTF8
+[System.IO.File]::WriteAllText((Join-Path $InstallDir "mcp_config.json"), ($mcpJson + "`n"), [System.Text.UTF8Encoding]::new($false))
 
 Write-Host "Installing MCP server dependencies..." -ForegroundColor Cyan
 Push-Location (Join-Path $InstallDir "server")
