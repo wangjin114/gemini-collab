@@ -1,11 +1,11 @@
 {
   "name": "gemini-collab",
-  "displayName": "Gemini Collab (Edge Pro)",
-  "version": "3.1.0",
+  "displayName": "Gemini Collab (Chrome & Edge)",
+  "version": "3.2.0",
   "logo": "assets/logo.png",
   "author": "wangjin114",
   "repository": "https://github.com/wangjin114/gemini-collab",
-  "description": "Antigravity + Gemini 网页版增强协作插件：基于隔离 Microsoft Edge 持久登录，提供无竞态三标签异步并发池、session_key 自动续聊、原生多模态文件直传、git_diff 与本地上下文自动脱敏打包、gemini_web_doctor 自检以及 Neon 高思考卡顿自愈。",
+  "description": "Antigravity + Gemini 网页版增强协作插件：支持隔离 Google Chrome 与 Microsoft Edge 双浏览器持久登录，提供无竞态三标签异步并发池、session_key 自动续聊、原生多模态文件直传、git_diff 与本地上下文自动脱敏打包、gemini_web_doctor 自检以及 Neon 高思考卡顿自愈。",
   "suggestedPrompts": [
     "运行 gemini_web_doctor 检查专属 Edge 登录态、端口归属和页面选择器健康状况",
     "用 git_diff 自动脱敏打包当前代码改动，异步派给 Gemini 网页版做独立代码审查",

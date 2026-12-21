@@ -1,6 +1,6 @@
 ---
 name: gemini-collab
-description: Orchestrate practical dual-agent work sharing between Antigravity (local workspace, edits, shell, tests, git) and the dedicated Microsoft Edge Gemini Web MCP (`gemini-collab_edge`, persistent Edge login). Supports race-free 3-tab async background tasks, `session_key` auto-binding with model inheritance, sidebar chat search/read, native multimodal file/image uploads (`attachments`), automatic local `context_files` and `git_diff` packing + symlink/binary-safe secret redaction, `gemini_web_doctor` diagnostics, collaboration presets, Neon high-thinking defaults, and stall auto-fallback.
+description: Orchestrate practical dual-agent work sharing between Antigravity (local workspace, edits, shell, tests, git) and the dedicated Google Chrome or Microsoft Edge Gemini Web MCP (`gemini-collab_edge`, persistent browser login). Supports race-free 3-tab async background tasks, `session_key` auto-binding with model inheritance, sidebar chat search/read, native multimodal file/image uploads (`attachments`), automatic local `context_files` and `git_diff` packing + symlink/binary-safe secret redaction, `gemini_web_doctor` diagnostics, collaboration presets, Neon high-thinking defaults, and stall auto-fallback.
 ---
 
 # Antigravity + Gemini Web (Edge Pro v3.1) Runbook

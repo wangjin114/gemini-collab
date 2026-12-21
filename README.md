@@ -7,13 +7,13 @@
 <h1>Gemini Collab</h1>
 
 <p>
-  <strong>Antigravity × Gemini Web, bridged through an isolated Microsoft Edge profile.</strong><br />
+  <strong>Antigravity × Gemini Web, bridged through an isolated Google Chrome or Microsoft Edge profile.</strong><br />
   Sign in once. Run up to three async Gemini Web tabs in parallel while Antigravity codes locally.
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases"><img src="https://img.shields.io/badge/v3.1.0-111827?style=flat-square&labelColor=090D16" alt="v3.1.0" /></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Windows%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Windows Edge" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases"><img src="https://img.shields.io/badge/v3.2.0-111827?style=flat-square&labelColor=090D16" alt="v3.2.0" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
   <a href="#reference"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -36,8 +36,8 @@
   <tr>
     <td width="50%" valign="top">
       <br />
-      <strong>Persistent Native Edge Login</strong><br /><br />
-      Runs inside a dedicated <code>--user-data-dir</code> on loopback CDP (<code>127.0.0.1:9333</code>). Sign in once in a real Edge window—Edge maintains its own session without touching your daily browser or scraping cookies.
+      <strong>Persistent Chrome &amp; Edge Login</strong><br /><br />
+      Runs inside a dedicated <code>--user-data-dir</code> per browser on loopback CDP (<code>127.0.0.1:9333</code>). Sign in once in a real Google Chrome or Microsoft Edge window—the browser maintains its own session without touching your daily profile or scraping cookies.
       <br /><br />
     </td>
     <td width="50%" valign="top">
@@ -67,9 +67,9 @@
 
 ## Quick Start
 
-Requires **Windows 10/11**, **Node.js 20+**, and **Microsoft Edge**.
+Requires **Windows 10/11**, **Node.js 20+**, and **Google Chrome** or **Microsoft Edge**.
 
-**1. Install or upgrade** *(preserves existing custom `mcp_config.json` overrides)*
+**1. Install or upgrade** *(preserves existing custom `mcp_config.json` overrides; pass `-Browser chrome` or `-Browser edge` to pin a browser)*
 
 ```powershell
 git clone https://github.com/wangjin114/gemini-collab.git
@@ -77,16 +77,16 @@ cd gemini-collab
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-**2. Sign in once in the isolated Edge window**
+**2. Sign in once in the isolated Chrome or Edge window**
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-edge.ps1"
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-browser.ps1"
 ```
 
 **3. Verify in Antigravity** *(restart Antigravity or toggle the plugin once first)*
 
 ```text
-Run gemini_web_doctor to verify my Gemini Collab Edge connection, login state, and live DOM selectors.
+Run gemini_web_doctor to verify my Gemini Collab Chrome/Edge connection, login state, and live DOM selectors.
 ```
 
 <br />
@@ -122,7 +122,7 @@ flowchart TB
         MCP --> STORE
     end
 
-    subgraph EDGE["Isolated Edge Runtime (127.0.0.1:9333)"]
+    subgraph EDGE["Isolated Chrome / Edge Runtime (127.0.0.1:9333)"]
         direction LR
         POOL["Race-Free 3-Tab Pool<br/>Idle Tab Auto-GC"]
         WEB["gemini.google.com<br/>Neon High · Vision Upload · Markdown Extractor"]
@@ -143,7 +143,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | `gemini_web_doctor` | Environment self-check & live DOM selector canary | — |
 | `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
-| `gemini_web_launch` | Launch or reuse the isolated Edge window | `url` |
+| `gemini_web_launch` | Launch or reuse an isolated Chrome or Edge window | `url`, `browser` (`auto`/`edge`/`chrome`) |
 | `gemini_web_ask` | Synchronous turn (Neon High default; inherits bound `session_key` model) | `prompt`, `preset`, `context_files`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model` |
 | `gemini_web_task_start` | Async background task in the 3-tab pool | Same as above + `dedicated_tab`, `wait_seconds` |
 | `gemini_web_task_status` | Poll `task_id` (up to 25s) or list recent tasks | `task_id`, `wait_seconds` |
@@ -171,8 +171,9 @@ Built-in `preset` templates: `draft_code`, `draft_tests`, `draft_docs`, `review_
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `GEMINI_EDGE_PORT` | `9333` | Loopback CDP port (`127.0.0.1` only) |
-| `GEMINI_EDGE_PROFILE` | `%USERPROFILE%\.gemini\edge-gemini-profile` | Isolated Edge profile path |
+| `GEMINI_BROWSER` | `auto` | Preferred browser (`auto` / `edge` / `chrome`) |
+| `GEMINI_EDGE_PORT` | `9333` | Loopback CDP port (`127.0.0.1` only; also `GEMINI_BROWSER_PORT`) |
+| `GEMINI_EDGE_PROFILE` | `~/.gemini/<brand>-gemini-profile` | Optional explicit profile path (auto-isolated per browser brand) |
 | `GEMINI_DEFAULT_MODEL` | `neon` | Default model (`neon` / `auto` / `helium`) |
 | `GEMINI_DEFAULT_THINKING` | `high` | Default Neon thinking (`high` / `medium` / `low`) |
 | `GEMINI_MAX_TABS` | `3` | Concurrent tab cap (1–4) |
@@ -184,7 +185,7 @@ Built-in `preset` templates: `draft_code`, `draft_tests`, `draft_docs`, `review_
 
 <br />
 
-- **Loopback Only &amp; Edge Verified**: Binds strictly to `127.0.0.1` and verifies `/json/version` belongs to `Edg/` before connecting.
+- **Loopback Only &amp; Browser Verified**: Binds strictly to `127.0.0.1` and verifies `/json/version` belongs to Google Chrome or Microsoft Edge before connecting.
 - **Human-in-the-Loop Auth**: Pauses immediately with `LOGIN_REQUIRED` or `VERIFICATION_REQUIRED` when Google asks for login or verification—never attempts to bypass checks.
 - **Defense-in-Depth Redaction**: Resolves symlinks via `realpathSync`, blocks `.env`, `cookie.txt`, `oauth_creds.json`, `*.pem`, `*.key`, `.ssh`, `.aws`, `.kube`, `edge-gemini-profile`, skips binaries, and masks API keys, JWTs, Bearer tokens, DB URIs, and PEM private keys.
 

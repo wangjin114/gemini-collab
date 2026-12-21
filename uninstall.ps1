@@ -14,14 +14,19 @@ if (Test-Path $InstallDir) {
   Write-Host "Plugin directory not found (already removed): $InstallDir" -ForegroundColor Yellow
 }
 
-$profileDir = Join-Path $env:USERPROFILE ".gemini\edge-gemini-profile"
+$profileDirs = @(
+  (Join-Path $env:USERPROFILE ".gemini\edge-gemini-profile"),
+  (Join-Path $env:USERPROFILE ".gemini\chrome-gemini-profile")
+)
 if ($RemoveProfile) {
-  if (Test-Path $profileDir) {
-    Remove-Item -Recurse -Force $profileDir
-    Write-Host "Removed isolated Edge profile: $profileDir" -ForegroundColor Green
+  foreach ($pd in $profileDirs) {
+    if (Test-Path $pd) {
+      Remove-Item -Recurse -Force $pd
+      Write-Host "Removed isolated browser profile: $pd" -ForegroundColor Green
+    }
   }
 } else {
-  Write-Host "Kept isolated Edge profile ($profileDir) so your login persists if you reinstall. Pass -RemoveProfile to delete it." -ForegroundColor Cyan
+  Write-Host "Kept isolated Chrome/Edge profiles so your login persists if you reinstall. Pass -RemoveProfile to delete them." -ForegroundColor Cyan
 }
 
 $sessionsFile = Join-Path $env:USERPROFILE ".gemini\edge-gemini-sessions.json"

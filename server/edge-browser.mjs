@@ -4,11 +4,24 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const EDGE_PORT = Number(process.env.GEMINI_EDGE_PORT || 9333);
+export const EDGE_PORT = Number(
+  process.env.GEMINI_BROWSER_PORT || process.env.GEMINI_EDGE_PORT || 9333
+);
 export const CDP_BASE = `http://127.0.0.1:${EDGE_PORT}`;
+export const BROWSER_PREFERENCE = (
+  process.env.GEMINI_BROWSER || "auto"
+).toLowerCase();
+export const EXPLICIT_PROFILE_DIR =
+  process.env.GEMINI_BROWSER_PROFILE || process.env.GEMINI_EDGE_PROFILE || "";
 export const PROFILE_DIR =
-  process.env.GEMINI_EDGE_PROFILE ||
-  path.join(os.homedir(), ".gemini", "edge-gemini-profile");
+  EXPLICIT_PROFILE_DIR ||
+  path.join(
+    os.homedir(),
+    ".gemini",
+    BROWSER_PREFERENCE === "chrome"
+      ? "chrome-gemini-profile"
+      : "edge-gemini-profile"
+  );
 export const GEMINI_HOME_URL = "https://gemini.google.com/app";
 export const DEFAULT_MODEL = (
   process.env.GEMINI_DEFAULT_MODEL || "neon"
@@ -41,10 +54,12 @@ export function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-export function findEdgeExecutable() {
-  const candidates = [process.env.GEMINI_EDGE_PATH];
+export function findAllBrowsers() {
+  const edgeCandidates = [];
+  const chromeCandidates = [];
+
   if (process.platform === "win32") {
-    candidates.push(
+    edgeCandidates.push(
       "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
       "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
       process.env.LOCALAPPDATA
@@ -57,24 +72,119 @@ export function findEdgeExecutable() {
           )
         : null
     );
+    chromeCandidates.push(
+      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+      process.env.LOCALAPPDATA
+        ? path.join(
+            process.env.LOCALAPPDATA,
+            "Google",
+            "Chrome",
+            "Application",
+            "chrome.exe"
+          )
+        : null
+    );
   } else if (process.platform === "darwin") {
-    candidates.push(
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    edgeCandidates.push(
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+    );
+    chromeCandidates.push(
       "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     );
   } else {
-    candidates.push(
+    edgeCandidates.push(
       "/usr/bin/microsoft-edge",
-      "/usr/bin/microsoft-edge-stable",
+      "/usr/bin/microsoft-edge-stable"
+    );
+    chromeCandidates.push(
       "/usr/bin/google-chrome",
-      "/usr/bin/chromium"
+      "/usr/bin/google-chrome-stable",
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser"
     );
   }
 
-  for (const p of candidates.filter(Boolean)) {
-    if (fs.existsSync(p)) return p;
+  const pickFirst = (list) => {
+    for (const p of list.filter(Boolean)) {
+      if (fs.existsSync(p)) return p;
+    }
+    return null;
+  };
+
+  return {
+    edge: pickFirst(edgeCandidates),
+    chrome: pickFirst(chromeCandidates),
+  };
+}
+
+export function resolveBrowserAndProfile(preferred = BROWSER_PREFERENCE) {
+  const explicitPath =
+    process.env.GEMINI_BROWSER_PATH || process.env.GEMINI_EDGE_PATH || "";
+  if (explicitPath && fs.existsSync(explicitPath)) {
+    const isChrome = /chrome/i.test(path.basename(explicitPath)) && !/edge/i.test(path.basename(explicitPath));
+    const brand = isChrome ? "chrome" : "edge";
+    const profileDir =
+      EXPLICIT_PROFILE_DIR ||
+      path.join(os.homedir(), ".gemini", `${brand}-gemini-profile`);
+    return { brand, executable: explicitPath, profileDir };
   }
-  return null;
+
+  const found = findAllBrowsers();
+  const pref = String(preferred || "auto").toLowerCase();
+
+  let brand = null;
+  let executable = null;
+
+  if (pref === "chrome") {
+    if (found.chrome) {
+      brand = "chrome";
+      executable = found.chrome;
+    } else if (found.edge) {
+      brand = "edge";
+      executable = found.edge;
+    }
+  } else if (pref === "edge") {
+    if (found.edge) {
+      brand = "edge";
+      executable = found.edge;
+    } else if (found.chrome) {
+      brand = "chrome";
+      executable = found.chrome;
+    }
+  } else {
+    // auto: preserve existing Edge login profile if present, else pick Chrome or Edge cleanly
+    const edgeProfileExists = fs.existsSync(
+      path.join(os.homedir(), ".gemini", "edge-gemini-profile")
+    );
+    const chromeProfileExists = fs.existsSync(
+      path.join(os.homedir(), ".gemini", "chrome-gemini-profile")
+    );
+    if (chromeProfileExists && !edgeProfileExists && found.chrome) {
+      brand = "chrome";
+      executable = found.chrome;
+    } else if (found.edge) {
+      brand = "edge";
+      executable = found.edge;
+    } else if (found.chrome) {
+      brand = "chrome";
+      executable = found.chrome;
+    }
+  }
+
+  const profileDir =
+    EXPLICIT_PROFILE_DIR ||
+    path.join(
+      os.homedir(),
+      ".gemini",
+      brand === "chrome" ? "chrome-gemini-profile" : "edge-gemini-profile"
+    );
+
+  return { brand, executable, profileDir };
+}
+
+export function findEdgeExecutable(preferred = BROWSER_PREFERENCE) {
+  return resolveBrowserAndProfile(preferred).executable;
 }
 
 export async function fetchCdpVersion() {
@@ -86,25 +196,33 @@ export async function fetchCdpVersion() {
     const data = await res.json();
     const browserStr = String(data?.Browser || "");
     const isEdge = /Edg\/|Microsoft Edge/i.test(browserStr);
+    const isChrome =
+      !isEdge &&
+      /(?:^|\/|\s)(?:Chrome|HeadlessChrome|Chromium)\//i.test(browserStr) &&
+      !/Electron/i.test(browserStr);
+    const brand = isEdge ? "edge" : isChrome ? "chrome" : "unknown";
     return {
       ...data,
       _isEdge: isEdge,
+      _isChrome: isChrome,
+      _browserBrand: brand,
+      _isSupportedBrowser: isEdge || isChrome,
     };
   } catch {
     return null;
   }
 }
 
-function detectProfileHolderOnWindows() {
+function detectProfileHolderOnWindows(profileDir = PROFILE_DIR) {
   if (process.platform !== "win32") return false;
   try {
-    const escaped = PROFILE_DIR.replace(/'/g, "''");
+    const escaped = profileDir.replace(/'/g, "''");
     const out = execFileSync(
       "powershell",
       [
         "-NoProfile",
         "-Command",
-        `@(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -like '*${escaped}*' }).Count`,
+        `@(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${escaped}*' }).Count`,
       ],
       { encoding: "utf8", timeout: 4000, windowsHide: true }
     ).trim();
@@ -114,28 +232,37 @@ function detectProfileHolderOnWindows() {
   }
 }
 
-export async function launchDedicatedEdge(url = GEMINI_HOME_URL) {
+export async function launchDedicatedEdge(
+  url = GEMINI_HOME_URL,
+  preferredBrowser = BROWSER_PREFERENCE
+) {
   const existing = await fetchCdpVersion();
   if (existing) {
-    if (!existing._isEdge && process.platform === "win32") {
+    if (!existing._isSupportedBrowser) {
       throw new Error(
-        `Port ${EDGE_PORT} is already occupied by a non-Edge browser (${existing.Browser}). Change GEMINI_EDGE_PORT in mcp_config.json to an unused loopback port.`
+        `Port ${EDGE_PORT} is already occupied by an unsupported process (${existing.Browser}). Change GEMINI_EDGE_PORT / GEMINI_BROWSER_PORT in mcp_config.json.`
       );
     }
-    return { launched: false, already_running: true, version: existing };
+    return {
+      launched: false,
+      already_running: true,
+      browser_brand: existing._browserBrand,
+      version: existing,
+    };
   }
 
-  const edgeExe = findEdgeExecutable();
-  if (!edgeExe) {
+  const { brand, executable, profileDir } =
+    resolveBrowserAndProfile(preferredBrowser);
+  if (!executable) {
     throw new Error(
-      "Microsoft Edge executable not found. Set GEMINI_EDGE_PATH if installed in a custom location."
+      "Neither Microsoft Edge nor Google Chrome was found. Install Edge or Chrome, or set GEMINI_BROWSER_PATH in mcp_config.json."
     );
   }
 
-  fs.mkdirSync(PROFILE_DIR, { recursive: true });
+  fs.mkdirSync(profileDir, { recursive: true });
 
   const args = [
-    `--user-data-dir=${PROFILE_DIR}`,
+    `--user-data-dir=${profileDir}`,
     `--remote-debugging-port=${EDGE_PORT}`,
     "--remote-debugging-address=127.0.0.1",
     "--no-first-run",
@@ -143,7 +270,7 @@ export async function launchDedicatedEdge(url = GEMINI_HOME_URL) {
     url,
   ];
 
-  const child = spawn(edgeExe, args, {
+  const child = spawn(executable, args, {
     detached: true,
     stdio: "ignore",
     windowsHide: false,
@@ -154,25 +281,32 @@ export async function launchDedicatedEdge(url = GEMINI_HOME_URL) {
   while (Date.now() < deadline) {
     const ver = await fetchCdpVersion();
     if (ver) {
-      if (!ver._isEdge && process.platform === "win32") {
+      if (!ver._isSupportedBrowser) {
         throw new Error(
-          `Port ${EDGE_PORT} responded with ${ver.Browser} instead of Microsoft Edge. Pick another GEMINI_EDGE_PORT.`
+          `Port ${EDGE_PORT} responded with unsupported browser "${ver.Browser}". Pick another loopback port.`
         );
       }
-      return { launched: true, already_running: false, version: ver, edgeExe };
+      return {
+        launched: true,
+        already_running: false,
+        browser_brand: ver._browserBrand || brand,
+        profile_dir: profileDir,
+        version: ver,
+        edgeExe: executable,
+      };
     }
     await sleep(400);
   }
 
-  const profileHeld = detectProfileHolderOnWindows();
+  const profileHeld = detectProfileHolderOnWindows(profileDir);
   if (profileHeld) {
     throw new Error(
-      `An existing msedge.exe process is holding profile "${PROFILE_DIR}" without --remote-debugging-port=${EDGE_PORT}. Close that Edge window first, then retry launch.`
+      `An existing ${brand || "browser"} process is holding profile "${profileDir}" without --remote-debugging-port=${EDGE_PORT}. Close that isolated window first, then retry launch.`
     );
   }
 
   throw new Error(
-    `Dedicated Edge launched (${edgeExe}) but CDP on ${CDP_BASE} did not become ready within 15s.`
+    `Dedicated ${brand || "browser"} launched (${executable}) but CDP on ${CDP_BASE} did not become ready within 15s.`
   );
 }
 
@@ -186,9 +320,9 @@ export async function connectEdge() {
 
   const ver = await fetchCdpVersion();
   if (!ver) return null;
-  if (!ver._isEdge && process.platform === "win32") {
+  if (!ver._isSupportedBrowser) {
     throw new Error(
-      `Refusing to connect: ${CDP_BASE} belongs to "${ver.Browser}", not Microsoft Edge. Update GEMINI_EDGE_PORT.`
+      `Refusing to connect: ${CDP_BASE} belongs to "${ver.Browser}", not Google Chrome or Microsoft Edge. Update GEMINI_EDGE_PORT.`
     );
   }
 
@@ -578,7 +712,8 @@ export async function inspectPageState(page) {
 
 export async function runDoctorDiagnostics() {
   const nodeMajor = Number(process.versions.node.split(".")[0]);
-  const edgeExe = findEdgeExecutable();
+  const browsers = findAllBrowsers();
+  const resolved = resolveBrowserAndProfile();
   const ver = await fetchCdpVersion();
 
   const report = {
@@ -589,19 +724,24 @@ export async function runDoctorDiagnostics() {
         value: process.version,
         required: ">=20.0.0",
       },
-      edge_executable: {
-        ok: Boolean(edgeExe),
-        path: edgeExe,
+      browsers_detected: {
+        ok: Boolean(browsers.edge || browsers.chrome || resolved.executable),
+        preference: BROWSER_PREFERENCE,
+        selected_brand: resolved.brand,
+        selected_path: resolved.executable,
+        edge: browsers.edge,
+        chrome: browsers.chrome,
       },
       profile_dir: {
-        ok: fs.existsSync(PROFILE_DIR),
-        path: PROFILE_DIR,
+        ok: fs.existsSync(resolved.profileDir),
+        path: resolved.profileDir,
       },
       cdp_endpoint: {
-        ok: Boolean(ver && (ver._isEdge || process.platform !== "win32")),
+        ok: Boolean(ver && ver._isSupportedBrowser),
         url: CDP_BASE,
         browser: ver?.Browser || null,
-        is_edge: ver ? ver._isEdge : null,
+        browser_brand: ver?._browserBrand || null,
+        is_supported_browser: ver ? ver._isSupportedBrowser : null,
       },
       gemini_page: null,
       dom_canary: null,
@@ -613,21 +753,21 @@ export async function runDoctorDiagnostics() {
   if (nodeMajor < 20) {
     report.recommendations.push("Upgrade Node.js to version 20 or newer.");
   }
-  if (!edgeExe) {
+  if (!resolved.executable) {
     report.recommendations.push(
-      "Install Microsoft Edge or set GEMINI_EDGE_PATH in mcp_config.json."
+      "Install Google Chrome or Microsoft Edge, or set GEMINI_BROWSER_PATH in mcp_config.json."
     );
   }
   if (!ver) {
     report.recommendations.push(
-      "Dedicated Edge is not running yet. Run gemini_web_launch or scripts/launch-gemini-edge.ps1."
+      "Dedicated Chrome/Edge browser is not running yet. Run gemini_web_launch or scripts/launch-gemini-browser.ps1."
     );
     report.ok = false;
     return report;
   }
-  if (!ver._isEdge && process.platform === "win32") {
+  if (!ver._isSupportedBrowser) {
     report.recommendations.push(
-      `Port ${EDGE_PORT} is occupied by ${ver.Browser}. Change GEMINI_EDGE_PORT to another free port.`
+      `Port ${EDGE_PORT} is occupied by unsupported process "${ver.Browser}". Change GEMINI_EDGE_PORT to another free loopback port.`
     );
     report.ok = false;
     return report;
@@ -1006,6 +1146,12 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
           )
           .forEach((n) => n.remove());
         md = (clone.textContent || "").trim();
+      }
+      const imgs = Array.from(container.querySelectorAll("img"))
+        .filter((im) => (im.naturalWidth || 0) >= 128 && (im.currentSrc || im.src))
+        .map((im) => `![Generated Image](${im.currentSrc || im.src})`);
+      if (imgs.length > 0) {
+        md = md ? `${md}\n\n${imgs.join("\n")}` : imgs.join("\n");
       }
       return md;
     }

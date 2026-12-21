@@ -1,6 +1,6 @@
-# Antigravity + Gemini 网页版（独立 Edge 增强插件）双端协作分工规则
+# Antigravity + Gemini 网页版（Chrome / Edge 独立增强插件）双端协作分工规则
 
-启用 `gemini-collab` 插件后，Antigravity 与专属 Microsoft Edge 里的 `gemini.google.com` 网页版（`gemini-collab_edge` MCP，原生持久登录）按以下分工实质协作。
+启用 `gemini-collab` 插件后，Antigravity 与专属隔离 Google Chrome 或 Microsoft Edge 里的 `gemini.google.com` 网页版（`gemini-collab_edge` MCP，原生持久登录）按以下分工实质协作。
 
 ## 1. 实质分工（谁适合干什么活）
 

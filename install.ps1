@@ -1,6 +1,8 @@
-# One-click Windows installer & non-destructive upgrader for Gemini Collab (Edge Pro).
+# One-click Windows installer & non-destructive upgrader for Gemini Collab (Chrome & Edge).
 param(
   [string]$InstallDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\gemini-collab"),
+  [ValidateSet("auto", "edge", "chrome")]
+  [string]$Browser = "auto",
   [int]$EdgePort = 9333,
   [string]$DefaultModel = "neon",
   [string]$DefaultThinking = "high"
@@ -24,7 +26,7 @@ if ($nodeVerRaw -match '^v(\d+)') {
   }
 }
 
-Write-Host "Installing Gemini Collab (v3.1.0) to $InstallDir (Node $nodeVerRaw)..." -ForegroundColor Cyan
+Write-Host "Installing Gemini Collab (v3.2.0) to $InstallDir (Node $nodeVerRaw, Browser: $Browser)..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 foreach ($rel in @("plugin.json", "README.md", "README.zh-CN.md", "CHANGELOG.md", "LICENSE")) {
@@ -45,12 +47,11 @@ foreach ($sub in @("assets", "rules", "skills", "scripts", "server")) {
 
 # Preserve existing custom env overrides when upgrading an existing installation
 $mcpPath = Join-Path $InstallDir "mcp_config.json"
-$profileDir = Join-Path $env:USERPROFILE ".gemini\edge-gemini-profile"
 $serverEntry = Join-Path $InstallDir "server\index.mjs"
 
 $mergedEnv = [ordered]@{
+  GEMINI_BROWSER          = $Browser
   GEMINI_EDGE_PORT        = "$EdgePort"
-  GEMINI_EDGE_PROFILE     = $profileDir
   GEMINI_DEFAULT_MODEL    = $DefaultModel
   GEMINI_DEFAULT_THINKING = $DefaultThinking
 }
@@ -101,5 +102,5 @@ try {
 Write-Host ""
 Write-Host "Installation complete!" -ForegroundColor Green
 Write-Host "1. Restart Antigravity (or toggle gemini-collab off/on) to reload the MCP server." -ForegroundColor Yellow
-Write-Host "2. Run scripts\launch-gemini-edge.ps1 once to sign in to gemini.google.com in your isolated Edge profile." -ForegroundColor Yellow
+Write-Host "2. Run scripts\launch-gemini-browser.ps1 (or pass -Browser chrome / -Browser edge) once to sign in at gemini.google.com." -ForegroundColor Yellow
 Write-Host "3. Verify in Antigravity by asking: 'Run gemini_web_doctor to verify Gemini Collab health'." -ForegroundColor Yellow

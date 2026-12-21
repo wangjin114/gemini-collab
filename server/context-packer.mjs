@@ -17,7 +17,7 @@ const BLOCKED_BASENAME_PATTERNS = [
 ];
 
 const BLOCKED_DIR_SEGMENT_RX =
-  /(^|[\\/])(\.ssh|\.aws|\.kube|\.gnupg|edge-gemini-profile)([\\/]|$)/i;
+  /(^|[\\/])(\.ssh|\.aws|\.kube|\.gnupg|\.git-credentials|edge-gemini-profile|chrome-gemini-profile)([\\/]|$)/i;
 
 const SECRET_REGEXES = [
   {

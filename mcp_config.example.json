@@ -6,8 +6,8 @@
         "<USERPROFILE>\\.gemini\\config\\plugins\\gemini-collab\\server\\index.mjs"
       ],
       "env": {
+        "GEMINI_BROWSER": "auto",
         "GEMINI_EDGE_PORT": "9333",
-        "GEMINI_EDGE_PROFILE": "<USERPROFILE>\\.gemini\\edge-gemini-profile",
         "GEMINI_DEFAULT_MODEL": "neon",
         "GEMINI_DEFAULT_THINKING": "high"
       }

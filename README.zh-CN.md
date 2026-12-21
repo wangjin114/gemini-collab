@@ -7,13 +7,13 @@
 <h1>Gemini Collab</h1>
 
 <p>
-  <strong>通过隔离 Microsoft Edge，将 Antigravity 与 Gemini 网页版连成双端工程小队。</strong><br />
+  <strong>通过隔离 Google Chrome 或 Microsoft Edge，将 Antigravity 与 Gemini 网页版连成双端工程小队。</strong><br />
   一次登录长期保持。Antigravity 专注本地写码与测试，云端并行跑最多 3 个异步标签页。
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases"><img src="https://img.shields.io/badge/v3.1.0-111827?style=flat-square&labelColor=090D16" alt="v3.1.0" /></a>
-  <a href="#快速开始"><img src="https://img.shields.io/badge/Windows%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Windows Edge" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases"><img src="https://img.shields.io/badge/v3.2.0-111827?style=flat-square&labelColor=090D16" alt="v3.2.0" /></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -36,8 +36,8 @@
   <tr>
     <td width="50%" valign="top">
       <br />
-      <strong>Windows 原生持久登录</strong><br /><br />
-      独立 <code>--user-data-dir</code> 配置目录搭配本机回环调试协议（<code>127.0.0.1:9333</code>）。在真实 Edge 窗口正常登录一次即可长期保持，完全不碰日常浏览器，零 Cookie 破解。
+      <strong>Chrome / Edge 双浏览器原生持久登录</strong><br /><br />
+      为 Chrome 与 Edge 分别维护独立 <code>--user-data-dir</code> 配置目录，配合本机回环调试协议（<code>127.0.0.1:9333</code>）。在真实浏览器窗口登录一次即可长期保持，完全不碰日常配置档，零 Cookie 破解。
       <br /><br />
     </td>
     <td width="50%" valign="top">
@@ -67,9 +67,9 @@
 
 ## 快速开始
 
-环境要求：**Windows 10/11**、**Node.js 20+** 与系统自带 **Microsoft Edge**。
+环境要求：**Windows 10/11**、**Node.js 20+** 与 **Google Chrome** 或 **Microsoft Edge**。
 
-**1. 一键安装或无损升级** *（重复运行自动保留已有自定义环境变量）*
+**1. 一键安装或无损升级** *（重复运行自动保留已有自定义环境变量；可传 `-Browser chrome` 或 `-Browser edge` 固定浏览器）*
 
 ```powershell
 git clone https://github.com/wangjin114/gemini-collab.git
@@ -77,16 +77,16 @@ cd gemini-collab
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-**2. 在专属隔离 Edge 窗口完成一次性登录**
+**2. 在专属隔离 Chrome 或 Edge 窗口完成一次性登录**
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-edge.ps1"
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-browser.ps1"
 ```
 
 **3. 在 Antigravity 中 30 秒验证** *（首次安装需先重启 Antigravity 或在插件页开关一次）*
 
 ```text
-运行 gemini_web_doctor 检查我的 Gemini Collab Edge 连接、登录状态和页面选择器是否全部正常。
+运行 gemini_web_doctor 检查我的 Gemini Collab Chrome/Edge 连接、登录状态和页面选择器是否全部正常。
 ```
 
 <br />
@@ -122,7 +122,7 @@ flowchart TB
         MCP --> STORE
     end
 
-    subgraph EDGE["隔离 Edge 运行层（127.0.0.1:9333）"]
+    subgraph EDGE["隔离 Chrome / Edge 运行层（127.0.0.1:9333）"]
         direction LR
         POOL["无竞态三标签并发池<br/>空闲标签自动回收"]
         WEB["gemini.google.com<br/>Neon 高思考 · 附件直传 · Markdown 提取"]
@@ -143,7 +143,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | `gemini_web_doctor` | 一键环境自检与实时 DOM 选择器金丝雀检测 | — |
 | `gemini_web_status` | 检查 Edge 状态、登录态、当前模型、标签数、任务数与可选截图 | `screenshot_path` |
-| `gemini_web_launch` | 拉起或复用专属隔离 Edge 窗口 | `url` |
+| `gemini_web_launch` | 拉起或复用专属隔离 Chrome 或 Edge 窗口 | `url`, `browser`（`auto`/`edge`/`chrome`） |
 | `gemini_web_ask` | 同步对话（默认 Neon 高思考；续聊继承绑定模型） | `prompt`, `preset`, `context_files`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model` |
 | `gemini_web_task_start` | 派发异步后台任务到三标签并发池 | 同上 + `dedicated_tab`, `wait_seconds` |
 | `gemini_web_task_status` | 查询指定 `task_id` 进度与结果，或列出近期任务 | `task_id`, `wait_seconds` |
@@ -171,8 +171,9 @@ flowchart TB
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `GEMINI_EDGE_PORT` | `9333` | 本机回环调试端口（严格绑定 `127.0.0.1`） |
-| `GEMINI_EDGE_PROFILE` | `%USERPROFILE%\.gemini\edge-gemini-profile` | 专属隔离 Edge 配置目录 |
+| `GEMINI_BROWSER` | `auto` | 首选浏览器（`auto` / `edge` / `chrome`） |
+| `GEMINI_EDGE_PORT` | `9333` | 本机回环调试端口（严格绑定 `127.0.0.1`，也支持 `GEMINI_BROWSER_PORT`） |
+| `GEMINI_EDGE_PROFILE` | `~/.gemini/<brand>-gemini-profile` | 可选自定义配置目录（默认按 Chrome/Edge 自动隔离） |
 | `GEMINI_DEFAULT_MODEL` | `neon` | 默认模型（`neon` / `auto` / `helium`） |
 | `GEMINI_DEFAULT_THINKING` | `high` | Neon 默认思考等级（`high` / `medium` / `low`） |
 | `GEMINI_MAX_TABS` | `3` | 最大并发标签上限（1–4） |
@@ -184,7 +185,7 @@ flowchart TB
 
 <br />
 
-- **回环隔离与浏览器归属校验**：仅绑定 `127.0.0.1`，连接前确认归属为 Microsoft Edge（`Edg/`）。
+- **回环隔离与浏览器归属校验**：仅绑定 `127.0.0.1`，连接前确认归属为 Google Chrome 或 Microsoft Edge。
 - **人工处理校验**：遇登录页、二次验证或人机校验立即暂停提示用户在可见窗口本人操作，绝不绕过校验。
 - **纵深防泄密**：通过 `realpathSync` 拦截敏感软链接，阻断 `.env`、`cookie.txt`、`*.pem`、`*.key`、`.ssh`、`.aws`、`.kube`、`edge-gemini-profile` 与二进制文件，自动脱敏密钥、JWT、数据库连接串与私钥块。
 

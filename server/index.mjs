@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  BROWSER_PREFERENCE,
   CDP_BASE,
   DEFAULT_MODEL,
   DEFAULT_THINKING,
@@ -21,11 +22,13 @@ import {
   executePromptOnPage,
   extractTurns,
   fetchCdpVersion,
+  findAllBrowsers,
   findEdgeExecutable,
   inspectPageState,
   launchDedicatedEdge,
   listSidebarChats,
   navigateToNewChat,
+  resolveBrowserAndProfile,
   runDoctorDiagnostics,
   sleep,
   waitForEditorReady,
@@ -260,17 +263,22 @@ async function runGeminiRequest({
 
 async function handleStatus({ screenshot_path } = {}) {
   const ver = await fetchCdpVersion();
-  const edgeExe = findEdgeExecutable();
+  const browsers = findAllBrowsers();
+  const resolved = resolveBrowserAndProfile();
   const sessions = listSessions();
 
   if (!ver) {
     return {
       ok: true,
       edge_running: false,
+      browser_running: false,
       ready: false,
-      edge_executable: edgeExe,
+      browser_preference: BROWSER_PREFERENCE,
+      available_browsers: browsers,
+      selected_browser: resolved.brand,
+      edge_executable: resolved.executable,
       cdp_endpoint: CDP_BASE,
-      profile_dir: PROFILE_DIR,
+      profile_dir: resolved.profileDir,
       defaults: {
         model: DEFAULT_MODEL,
         thinking_level: DEFAULT_THINKING,
@@ -279,7 +287,7 @@ async function handleStatus({ screenshot_path } = {}) {
       saved_sessions: Object.keys(sessions).length,
       running_tasks: countRunningTasks(),
       next_step:
-        "Call gemini_web_launch (or run scripts/launch-gemini-edge.ps1) to start the dedicated Edge window.",
+        "Call gemini_web_launch (or run scripts/launch-gemini-browser.ps1) to start the dedicated Chrome or Edge window.",
     };
   }
 
@@ -293,10 +301,13 @@ async function handleStatus({ screenshot_path } = {}) {
     return {
       ok: true,
       edge_running: true,
+      browser_running: true,
+      browser_brand: ver._browserBrand,
       ready: false,
       browser_version: ver.Browser,
+      available_browsers: browsers,
       cdp_endpoint: CDP_BASE,
-      profile_dir: PROFILE_DIR,
+      profile_dir: resolved.profileDir,
       open_gemini_tabs: 0,
       saved_sessions: Object.keys(sessions).length,
       running_tasks: countRunningTasks(),
@@ -316,9 +327,12 @@ async function handleStatus({ screenshot_path } = {}) {
   return {
     ok: true,
     edge_running: true,
+    browser_running: true,
+    browser_brand: ver._browserBrand,
     browser_version: ver.Browser,
+    available_browsers: browsers,
     cdp_endpoint: CDP_BASE,
-    profile_dir: PROFILE_DIR,
+    profile_dir: resolved.profileDir,
     defaults: {
       model: DEFAULT_MODEL,
       thinking_level: DEFAULT_THINKING,
@@ -332,8 +346,11 @@ async function handleStatus({ screenshot_path } = {}) {
   };
 }
 
-async function handleLaunch({ url } = {}) {
-  const launchInfo = await launchDedicatedEdge(url || GEMINI_HOME_URL);
+async function handleLaunch({ url, browser: requestedBrowser } = {}) {
+  const launchInfo = await launchDedicatedEdge(
+    url || GEMINI_HOME_URL,
+    requestedBrowser || BROWSER_PREFERENCE
+  );
   const browser = await connectEdge();
   let lease;
   try {
@@ -344,9 +361,10 @@ async function handleLaunch({ url } = {}) {
       ok: true,
       launched_new_process: launchInfo.launched,
       already_running: launchInfo.already_running,
+      browser_brand: launchInfo.browser_brand,
       browser_version: launchInfo.version?.Browser,
       cdp_endpoint: CDP_BASE,
-      profile_dir: PROFILE_DIR,
+      profile_dir: launchInfo.profile_dir || PROFILE_DIR,
       defaults: {
         model: DEFAULT_MODEL,
         thinking_level: DEFAULT_THINKING,
@@ -689,7 +707,7 @@ const COMMON_TASK_PROPERTIES = {
 };
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.1.0" },
+  { name: "gemini-edge-mcp", version: "3.2.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -698,7 +716,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_status",
       description:
-        "Check dedicated Edge CDP status, Gemini Web login state, active model, open tab count, saved session_keys, and running async tasks. Optionally capture a diagnostic PNG screenshot.",
+        "Check dedicated Google Chrome or Microsoft Edge CDP status, Gemini Web login state, active model, open tab count, saved session_keys, and running async tasks. Optionally capture a diagnostic PNG screenshot.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -714,7 +732,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_doctor",
       description:
-        "Run a comprehensive self-check and live DOM selector canary: verifies Node >=20, Edge binary, CDP port ownership (Edg/), login state, and whether editor/model-picker/file-upload selectors match live.",
+        "Run a comprehensive self-check and live DOM selector canary: verifies Node >=20, installed Chrome & Edge binaries, CDP port ownership (Chrome/Edge), login state, and live DOM selectors.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -724,12 +742,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_launch",
       description:
-        "Launch (or reuse) the dedicated isolated Microsoft Edge window on 127.0.0.1 and open gemini.google.com/app.",
+        "Launch (or reuse) a dedicated isolated Google Chrome or Microsoft Edge window on 127.0.0.1 and open gemini.google.com/app.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
         properties: {
           url: { type: "string" },
+          browser: {
+            type: "string",
+            enum: ["auto", "edge", "chrome"],
+            description:
+              "Optional browser choice (`auto`, `edge`, or `chrome`). Uses separate profile folders automatically so Chrome and Edge never collide.",
+          },
         },
       },
     },

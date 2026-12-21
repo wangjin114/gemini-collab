@@ -1,6 +1,13 @@
 # Changelog
 
-All notable changes to **Gemini Collab (Edge Pro)** are documented in this file.
+All notable changes to **Gemini Collab** are documented in this file.
+
+## [3.2.0] - 2026-12-21
+
+### Added
+- **Google Chrome + Microsoft Edge dual-browser support**: Auto-detects both Chrome and Edge across Windows/macOS/Linux, isolates profiles cleanly per browser (`chrome-gemini-profile` vs `edge-gemini-profile`), adds `GEMINI_BROWSER` (`auto`/`edge`/`chrome`) and `gemini_web_launch(browser=...)`, updates CDP ownership validation for both Chrome & Edge, and ships unified `scripts/launch-gemini-browser.ps1` (keeping `launch-gemini-edge.ps1` as a backwards-compatible wrapper).
+- **Generated image reply extraction**: `extractTurns` now detects image-only Gemini Web replies (`naturalWidth >= 128`) and emits Markdown image links instead of waiting indefinitely for text.
+- **Redesigned Antigravity × Gemini visuals**: Updated `assets/hero.png` to feature the 3D crystalline Antigravity arched A monolith bridged directly to the Gemini 4-point star monolith, paired with the custom fused Antigravity × Gemini smoked-glass `assets/logo.png`.
 
 ## [3.1.0] - 2026-12-21
 
