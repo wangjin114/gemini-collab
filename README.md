@@ -1,6 +1,6 @@
 # Gemini Collab (Edge Pro) — Antigravity Plugin
 
-独立于 `agx` 的 Antigravity + Gemini 网页版双端协作插件（v3.0）：在 Windows 上通过隔离的 Microsoft Edge 用户配置目录与本机回环调试协议（`127.0.0.1`）实现一次登录、长期保持网页登录态，同时提供异步多标签并行任务、多模态文件直传、代码上下文自动打包脱敏和协作分工规则。
+Antigravity + Gemini 网页版双端协作插件（v3.0）：在 Windows 上通过隔离的 Microsoft Edge 用户配置目录与本机回环调试协议（`127.0.0.1`）实现一次登录、长期保持网页登录态，同时提供异步多标签并行任务、多模态文件直传、代码上下文自动打包脱敏和协作分工规则。
 
 ## 核心能力
 
