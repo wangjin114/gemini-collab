@@ -1,0 +1,10 @@
+node_modules/
+server/node_modules/
+.env
+.env.*
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+edge-gemini-profile/
+edge-gemini-sessions.json
