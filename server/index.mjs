@@ -10,6 +10,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { requireGemini, geminiPath, isChat } from "./browser-safety.mjs";
 import { TaskQueue } from "./task-queue.mjs";
+import { checkProject, previousContext, rememberContext, scopeRequest } from "./collaboration.mjs";
 
 import {
   BROWSER_PREFERENCE,
@@ -40,6 +41,8 @@ import {
 import {
   COLLAB_PRESETS,
   buildComposedPrompt,
+  packGitDiff,
+  parseReview,
   redactSecrets,
   validateAttachments,
 } from "./context-packer.mjs";
@@ -64,6 +67,8 @@ const DEFAULT_CALL_MODE =
     : "task";
 
 const REQUEST_ERRORS = new Set([
+  "INVALID_PROJECT_ROOT", "PROJECT_CHANGED", "PROJECT_URL_CONFLICT", "RESERVED_SESSION_KEY",
+  "INVALID_CONTEXT_OPTIONS", "DIFF_FAILED",
   "INVALID_TIMEOUT", "MODEL_UNAVAILABLE", "MODEL_SELECTION_UNCONFIRMED",
   "UI_MODE_SELECTION_UNCONFIRMED", "INVALID_UI_MODE", "INVALID_CALL_MODE",
   "QUEUE_FULL", "QUEUE_TIMEOUT", "TASK_RECOVERY_WRITE_FAILED", "CANCELLED",
@@ -129,7 +134,7 @@ function runGeminiRequest(args) {
   const task = args.taskRef;
   const requestStarted = task?.started_ms ?? Date.now();
   let admittedAt;
-  return withSession(args.session_key, () => runSessionRequest({ ...args, requestStarted, admittedAt }), {
+  return withSession(args.storageKey, () => runSessionRequest({ ...args, requestStarted, admittedAt }), {
     target: args.new_chat ? null : args.conversation_url,
     fresh: args.new_chat,
     task,
@@ -150,6 +155,11 @@ function runGeminiRequest(args) {
 async function runSessionRequest({
   requestStarted,
   admittedAt,
+  storageKey,
+  project,
+  context_mode = "full",
+  context_budget_chars = 48000,
+  custom_template,
   prompt,
   preset,
   context_files,
@@ -179,17 +189,12 @@ async function runSessionRequest({
 
   if (shuttingDown || taskRef?.cancelRequested) return { ok: false, error: "CANCELLED" };
   if (conversation_url) requireGemini(conversation_url);
-  const composed = buildComposedPrompt({
-    prompt,
-    preset,
-    contextFiles: context_files,
-    gitDiff: git_diff,
-  });
-
-  if (composed.gitDiffSummary?.error) {
-    return { ok: false, error: "DIFF_FAILED", message: composed.gitDiffSummary.error };
+  checkProject(project, session_key);
+  const diffPacked = packGitDiff(git_diff, project?.root);
+  if (diffPacked.summary?.error) {
+    return { ok: false, error: "DIFF_FAILED", message: diffPacked.summary.error };
   }
-  const attCheck = validateAttachments(attachments || []);
+  const attCheck = validateAttachments(attachments || [], project?.root);
   if (attCheck.rejected.length > 0 && attCheck.valid.length === 0) {
     return {
       ok: false,
@@ -209,7 +214,7 @@ async function runSessionRequest({
   let effectiveModel = model;
   let effectiveThinking = thinking_level;
 
-  const bound = session_key ? getSession(session_key) : null;
+  const bound = storageKey ? getSession(storageKey) : null;
   if (session_key && !new_chat) {
     if (bound && !resolvedUrl && !isChat(bound.conversation_url)) {
       return { ok: false, error: "SESSION_NOT_FOUND" };
@@ -283,10 +288,24 @@ async function runSessionRequest({
       };
     }
 
+    let composed;
     const result = await executePromptOnPage({
       page,
       requestStarted, admittedAt, browserStarted,
-      prompt: composed.finalPrompt,
+      preparePrompt: before => {
+        checkProject(project, session_key);
+        const previous = context_mode === "incremental" && !fresh && bound
+          ? previousContext(storageKey, resolvedUrl, before) : undefined;
+        composed = buildComposedPrompt({
+          prompt, preset, diffPacked, previous,
+          contextFiles: context_files,
+          projectRoot: project?.root,
+          customTemplate: custom_template,
+          contextMode: context_mode,
+          budget: context_budget_chars,
+        });
+        return composed.finalPrompt;
+      },
       attachments: attCheck.valid,
       uiMode: effectiveUiMode,
       model: effectiveModel,
@@ -307,12 +326,13 @@ async function runSessionRequest({
     });
 
     if (taskRef?.cancelRequested) return { ok: false, error: "CANCELLED" };
+    if (!composed) return result;
     if ((result.ok || (result.error === "TIMEOUT" && isChat(result.conversation_url))) && session_key) {
       if (!isChat(result.conversation_url)) {
         return { ok: false, error: "SESSION_NOT_BOUND", message: "No stable Gemini chat URL after send." };
       }
       try {
-        await upsertSession(session_key, {
+        await upsertSession(storageKey, {
           conversation_url: result.conversation_url,
           ui_mode: result.ui_mode || effectiveUiMode || DEFAULT_UI_MODE,
           model: normalizeModelAlias(result.active_model) || effectiveModel || DEFAULT_MODEL,
@@ -325,16 +345,26 @@ async function runSessionRequest({
       }
     }
 
+    rememberContext(storageKey, result, composed);
+    if (result.ok && preset === "review_structured") {
+      const review = parseReview(result.response);
+      if (review) result.review = review;
+      else result.review_warning = "INVALID_REVIEW_FORMAT";
+    }
     return {
       ...result,
       session_key: session_key || null,
       preset: preset || null,
       context_packing:
-        composed.includedFiles.length > 0 ||
+        context_mode !== "full" || composed.includedFiles.length > 0 ||
         composed.skippedFiles.length > 0 ||
         composed.gitDiffSummary ||
         composed.totalRedactions > 0
           ? {
+              mode: context_mode,
+              budget_chars: context_budget_chars,
+              context_chars: composed.contextChars,
+              reused_files: composed.reusedFiles,
               included_files: composed.includedFiles,
               skipped_files: composed.skippedFiles,
               git_diff: composed.gitDiffSummary || undefined,
@@ -479,6 +509,21 @@ async function handleLaunch({ url, browser: requestedBrowser } = {}) {
   }
 }
 
+function prepareRequest(args) {
+  const scoped = scopeRequest(args);
+  if (!["full", "smart", "incremental"].includes(args.context_mode ?? "full") ||
+      (args.context_mode === "incremental" && (!scoped.storageKey || args.conversation_url)) ||
+      (args.context_budget_chars !== undefined && (!Number.isInteger(args.context_budget_chars) ||
+        args.context_budget_chars < 1000 || args.context_budget_chars > 48000)) ||
+      (args.custom_template !== undefined && (typeof args.custom_template !== "string" ||
+        !args.custom_template.trim() || args.custom_template.length > 4000)) ||
+      (args.context_files !== undefined && (!Array.isArray(args.context_files) ||
+        !args.context_files.every(file => typeof file === "string")))) {
+    throw new Error("INVALID_CONTEXT_OPTIONS");
+  }
+  return scoped;
+}
+
 export async function handleTaskStart(args = {}) {
   if (!args.prompt || !String(args.prompt).trim()) {
     return {
@@ -505,7 +550,8 @@ export async function handleTaskStart(args = {}) {
     return { ok: false, error: "INVALID_QUEUE_OPTIONS" };
   }
   const waitSec = Math.min(Math.max(Number(args.wait_seconds ?? 5), 0), 25);
-  const bound = args.session_key && !args.new_chat ? getSession(args.session_key) : null;
+  args = prepareRequest(args);
+  const bound = args.storageKey && !args.new_chat ? getSession(args.storageKey) : null;
   const task = createTask({
     priority: args.priority,
     track: true,
@@ -540,6 +586,8 @@ function trackResult(task, work) {
     .then((res) => {
       // Keep file paths in memory, out of task lists and recovery markers.
       const details = {
+        review: res.review,
+        review_warning: res.review_warning,
         context_packing: res.context_packing,
         attachments_summary: res.attachments_summary,
         rejected_attachments: res.rejected_attachments,
@@ -636,7 +684,7 @@ export function handleAsk(args = {}, run = runGeminiRequest) {
     resolveHandoff({ ok: true, ...serializeTask(task, { includeResponse: false }) });
     return task;
   };
-  const work = Promise.resolve().then(() => run({ ...args, taskRef: null, handoff }));
+  const work = Promise.resolve().then(() => run({ ...prepareRequest(args), taskRef: null, handoff }));
   return Promise.race([work, pending]);
 }
 
@@ -804,7 +852,25 @@ async function handleNewChat({ session_key } = {}) {
   }
 }
 
+const PROJECT_ROOT = {
+  type: "string",
+  description: "Absolute Git worktree root. Scope session_key (default: default) to this checkout and branch. Resolve file paths under the root. Incompatible with conversation_url.",
+};
+
 const COMMON_TASK_PROPERTIES = {
+  project_root: PROJECT_ROOT,
+  context_mode: {
+    type: "string", enum: ["full", "smart", "incremental"], default: "full",
+    description: "full preserves file order. smart prioritizes referenced and changed files among supplied context_files. incremental also reuses verified complete files in a bound session. No directory scanning.",
+  },
+  context_budget_chars: {
+    type: "integer", minimum: 1000, maximum: 48000, default: 48000,
+    description: "Inline file budget including Markdown framing. Git diff and prompt are separate.",
+  },
+  custom_template: {
+    type: "string", minLength: 1, maxLength: 4000,
+    description: "Inline collaboration instructions, redacted like the prompt. No file loading or code execution.",
+  },
   prompt: {
     type: "string",
     description:
@@ -814,7 +880,7 @@ const COMMON_TASK_PROPERTIES = {
     type: "string",
     enum: PRESET_NAMES,
     description:
-      "Optional built-in collaboration template (`draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `arch_critique`, `bug_diagnosis`, `multimodal_ui`, `generate_image`).",
+      "Built-in collaboration template. review_structured returns validated review.findings alongside the original response, or review_warning on malformed output.",
   },
   context_files: {
     type: "array",
@@ -921,7 +987,7 @@ const COMMON_TASK_PROPERTIES = {
 };
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.4.2" },
+  { name: "gemini-edge-mcp", version: "3.5.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -1096,6 +1162,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         additionalProperties: false,
         properties: {
           conversation_url: { type: "string" },
+          project_root: PROJECT_ROOT,
           session_key: { type: "string" },
           max_turns: { type: "integer", default: 1, minimum: 1, maximum: 20 },
         },
@@ -1119,6 +1186,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         type: "object",
         additionalProperties: false,
         properties: {
+          project_root: PROJECT_ROOT,
           session_key: { type: "string" },
         },
       },
@@ -1146,12 +1214,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       result = await handleTaskCancel(args);
     } else if (name === "gemini_web_list_chats") {
       result = await withSession(null, () => handleListChats(args));
-    } else if (name === "gemini_web_read_chat") {
-      result = await withSession(args.session_key, () => handleReadChat(args), { target: args.conversation_url });
+    } else if (name === "gemini_web_read_chat" || name === "gemini_web_new_chat") {
+      const scoped = scopeRequest(args);
+      result = await withSession(scoped.storageKey, async () => {
+        checkProject(scoped.project, scoped.session_key);
+        const local = { ...args, session_key: scoped.storageKey };
+        if (name === "gemini_web_read_chat") return handleReadChat(local);
+        const opened = await handleNewChat(local);
+        if (opened.cleared_session_key) opened.cleared_session_key = scoped.session_key;
+        return opened;
+      }, { target: args.conversation_url });
     } else if (name === "gemini_web_read_last") {
       result = await withSession(null, () => handleReadChat({ max_turns: 1 }));
-    } else if (name === "gemini_web_new_chat") {
-      result = await withSession(args.session_key, () => handleNewChat(args));
     } else {
       return {
         isError: true,

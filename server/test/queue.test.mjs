@@ -24,6 +24,7 @@ function gate() {
 test("a synchronous deadline hands off the original turn without running another worker", async () => {
   const hold = gate();
   const details = {
+    review: { summary: "clean", findings: [] },
     ui_mode: "task", thinking_level: "task", input_method: "bulk",
     timing: { queue_ms: 0, first_text_ms: 100, total_ms: 1800200 },
     context_packing: { included_files: ["sample.txt"], skipped_files: [], secrets_redacted: 1,
@@ -50,6 +51,7 @@ test("a synchronous deadline hands off the original turn without running another
   const summary = store.listTaskSummaries().find(t => t.task_id === result.task_id);
   assert.equal(summary.attachments_summary, undefined);
   assert.equal(summary.context_packing, undefined);
+  assert.equal(summary.review, undefined);
   assert.equal(sends, 1);
 });
 
@@ -60,6 +62,15 @@ test("async attachment rejection gives the caller the reason without contacting 
   const polled = await api.handleTaskStatus({ task_id: result.task_id });
   assert.deepEqual(polled.rejected_attachments, result.rejected_attachments);
   assert.equal(store.listTaskSummaries().find(t => t.task_id === result.task_id).rejected_attachments, undefined);
+});
+
+test("new context options are checked before queueing or launching a browser", async () => {
+  for (const options of [{ context_mode: "bad" }, { context_mode: "incremental" },
+    { context_budget_chars: 0 }, { custom_template: "   " }, { custom_template: "x".repeat(4001) }]) {
+    for (const mode of ["sync", "task"]) {
+      await assert.rejects(api.handleAsk({ prompt: "offline", mode, ...options }), /INVALID_CONTEXT_OPTIONS/);
+    }
+  }
 });
 
 test("all tab users share the same concurrency cap, and failure releases a slot", async () => {

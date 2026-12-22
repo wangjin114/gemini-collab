@@ -53,6 +53,21 @@ test("late results cannot overwrite a re-bound or cleared session", async () => 
   assert.equal(store.getSession("rebound"), null);
 });
 
+test("transient Windows lock directory contention cannot turn a completed write into a failure", async t => {
+  const original = fs.rmdirSync;
+  let busy = true;
+  t.mock.method(fs, "rmdirSync", (dir, ...rest) => {
+    if (busy && dir === file + ".lock") {
+      busy = false;
+      throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+    }
+    return original(dir, ...rest);
+  });
+  await store.upsertSession("contention", { turns: 3 });
+  assert.equal(store.getSession("contention").turns, 3);
+  assert.equal(fs.existsSync(file + ".lock"), false);
+});
+
 test("a live writer keeps its lock, and malformed lock contents are never removed", async () => {
   const lock = file + ".lock";
   const marker = path.join(lock, process.pid + "-0123456789abcdef");

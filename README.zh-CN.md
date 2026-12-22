@@ -12,10 +12,10 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.2"><img src="https://img.shields.io/badge/v3.4.2-111827?style=flat-square&labelColor=090D16" alt="v3.4.2" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.0"><img src="https://img.shields.io/badge/v3.5.0-111827?style=flat-square&labelColor=090D16" alt="v3.5.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
-  <a href="./server/test"><img src="https://img.shields.io/badge/62%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="62 Tests Passing" /></a>
+  <a href="./server/test"><img src="https://img.shields.io/badge/74%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="74 Tests Passing" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
 
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.4.2](https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.2)** 支持断连后在原标签页继续读取回答，避免重复提交。新版还保护多进程会话写入，发送前校验多行文本，并按阶段报告任务耗时。[查看完整更新](./CHANGELOG.md)。
+> **[v3.5.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.0)** 新增可选的增量上下文、按 Git 分支隔离的会话和结构化代码审查。原有调用默认仍按指定顺序打包文件。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-browser.ps1"
 ```
 
-**3. 在 Antigravity 中 30 秒验证** *（首次安装需先重启 Antigravity 或在插件页开关一次；开发者也可随时运行 `npm --prefix server test` 执行 62 项离线回归测试）*
+**3. 在 Antigravity 中 30 秒验证** *（首次安装需先重启 Antigravity 或在插件页开关一次；开发者也可随时运行 `npm --prefix server test` 执行 74 项离线回归测试）*
 
 ```text
 运行 gemini_web_doctor 检查我的 Gemini Collab Chrome/Edge 连接、登录状态和页面选择器是否全部正常。
@@ -161,16 +161,39 @@ flowchart TB
 | `gemini_web_doctor` | 一键环境自检与实时 DOM 选择器金丝雀检测 | — |
 | `gemini_web_status` | 检查 Edge 状态、登录态、当前模型、标签数、任务数与可选截图 | `screenshot_path` |
 | `gemini_web_launch` | 拉起或复用专属隔离 Chrome 或 Edge 窗口 | `url`, `browser`（`auto`/`edge`/`chrome`） |
-| `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `context_files`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
+| `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
 | `gemini_web_task_status` | 查询指定 `task_id` 进度与结果（支持最长 25 秒长轮询），或列出近期任务 | `task_id`, `wait_seconds` |
 | `gemini_web_task_cancel` | 移除排队任务或请求停止执行中的任务 | `task_id` |
 | `gemini_web_ask` | 提问入口（默认 `mode: "task"` 走非阻塞后台任务模式；仅显式传 `mode: "sync"` 时单次阻塞等待） | 同上 + `mode`（`task` 默认 / `sync`） |
 | `gemini_web_list_chats` | 按关键词检索侧边栏历史对话与已绑定 `session_key` | `keyword`, `limit` |
-| `gemini_web_read_chat` | 按链接或 `session_key` 回读最近多轮纯净 Markdown | `conversation_url`, `session_key`, `max_turns` |
+| `gemini_web_read_chat` | 按链接或 `session_key` 回读最近多轮纯净 Markdown | `conversation_url`, `session_key`, `project_root`, `max_turns` |
 | `gemini_web_read_last` | 读取当前标签页最新一条回复 | — |
-| `gemini_web_new_chat` | 开启新对话并可选清空指定 `session_key` 绑定 | `session_key` |
+| `gemini_web_new_chat` | 开启新对话并可选清空指定 `session_key` 绑定 | `session_key`, `project_root` |
 
-内置 `preset` 模板：`draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`arch_critique`、`bug_diagnosis`、`multimodal_ui`、`generate_image`。
+内置 `preset` 模板包括 `draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`review_structured`、`arch_critique`、`bug_diagnosis`、`multimodal_ui` 和 `generate_image`。
+
+#### v3.5.0 项目审查
+
+在 `gemini_web_task_start` 或 `gemini_web_ask` 中传入以下参数。把示例根目录换成自己的 Git 工作树，文件路径相对于该根目录解析。
+
+```json
+{
+  "project_root": "C:/work/example",
+  "session_key": "queue-review",
+  "preset": "review_structured",
+  "context_mode": "incremental",
+  "context_budget_chars": 16000,
+  "context_files": ["server/task-queue.mjs", "server/index.mjs:110-180"],
+  "custom_template": "请用中文说明问题和修复建议，保留 JSON 字段名。",
+  "prompt": "检查 task-queue.mjs 的取消逻辑是否可能重复释放名额。"
+}
+```
+
+- `full`（默认）按传入顺序打包。`smart` 对指定文件去重，优先放入问题点名的文件和显式 `git_diff` 涉及的文件，不自动扫描目录。文件预算为 1,000–48,000 字符，包含 Markdown 标记。提示词、附件和 Git diff 另计。
+- `incremental` 在智能排序基础上，核对同一会话上一轮的地址、轮次、提问和回答，只为不变的完整片段发送引用。首次请求、服务重启、核对失败或上次片段被截断时，按预算重新打包。每次仍需列出所需文件。内存中最多保留 64 个会话的指纹。用 `full` 强制重发。
+- `project_root` 按工作树、分支和 `session_key`（默认 `default`）隔离会话。分离 HEAD 时按提交区分。回读与重置也要传相同参数。不能同时指定 `conversation_url`。附件和文件必须在项目内，`git_diff.cwd` 必须指向该根目录。排队期间切换分支会触发 `PROJECT_CHANGED`。
+- 在单个任务的 `context_packing` 中核对 `included_files`、`reused_files`、`skipped_files` 和 `context_chars`。审查结果包含 `review.summary` 和 `review.findings`，每条问题有 `severity`、`file`、`line`、`issue` 和 `fix`。格式不合规时保留原文并返回 `review_warning: "INVALID_REVIEW_FORMAT"`，不能据此判定没有问题。
+- `custom_template` 接收最多 4,000 个字符的纯文本指令，使用与提示词相同的脱敏规则。仅提供允许发往 Gemini 的内容。
 
 #### 排队与重启
 

@@ -53,11 +53,20 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
       tools.findIndex((t) => t.name === "gemini_web_ask")
   );
   for (const name of ["gemini_web_task_start", "gemini_web_ask"]) {
+    const props = tools.find(t => t.name === name).inputSchema.properties;
+    assert.deepEqual(props.context_mode.enum, ["full", "smart", "incremental"]);
+    assert.equal(props.context_mode.default, "full");
+    assert.ok(props.preset.enum.includes("review_structured"));
+    assert.equal(props.custom_template.maxLength, 4000);
+    assert.equal(props.context_budget_chars.maximum, 48000);
     const { timeout_seconds, ui_mode } = tools.find(t => t.name === name).inputSchema.properties;
     assert.equal(timeout_seconds.default, 1800);
     assert.equal(timeout_seconds.minimum, 0);
     assert.equal(ui_mode.default, "task");
     assert.deepEqual(ui_mode.enum, ["task", "chat"]);
+  }
+  for (const name of ["gemini_web_ask", "gemini_web_task_start", "gemini_web_read_chat", "gemini_web_new_chat"]) {
+    assert.equal(tools.find(t => t.name === name).inputSchema.properties.project_root.type, "string");
   }
   assert.equal(replies.get(3).isError, true);
   assert.equal(JSON.parse(replies.get(3).content[0].text).error, "UNTRUSTED_GEMINI_URL");

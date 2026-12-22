@@ -52,6 +52,16 @@ test("timing separates first visible text, generation and final stability", asyn
   assert.equal(result.duration_ms, 5400);
 });
 
+test("a changed project detected at the pre-send snapshot aborts before typing", async t => {
+  const f = fixture(t, { initial: home + "/abc" });
+  f.page.keyboard.insertText = () => assert.fail("no text should be sent");
+  await assert.rejects(f.run({ preparePrompt: before => {
+    assert.equal(before.count, 0);
+    throw new Error("PROJECT_CHANGED");
+  } }), /PROJECT_CHANGED/);
+  assert.equal(f.state.sends, 0);
+});
+
 test("queuing and browser startup add to the total without changing page duration", async t => {
   const { run } = fixture(t, { initial: home + "/abc", clockStep: 600, answerAt: 1 });
   const { timing, duration_ms } = await run({ requestStarted: -900, admittedAt: -500, browserStarted: -400 });

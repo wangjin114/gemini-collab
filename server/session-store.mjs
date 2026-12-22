@@ -68,9 +68,34 @@ function saveSessionsRaw(data) {
 // Publish a nonempty directory atomically. A contender can only remove the
 // exact dead owner's marker, never a successor's lock or arbitrary contents.
 const lockDir = SESSIONS_FILE + ".lock";
+const transientLockErrors = new Set(["EPERM", "EACCES", "EBUSY"]);
 function removeOwner(dir, owner) {
   fs.unlinkSync(path.join(dir, owner));
   fs.rmdirSync(dir);
+}
+
+async function releaseWriter(dir, owner) {
+  // A sharing violation can happen after the marker has already gone.
+  // Retry cleanup only, never the mutation or a successor's marker.
+  let released = false;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (!released) {
+        fs.unlinkSync(path.join(dir, owner));
+        released = true;
+      }
+      fs.rmdirSync(dir);
+      return;
+    } catch (err) {
+      if (released && ["ENOENT", "ENOTEMPTY", "EEXIST"].includes(err.code)) return;
+      if (!transientLockErrors.has(err.code)) throw new Error("SESSION_WRITE_FAILED");
+      if (attempt === 4) {
+        if (released) return; // Empty directories are reclaimable by the next writer.
+        throw new Error("SESSION_WRITE_FAILED");
+      }
+      await new Promise(resolve => setTimeout(resolve, 10 * 2 ** attempt));
+    }
+  }
 }
 
 function reapDeadWriter() {
@@ -101,10 +126,10 @@ async function mutateSessions(change) {
         held = true;
         break;
       } catch (err) {
-        if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(err.code)) throw err;
+        if (!["EEXIST", "ENOTEMPTY"].includes(err.code) && !transientLockErrors.has(err.code)) throw err;
         try { reapDeadWriter(); }
         catch (race) {
-          if (!["ENOENT", "ENOTEMPTY", "EPERM", "EACCES"].includes(race.code)) throw race;
+          if (!["ENOENT", "ENOTEMPTY"].includes(race.code) && !transientLockErrors.has(race.code)) throw race;
         }
         if (Date.now() >= deadline) throw new Error("SESSION_BUSY");
         await new Promise(resolve => setTimeout(resolve, 10 + Math.random() * 20));
@@ -115,12 +140,7 @@ async function mutateSessions(change) {
     if (["SESSION_CHANGED", "SESSION_READ_FAILED", "SESSION_BUSY"].includes(err.message)) throw err;
     throw new Error("SESSION_WRITE_FAILED");
   } finally {
-    if (stagedCreated) {
-      try { removeOwner(held ? lockDir : staged, owner); }
-      catch (err) {
-        if (!held || !["ENOENT", "ENOTEMPTY"].includes(err.code)) throw new Error("SESSION_WRITE_FAILED");
-      }
-    }
+    if (stagedCreated) await releaseWriter(held ? lockDir : staged, owner);
   }
 }
 

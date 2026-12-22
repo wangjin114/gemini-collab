@@ -3,13 +3,21 @@ name: gemini-collab
 description: Orchestrate practical dual-agent work sharing between Antigravity (local workspace, edits, shell, tests, git) and the dedicated Google Chrome or Microsoft Edge Gemini Web MCP (`gemini-collab_edge`, persistent browser login). Defaults to async background task mode (`gemini_web_task_start` + `gemini_web_task_status`, with `gemini_web_ask` also defaulting to `mode: "task"`) so deep-thinking turns never block or hit MCP client timeouts. Supports customizable division of labor (`rules/AGENTS.local.md` / `-CollabMode`), image generation and editing (`generate_image`), queued background tasks with priorities and interruption reporting, `session_key` auto-binding with model inheritance, sidebar chat search/read, native multimodal file/image uploads (`attachments`), automatic local `context_files` and `git_diff` packing + symlink/binary-safe secret redaction, clean LaTeX/Markdown extraction, `gemini_web_doctor` diagnostics, collaboration presets, and Neon high-thinking defaults.
 ---
 
-# Antigravity + Gemini Web (Chrome & Edge v3.4.2) Runbook
+# Antigravity + Gemini Web (Chrome & Edge v3.5.0) Runbook
 
 **Default Mode: Gemini Web "任务" (Task) UI Tab (`ui_mode: "task"`) + Async Background Task Execution (`gemini_web_task_start` / `mode: "task"`).** On every new conversation, the server automatically selects Gemini Web's `"任务"` composer tab (`ui_mode: "task"`, paired with `Neon`), which executes structured reasoning far faster and more reliably than `"对话"` (`ui_mode: "chat"`). MCP calls also default to non-blocking task mode (`gemini_web_task_start` + `gemini_web_task_status`; `gemini_web_ask` defaults to `mode: "task"`). Use a distinct `session_key` for independent work. An unknown key starts fresh on send and returns `SESSION_NOT_FOUND` on read. Poll `gemini_web_task_status` until terminal. Never retry an ambiguous send automatically.
 
 Use this skill to divide real work cleanly between Antigravity and `gemini.google.com` running in its isolated Google Chrome or Microsoft Edge profile (`gemini-collab_edge` MCP). Always respect any user division-of-labor overrides in workspace rules, `~/.gemini/GEMINI.md`, or `<plugin>/rules/AGENTS.local.md`.
 
 If a task enters reconnecting, keep polling the same task ID. After RECONNECT_FAILED, CONVERSATION_MISMATCH or an interrupted task, check the original conversation before considering another submission. A session_warning can accompany a valid answer.
+
+## Project reviews
+
+For a project-specific chat, pass the absolute Git worktree root in `project_root` and reuse the same `session_key` for sending, reading or resetting it. Omit `conversation_url`. Scope is per branch, or per commit for detached HEAD. Only supply files and diffs approved for sharing.
+
+Use `context_mode: "smart"` to prioritize named or changed files from `context_files`. For follow-ups use `"incremental"` on every turn of the same task. Check `context_packing.included_files`, `reused_files` and `skipped_files` before relying on a review. Force `"full"` if earlier context is uncertain. `custom_template` takes inline instructions.
+
+Use `preset: "review_structured"` for `review.summary` and `review.findings`. On `review_warning` inspect the original response. Never interpret a format error as a clean review.
 
 ## Full Toolset (11 Tools on `gemini-collab_edge`)
 

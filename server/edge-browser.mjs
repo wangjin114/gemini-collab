@@ -1446,6 +1446,7 @@ async function typePrompt(page, editor, prompt, check, sleepFn) {
 export async function executePromptOnPage({
   page,
   prompt,
+  preparePrompt,
   attachments = [],
   uiMode = DEFAULT_UI_MODE,
   model = DEFAULT_MODEL,
@@ -1512,6 +1513,10 @@ export async function executePromptOnPage({
     check();
     const before = await extractTurns(page, { maxTurns: 1 });
     check();
+    if (preparePrompt) {
+      prompt = preparePrompt(before);
+      check();
+    }
     abandonedDrafts.add(page);
 
     const modelReady = Date.now();

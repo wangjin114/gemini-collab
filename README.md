@@ -12,10 +12,10 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.2"><img src="https://img.shields.io/badge/v3.4.2-111827?style=flat-square&labelColor=090D16" alt="v3.4.2" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.0"><img src="https://img.shields.io/badge/v3.5.0-111827?style=flat-square&labelColor=090D16" alt="v3.5.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
   <a href="#reference"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
-  <a href="./server/test"><img src="https://img.shields.io/badge/62%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="62 Tests Passing" /></a>
+  <a href="./server/test"><img src="https://img.shields.io/badge/74%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="74 Tests Passing" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
 
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.4.2](https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.2)** can resume reading a reply after a browser disconnect without sending your prompt twice. This release also protects concurrent session writes, verifies multiline input and reports where each task spent its time. [See all changes](./CHANGELOG.md).
+> **[v3.5.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.0)** adds opt-in context reuse, separate conversations for Git branches and structured review findings. Existing calls still send files in the supplied order. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-browser.ps1"
 ```
 
-**3. Verify in Antigravity** *(restart Antigravity or toggle the plugin once first; run `npm --prefix server test` anytime to execute the 62 offline regression tests)*
+**3. Verify in Antigravity** *(restart Antigravity or toggle the plugin once first; run `npm --prefix server test` anytime to execute the 74 offline regression tests)*
 
 ```text
 Run gemini_web_doctor to verify my Gemini Collab Chrome/Edge connection, login state, and live DOM selectors.
@@ -161,16 +161,39 @@ flowchart TB
 | `gemini_web_doctor` | Environment self-check & live DOM selector canary | — |
 | `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
 | `gemini_web_launch` | Launch or reuse an isolated Chrome or Edge window | `url`, `browser` (`auto`/`edge`/`chrome`) |
-| `gemini_web_task_start` | **Default entry point**: queue a background task and return `task_id` (or `response` immediately if completed within `wait_seconds`) | `prompt`, `preset`, `context_files`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
+| `gemini_web_task_start` | **Default entry point**: queue a background task and return `task_id` (or `response` immediately if completed within `wait_seconds`) | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
 | `gemini_web_task_status` | Poll `task_id` (up to 25s) until terminal or list recent tasks | `task_id`, `wait_seconds` |
 | `gemini_web_task_cancel` | Remove queued work or ask the running worker to stop | `task_id` |
 | `gemini_web_ask` | Prompt helper (defaults to `mode: "task"` background task mode; pass `mode: "sync"` only for single-call blocking) | Same as above + `mode` (`task` default / `sync`) |
 | `gemini_web_list_chats` | Search sidebar history + bound `session_key` entries | `keyword`, `limit` |
-| `gemini_web_read_chat` | Read last N turns by URL or `session_key` as Markdown | `conversation_url`, `session_key`, `max_turns` |
+| `gemini_web_read_chat` | Read last N turns by URL or `session_key` as Markdown | `conversation_url`, `session_key`, `project_root`, `max_turns` |
 | `gemini_web_read_last` | Read the latest reply on the active tab | — |
-| `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key` |
+| `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key`, `project_root` |
 
-Built-in `preset` templates: `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `arch_critique`, `bug_diagnosis`, `multimodal_ui`, `generate_image`.
+Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`.
+
+#### Project reviews in v3.5.0
+
+Pass these arguments to `gemini_web_task_start` or `gemini_web_ask`. Replace the example root with your Git worktree. Relative file paths resolve under that root.
+
+```json
+{
+  "project_root": "C:/work/example",
+  "session_key": "queue-review",
+  "preset": "review_structured",
+  "context_mode": "incremental",
+  "context_budget_chars": 16000,
+  "context_files": ["server/task-queue.mjs", "server/index.mjs:110-180"],
+  "custom_template": "Explain the impact of each race and suggest one test per fix.",
+  "prompt": "Can cancellation in task-queue.mjs release a slot twice?"
+}
+```
+
+- `full` (default) keeps input order. `smart` deduplicates supplied file ranges and prioritizes files named in the prompt or in an explicit `git_diff`. It never scans for additional files. The 1,000–48,000 character file budget includes Markdown framing. Prompt, attachments and Git diff are separate.
+- `incremental` adds references for unchanged, complete files after verifying the previous chat URL, turn count, prompt and answer. List the files needed on every turn. The first request, a restart, a mismatch or a truncated block causes repacking within budget. Fingerprints stay in memory for up to 64 sessions. Choose `full` for a forced refresh.
+- `project_root` isolates sessions by checkout, branch (commit for detached HEAD) and `session_key` (default `default`). Use the same arguments for reading or resetting the chat. Omit `conversation_url`. Keep files and attachments inside the worktree and point `git_diff.cwd` at its root. A branch switch while queued returns `PROJECT_CHANGED`.
+- Check `included_files`, `reused_files`, `skipped_files` and `context_chars` under `context_packing` on the individual task. A valid review includes `review.summary` and `review.findings` with `severity`, `file`, `line`, `issue` and `fix`. If validation fails, read the original response and `review_warning: "INVALID_REVIEW_FORMAT"`. A format error does not imply a clean review.
+- `custom_template` accepts up to 4,000 characters of inline instructions with the same redaction as the prompt. Only supply content approved for sharing with Gemini.
 
 #### Queue and restart behavior
 

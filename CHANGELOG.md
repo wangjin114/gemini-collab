@@ -2,6 +2,13 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.5.0] - 2026-12-22
+
+- Opt into `smart` ordering or `incremental` reuse of explicitly supplied context files. The file budget includes Markdown framing. Truncated files never establish a reusable baseline.
+- Scope a session to a Git worktree, branch (or detached commit) and task name with `project_root`. A branch change while queued stops the request.
+- Use `review_structured` for validated findings, or add redacted inline instructions with `custom_template`. Preserve raw replies when validation fails.
+- Retry transient Windows lock cleanup without repeating a completed session write.
+
 ## [3.4.2] - 2026-12-22
 
 - Resume reading a submitted turn after a browser control connection drops. Recovery keeps the original tab reserved and verifies the tab, chat, prompt and turn count. It never sends the prompt again.
