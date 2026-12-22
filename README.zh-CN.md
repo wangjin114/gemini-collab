@@ -230,6 +230,12 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 <br />
 
+## 免责声明
+
+**Gemini Collab** 是由社区独立开发的第三方开源项目，**与 Google、Antigravity 或 Gemini 官方没有任何关联，亦未获得官方背书、赞助或授权**。文中提及的 Google、Antigravity、Gemini、Google Chrome 与 Microsoft Edge 等产品名称及商标均归其各自权利人所有。请在遵守相关服务条款的前提下合规使用本项目。
+
+<br />
+
 <div align="center">
-  <sub>基于 <a href="./LICENSE">MIT License</a> 开源 · 专为 <a href="https://antigravity.google">Antigravity</a> 打造</sub>
+  <sub>基于 <a href="./LICENSE">MIT License</a> 开源 · 独立第三方社区项目（与 Antigravity 及 Gemini 官方无关）</sub>
 </div>

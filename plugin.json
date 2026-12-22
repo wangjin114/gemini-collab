@@ -5,7 +5,7 @@
   "logo": "assets/logo.png",
   "author": "wangjin114",
   "repository": "https://github.com/wangjin114/gemini-collab",
-  "description": "Antigravity + Gemini 网页版增强协作插件：默认异步任务模式（Task Mode）非阻塞调用，支持隔离 Google Chrome 与 Microsoft Edge 双浏览器持久登录、可自定义双端分工、生图与改图预设、支持优先级和中断检测的异步任务队列、session_key 自动续聊、原生多模态文件直传、纯净 LaTeX/Markdown 提取、git_diff 脱敏打包与 gemini_web_doctor 自检。",
+  "description": "独立第三方社区开源插件（与 Antigravity 及 Gemini 官方无关）：默认网页任务模式与异步队列非阻塞调用，支持隔离 Google Chrome 与 Microsoft Edge 双浏览器持久登录、可自定义双端分工、生图与改图预设、session_key 自动续聊、原生多模态文件直传、纯净 LaTeX/Markdown 提取、git_diff 脱敏打包与 gemini_web_doctor 自检。",
   "suggestedPrompts": [
     "运行 gemini_web_doctor 检查专属 Chrome/Edge 登录态、端口归属和页面选择器健康状况",
     "用 git_diff 自动脱敏打包当前代码改动，异步派给 Gemini 网页版做独立代码审查",
