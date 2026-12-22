@@ -9,5 +9,6 @@ Thumbs.db
 edge-gemini-profile/
 chrome-gemini-profile/
 edge-gemini-sessions.json
+edge-gemini-sessions.json.tasks/
 rules/AGENTS.local.md
 rules/AGENTS.local.md.bak

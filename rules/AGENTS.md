@@ -10,7 +10,7 @@
   3. **图像生成与图像编辑**：需要生图或改图时，优先通过 `gemini-collab_edge` 配合 `preset: "generate_image"`（改图时通过 `attachments` 传入原图或参考图）交由 Gemini 网页版完成；仅在 Gemini 网页版额度不足或服务不可用时如实说明原因并改用备用方案。
   4. **多模态视觉与大文件分析**：通过 `attachments` 直接把本地截图、设计稿 PNG、PDF 或数据文件上传给 Gemini 网页版，配合 `preset: "multimodal_ui"` 做界面走查或长文档分析。
   5. **一键 Diff 审查与深度推理**：用 `git_diff` 参数直接把本地仓未暂存/已暂存/提交区间的脱敏 Diff 喂给 Gemini，配合 `preset: "review_diff"` / `"arch_critique"` / `"bug_diagnosis"` 做独立审查、架构挑刺与疑难排错。
-  6. **异步并行支线任务**：当任务可拆出互不阻塞的支线时，用 `gemini_web_task_start` 异步派发到独立标签页（受控上限 3 个并发标签），Antigravity 同时推进本地编码，最后用 `gemini_web_task_status` 回收合并。
+  6. **默认异步任务模式（Task Mode）**：调用 Gemini 网页版时**默认一律使用任务模式**——优先通过 `gemini_web_task_start` 提交任务（即使调用 `gemini_web_ask` 也默认运行在 `mode: "task"` 任务模式，先短暂等待 `wait_seconds` 并立即返回 `task_id`，若已完成则直接附带 `response`），默认最多并行 3 个独立标签页，超出自动排队。等待期间主 Agent 可并行推进本地工作（注意避免在任务启动前修改待读取的 `context_files` / `git_diff`），再通过 `gemini_web_task_status(task_id, wait_seconds=25)` 轮询回收结果；仅在确需单次阻塞等待的极短查询时才显式传 `mode: "sync"`。遇到 `interrupted` 先核对网页历史，绝不自动重发。
 
 - **由 Antigravity 干的活（本地唯一落盘与执行官）**：
   1. 统筹需求拆解、精准挑选需要交给 Gemini 的 `context_files` / `git_diff` / `attachments`（严禁上传 `.env`、Cookie、私钥、`.ssh`/`.aws` 或凭据文件）。
@@ -34,7 +34,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -CollabMode gemini-first
 
 ## 3. 协作纪律与安全边界
 
-- **默认模型与自愈策略**：新会话默认使用 `model: "neon"` 与 `thinking_level: "high"`（Neon 高思考）；续聊已绑定 `session_key` 时自动继承原会话模型。重型或长耗时任务优先走异步 `gemini_web_task_start`；若对速度敏感，可显式传 `model: "auto"` / `"helium"`，或传 `fallback_model: "auto"` 在 Neon 零输出思考卡顿时自动降级重试。
+- **默认网页「任务」模式与异步任务调用**：新建会话时服务端默认自动切换到 Gemini 网页端输入框旁的**「任务」模式标签**（`ui_mode: "task"`，配合 `Neon` 模型，比传统「对话」模式快一个数量级且推理结构清晰；仅在需要普通聊天界面时传 `ui_mode: "chat"`），同时 MCP 调用层默认采用非阻塞后台任务模式（`gemini_web_task_start` + `gemini_web_task_status`，`gemini_web_ask` 亦默认 `mode: "task"`）。续聊时自动继承已绑定会话的模式与模型。默认软等待 1800 秒，`timeout_seconds: 0` 可无限等待；网页正在生成时继续用 `task_id` 轮询 `gemini_web_task_status`，禁止重复提交。
 - **异常先跑自检**：如遇端口冲突、选择器失效或状态异常，优先调用 `gemini_web_doctor` 获取结构化诊断报告。
 - **人工登录与校验边界**：若返回 `LOGIN_REQUIRED` 或 `VERIFICATION_REQUIRED`，立即暂停并提示用户在可见的专属 Chrome 或 Edge 窗口中本人完成登录或验证，绝不尝试绕过校验。
 - **落盘必验与诚实汇报**：Gemini 网页版产出的代码、文档、图片和结论落盘前，Antigravity 必须以本地源码与实测结果核验修正；最终回复中简明说明双方各自完成了哪部分工作。

@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-
+import { geminiPath, requireGemini, isChat, verifyProfile } from "./browser-safety.mjs";
 export const EDGE_PORT = Number(
   process.env.GEMINI_BROWSER_PORT || process.env.GEMINI_EDGE_PORT || 9333
 );
@@ -29,8 +29,12 @@ export const DEFAULT_MODEL = (
 export const DEFAULT_THINKING = (
   process.env.GEMINI_DEFAULT_THINKING || "high"
 ).toLowerCase();
+export const DEFAULT_UI_MODE =
+  String(process.env.GEMINI_DEFAULT_UI_MODE || "task").trim().toLowerCase() === "chat"
+    ? "chat"
+    : "task";
 export const MAX_PARALLEL_TABS = Math.min(
-  Math.max(Number(process.env.GEMINI_MAX_TABS || 3), 1),
+  Math.max(Math.trunc(Number(process.env.GEMINI_MAX_TABS) || 3), 1),
   4
 );
 const IDLE_TAB_TTL_MS = 10 * 60 * 1000;
@@ -39,6 +43,9 @@ const activeTabLocks = new Set();
 const tabLastUsed = new Map();
 const pageTargetIds = new WeakMap();
 const trackedPages = new WeakSet();
+// A cancelled/failed upload can leave an unsent draft. Never hand that
+// composer to another request, even if it still points at the right chat.
+const abandonedDrafts = new WeakSet();
 
 let tabAllocChain = Promise.resolve();
 let cachedBrowser = null;
@@ -190,7 +197,7 @@ export function findEdgeExecutable(preferred = BROWSER_PREFERENCE) {
 export async function fetchCdpVersion() {
   try {
     const res = await fetch(`${CDP_BASE}/json/version`, {
-      signal: AbortSignal.timeout(2000),
+      redirect: "error", signal: AbortSignal.timeout(2000),
     });
     if (!res.ok) return null;
     const data = await res.json();
@@ -236,6 +243,7 @@ export async function launchDedicatedEdge(
   url = GEMINI_HOME_URL,
   preferredBrowser = BROWSER_PREFERENCE
 ) {
+  requireGemini(url);
   const existing = await fetchCdpVersion();
   if (existing) {
     if (!existing._isSupportedBrowser) {
@@ -243,7 +251,9 @@ export async function launchDedicatedEdge(
         `Port ${EDGE_PORT} is already occupied by an unsupported process (${existing.Browser}). Change GEMINI_EDGE_PORT / GEMINI_BROWSER_PORT in mcp_config.json.`
       );
     }
+    const profile = verifiedEndpoint(existing, preferredBrowser);
     return {
+      profile_dir: profile,
       launched: false,
       already_running: true,
       browser_brand: existing._browserBrand,
@@ -286,6 +296,7 @@ export async function launchDedicatedEdge(
           `Port ${EDGE_PORT} responded with unsupported browser "${ver.Browser}". Pick another loopback port.`
         );
       }
+      verifiedEndpoint(ver, brand);
       return {
         launched: true,
         already_running: false,
@@ -310,39 +321,39 @@ export async function launchDedicatedEdge(
   );
 }
 
+function verifiedEndpoint(ver, preferred = BROWSER_PREFERENCE) {
+  if (!ver._isSupportedBrowser) throw new Error("UNSUPPORTED_BROWSER");
+  if (preferred !== "auto" && preferred !== ver._browserBrand &&
+      resolveBrowserAndProfile(preferred).brand !== ver._browserBrand) {
+    throw new Error("BROWSER_BRAND_MISMATCH");
+  }
+  return verifyProfile(EDGE_PORT, ver._browserBrand, EXPLICIT_PROFILE_DIR);
+}
+
 export async function connectEdge() {
-  if (cachedBrowser && cachedBrowser.isConnected()) {
-    return cachedBrowser;
-  }
-  if (connectingPromise) {
-    return await connectingPromise;
-  }
-
-  const ver = await fetchCdpVersion();
-  if (!ver) return null;
-  if (!ver._isSupportedBrowser) {
-    throw new Error(
-      `Refusing to connect: ${CDP_BASE} belongs to "${ver.Browser}", not Google Chrome or Microsoft Edge. Update GEMINI_EDGE_PORT.`
-    );
-  }
-
-  connectingPromise = chromium
-    .connectOverCDP(CDP_BASE, { timeout: 10000 })
-    .then((browser) => {
-      cachedBrowser = browser;
-      browser.on("disconnected", () => {
-        if (cachedBrowser === browser) {
-          cachedBrowser = null;
-        }
+  if (cachedBrowser?.isConnected()) return cachedBrowser;
+  if (connectingPromise) return connectingPromise;
+  connectingPromise = (async () => {
+    const ver = await fetchCdpVersion();
+    if (!ver) return null;
+    verifiedEndpoint(ver);
+    const ws = new URL(ver.webSocketDebuggerUrl);
+    if (ws.protocol !== "ws:" || ws.host !== "127.0.0.1:" + EDGE_PORT ||
+        ws.username || ws.password || !/^\/devtools\/browser\/[\w-]+$/.test(ws.pathname)) {
+      throw new Error("INVALID_BROWSER_ENDPOINT");
+    }
+    // Pass HTTP CDP_BASE so Playwright disconnects its WebSocket on close() without sending Browser.close to Edge/Chrome.
+    const browser = await chromium.connectOverCDP(CDP_BASE, { timeout: 10000 });
+    cachedBrowser = browser;
+    browser.on("disconnected", () => {
+      if (cachedBrowser === browser) {
+        cachedBrowser = null;
         activeTabLocks.clear();
-      });
-      return browser;
-    })
-    .finally(() => {
-      connectingPromise = null;
+      }
     });
-
-  return await connectingPromise;
+    return browser;
+  })().finally(() => { connectingPromise = null; });
+  return connectingPromise;
 }
 
 export async function disconnectSharedBrowser() {
@@ -390,7 +401,7 @@ export async function reclaimIdleTabs(browser) {
   for (const p of pages) {
     if (p.isClosed()) continue;
     const u = p.url() || "";
-    if (!u.startsWith("https://gemini.google.com")) continue;
+    if (!geminiPath(u)) continue;
     const tid = await getPageTargetId(p);
     if (!activeTabLocks.has(tid)) {
       idleGemini.push({
@@ -421,6 +432,10 @@ export async function acquireGeminiTab(
   { targetUrl, dedicatedTab = false } = {}
 ) {
   return await withTabAllocLock(async () => {
+    if (targetUrl) requireGemini(targetUrl);
+    if (activeTabLocks.size >= MAX_PARALLEL_TABS) {
+      throw new Error(`Parallel Gemini tab limit reached (${MAX_PARALLEL_TABS}). Retry later.`);
+    }
     const context = browser.contexts()[0];
     if (!context) {
       throw new Error("No default browser context found in dedicated Edge.");
@@ -428,11 +443,12 @@ export async function acquireGeminiTab(
 
     await reclaimIdleTabs(browser).catch(() => {});
 
-    const pages = context.pages().filter((p) => !p.isClosed());
+    const pages = context.pages().filter((p) => !p.isClosed() &&
+      (!abandonedDrafts.has(p) || activeTabLocks.has(pageTargetIds.get(p))));
     const geminiPages = [];
     for (const p of pages) {
       const u = p.url() || "";
-      if (u.startsWith("https://gemini.google.com")) {
+      if (geminiPath(u)) {
         const tid = await getPageTargetId(p);
         geminiPages.push({ page: p, tid, url: u });
       }
@@ -449,9 +465,11 @@ export async function acquireGeminiTab(
 
     // 1. Exact URL match on an idle tab -> reuse directly
     if (targetUrl) {
-      const exact = geminiPages.find(
-        (g) => g.url === targetUrl && !activeTabLocks.has(g.tid)
-      );
+      const matches = geminiPages.filter((g) => geminiPath(g.url) === geminiPath(targetUrl));
+      if (isChat(targetUrl) && matches.some((g) => activeTabLocks.has(g.tid))) {
+        throw new Error("CONVERSATION_BUSY");
+      }
+      const exact = matches.find((g) => !activeTabLocks.has(g.tid));
       if (exact) {
         activeTabLocks.add(exact.tid);
         return makeLease(exact.page, exact.tid);
@@ -468,6 +486,8 @@ export async function acquireGeminiTab(
             waitUntil: "domcontentloaded",
             timeout: 25000,
           });
+        } else if (dedicatedTab && !targetUrl) {
+          await navigateToNewChat(idle.page);
         }
         return makeLease(idle.page, idle.tid);
       } catch (err) {
@@ -476,16 +496,10 @@ export async function acquireGeminiTab(
       }
     }
 
-    // 3. Open a new tab if within MAX_PARALLEL_TABS concurrency limit
-    if (activeTabLocks.size >= MAX_PARALLEL_TABS) {
-      throw new Error(
-        `Parallel Gemini tab limit reached (${MAX_PARALLEL_TABS}). Wait for a running task to finish or cancel one first.`
-      );
-    }
-
     const blankPage = pages.find((p) => {
       const u = p.url() || "";
-      return u === "about:blank" || u.startsWith("edge://newtab");
+      return !activeTabLocks.has(pageTargetIds.get(p)) &&
+        (u === "about:blank" || u.startsWith("edge://newtab"));
     });
     const page = blankPage || (await context.newPage());
     const tid = await getPageTargetId(page);
@@ -561,6 +575,9 @@ export async function inspectPageState(page) {
     };
   }
 
+  if (!geminiPath(url)) {
+    return { state: "untrusted_gemini_url", ready: false, logged_in: null };
+  }
   const domInfo = await page.evaluate(() => {
     const isVisible = (el) => {
       if (!el) return false;
@@ -634,12 +651,25 @@ export async function inspectPageState(page) {
 
     const stopBtn = Array.from(
       document.querySelectorAll(
-        'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop'
+        'button[data-test-id="stop-button"], button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop'
       )
     ).find(isVisible);
 
     const fileInputCount = document.querySelectorAll('input[type="file"]').length;
     const sidebarLinkCount = document.querySelectorAll('a[href*="/app/"]').length;
+    const modeTabs = Array.from(document.querySelectorAll('[role="tab"]')).filter(isVisible);
+    const selectedModeTab = modeTabs.find((el) => el.getAttribute("aria-selected") === "true");
+    const hasTaskModeTab = modeTabs.some((el) => /^(?:任务|Tasks?)$/i.test((el.innerText || "").trim()));
+    const hasRemyPill = Boolean(
+      document.querySelector('[data-testid="remy-plan-pill"], [data-test-id="remy-plan-pill"]')
+    );
+    const activeUiMode = hasRemyPill
+      ? "task"
+      : selectedModeTab
+      ? /^(?:任务|Tasks?)$/i.test((selectedModeTab.innerText || "").trim())
+        ? "task"
+        : "chat"
+      : null;
 
     return {
       captchaFound,
@@ -647,6 +677,8 @@ export async function inspectPageState(page) {
       matchedEditorSelector,
       isLoggedOut,
       activeModel,
+      activeUiMode,
+      hasTaskModeTab,
       hasModelPicker,
       responseCount: responseEls.length,
       isGenerating: Boolean(stopBtn),
@@ -699,11 +731,13 @@ export async function inspectPageState(page) {
     url,
     title,
     active_model: domInfo.activeModel,
+    active_ui_mode: domInfo.activeUiMode,
     response_count: domInfo.responseCount,
     is_generating: domInfo.isGenerating,
     _canary: {
       editor_selector: domInfo.matchedEditorSelector,
       model_picker_visible: domInfo.hasModelPicker,
+      task_mode_tab_present: domInfo.hasTaskModeTab,
       file_inputs_present: domInfo.fileInputCount,
       sidebar_chats_present: domInfo.sidebarLinkCount,
     },
@@ -773,10 +807,21 @@ export async function runDoctorDiagnostics() {
     return report;
   }
 
-  const browser = await connectEdge();
+  let browser;
+  try {
+    browser = await connectEdge();
+    report.checks.cdp_endpoint.profile_verified = Boolean(browser);
+    if (!browser) throw new Error("BROWSER_DISCONNECTED");
+  } catch (err) {
+    report.ok = false;
+    report.checks.cdp_endpoint.ok = false;
+    report.checks.cdp_endpoint.profile_verified = false;
+    report.recommendations.push(err.message, "Check the dedicated browser profile and loopback port.");
+    return report;
+  }
   const pages = browser.contexts()[0]?.pages() || [];
   const geminiPage = pages.find(
-    (p) => !p.isClosed() && (p.url() || "").startsWith("https://gemini.google.com")
+    (p) => !p.isClosed() && geminiPath(p.url())
   );
   if (!geminiPage) {
     report.checks.gemini_page = { ok: false, state: "no_gemini_tab" };
@@ -816,10 +861,54 @@ export async function runDoctorDiagnostics() {
   return report;
 }
 
+export async function selectGeminiUiMode(page, requestedUiMode = DEFAULT_UI_MODE) {
+  const modeKey =
+    String(requestedUiMode || DEFAULT_UI_MODE).trim().toLowerCase() === "chat"
+      ? "chat"
+      : "task";
+  requireGemini(page.url());
+
+  const remyPill = page
+    .locator('[data-testid="remy-plan-pill"], [data-test-id="remy-plan-pill"]')
+    .first();
+  if (
+    typeof remyPill?.count === "function" &&
+    (await remyPill.count().catch(() => 0)) > 0
+  ) {
+    return { applied_ui_mode: "task", locked_by_conversation: true };
+  }
+
+  const tabs = page.locator('[role="tab"]');
+  if (typeof tabs?.filter !== "function") {
+    return { applied_ui_mode: null };
+  }
+
+  const targetRx = modeKey === "chat" ? /^(?:对话|Chat)$/i : /^(?:任务|Tasks?)$/i;
+  const targetTab = tabs.filter({ hasText: targetRx }).first();
+  if (!(await targetTab.isVisible().catch(() => false))) {
+    return { applied_ui_mode: isChat(page.url()) ? modeKey : null };
+  }
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    requireGemini(page.url());
+    const selected = await targetTab.getAttribute("aria-selected").catch(() => null);
+    if (selected === "true") {
+      return { applied_ui_mode: modeKey };
+    }
+    await targetTab.click({ timeout: 2500 });
+    await sleep(250);
+  }
+  if ((await targetTab.getAttribute("aria-selected").catch(() => null)) === "true") {
+    return { applied_ui_mode: modeKey };
+  }
+  throw new Error("UI_MODE_SELECTION_UNCONFIRMED");
+}
+
 export async function switchModelAndThinking(
   page,
   requestedModel,
-  requestedThinking
+  requestedThinking,
+  { uiMode = null } = {}
 ) {
   const modelKey = String(requestedModel || DEFAULT_MODEL)
     .trim()
@@ -827,145 +916,115 @@ export async function switchModelAndThinking(
   const thinkingKey = String(requestedThinking || DEFAULT_THINKING)
     .trim()
     .toLowerCase();
+  const inTaskUi = uiMode === "task";
 
   const modelPatterns = {
-    auto: /自动|Auto/i,
+    auto: inTaskUi ? /自动|Auto|Neon/i : /自动|Auto/i,
     helium: /氦|Helium|Fast|快速/i,
     fast: /氦|Helium|Fast|快速/i,
     neon: /Neon/i,
     pro: /Neon/i,
   };
-  const thinkingPatterns = {
-    low: /低|Low/i,
-    medium: /中|Medium/i,
-    high: /高|High/i,
-  };
-  const thinkingSummaryPatterns = {
-    low: /思考等级\s*低|Thinking.*Low/i,
-    medium: /思考等级\s*中|Thinking.*Medium/i,
-    high: /思考等级\s*高|Thinking.*High/i,
-  };
-
+  const levels = { low: "低|Low", medium: "中|Medium", high: "高|High" };
   const modelRx = modelPatterns[modelKey];
-  const thinkingRx = thinkingPatterns[thinkingKey];
-  const thinkingSummaryRx = thinkingSummaryPatterns[thinkingKey];
-  if (!modelRx) return { applied_model: null, applied_thinking: null };
+  // Gemini Web's "任务" (Task) UI mode runs deep task thinking natively and has no 思考等级 submenu.
+  const level = !inTaskUi && /^(neon|pro)$/.test(modelKey) ? levels[thinkingKey] : null;
+  const labelRx = level && new RegExp("(?:^|\\s)(?:" + level + ")(?:\\s|$)", "i");
+  if (!modelRx) throw new Error("MODEL_UNAVAILABLE");
 
-  const menuBtn = page
-    .locator('button[data-test-id="bard-mode-menu-button"]')
-    .first();
-  if (!(await menuBtn.isVisible().catch(() => false))) {
+  const menu = page.locator('button[data-test-id="bard-mode-menu-button"]').first();
+  if (!(await menu.isVisible().catch(() => false))) {
     return { applied_model: null, applied_thinking: null };
   }
-
-  let appliedThinking = null;
-
-  const ensureMenuOpen = async () => {
-    const anyItem = page.locator('[role="menuitemradio"]').first();
-    if (!(await anyItem.isVisible().catch(() => false))) {
-      await menuBtn.click({ timeout: 5000 });
-      await anyItem.waitFor({ state: "visible", timeout: 3000 }).catch(() => {});
+  const label = async () => (await menu.innerText({ timeout: 2000 }))
+    .replace(/\b(keyboard_arrow_down|keyboard_arrow_up|expand_more)\b/gi, "")
+    .replace(/\s+/g, " ").trim();
+  const matches = (value) => modelRx.test(value) && (!level || labelRx.test(value));
+  const applied = (value) => ({
+    applied_model: value,
+    applied_thinking: inTaskUi ? "task" : level ? thinkingKey : null,
+  });
+  const visible = '[role="menuitemradio"]:visible, [role="option"]:visible';
+  const items = page.locator(visible);
+  const closeMenu = async () => {
+    for (let i = 0; i < 2 && await items.first().isVisible().catch(() => false); i++) {
+      await page.keyboard.press("Escape").catch(() => {});
+      await sleep(120);
     }
   };
+  const openMenu = async () => {
+    if (!(await items.first().isVisible())) await menu.click({ timeout: 2500 });
+    await items.first().waitFor({ state: "visible", timeout: 2500 });
+  };
 
-  const currentLabel = (await menuBtn.innerText().catch(() => ""))
-    .replace(/\b(keyboard_arrow_down|keyboard_arrow_up|expand_more)\b/gi, "")
-    .trim();
-
-  if (!modelRx.test(currentLabel)) {
-    await ensureMenuOpen();
-    const option = page
-      .locator('[role="menuitemradio"], [role="menuitem"], [role="option"]')
-      .filter({ hasText: modelRx })
-      .first();
-    if (await option.isVisible().catch(() => false)) {
-      await option.click({ timeout: 5000 });
-      await sleep(500);
-    }
-  }
-
-  if (modelKey === "neon" || modelKey === "pro") {
-    if (thinkingRx) {
-      await ensureMenuOpen();
-      const thinkingTrigger = page
-        .locator('[role="menuitem"], [role="menuitemradio"]')
-        .filter({ hasText: /思考等级|Thinking/i })
-        .first();
-      if (await thinkingTrigger.isVisible().catch(() => false)) {
-        const triggerText = (
-          await thinkingTrigger.innerText().catch(() => "")
-        ).replace(/\s+/g, " ");
-        if (thinkingSummaryRx && thinkingSummaryRx.test(triggerText)) {
-          appliedThinking = thinkingKey;
-        } else {
-          await thinkingTrigger.hover().catch(() => {});
-          await thinkingTrigger.click({ timeout: 5000 }).catch(() => {});
-          await sleep(450);
-          const levelOpt = page
-            .locator('[role="menuitemradio"], [role="option"]')
-            .filter({ hasText: thinkingRx })
-            .last();
-          if (await levelOpt.isVisible().catch(() => false)) {
-            await levelOpt.click({ timeout: 5000 });
-            await sleep(450);
-            appliedThinking = thinkingKey;
-          }
+  // The menu can be replaced as preferences hydrate. Resolve live locators on
+  // each attempt, and never retry submission as part of model selection.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    requireGemini(page.url());
+    try {
+      const current = await label();
+      if (matches(current)) return applied(current);
+      if (!modelRx.test(current)) {
+        await openMenu();
+        const option = items.filter({ hasText: modelRx }).first();
+        if (!(await option.isVisible())) {
+          if (attempt === 2) throw new Error("MODEL_UNAVAILABLE");
+          continue;
         }
+        await option.click({ timeout: 2500 });
+        await sleep(400);
       }
+      if (level && !matches(await label())) {
+        await openMenu();
+        const trigger = page.locator('[role="menuitem"]:visible, [role="menuitemradio"]:visible')
+          .filter({ hasText: /思考等级|Thinking/i }).first();
+        // Gemini may omit the default low setting from the collapsed button.
+        // The expanded menu still shows the selected level on its own line.
+        const summary = await trigger.innerText?.({ timeout: 1500 });
+        if (summary && labelRx.test(summary) && modelRx.test(await label())) {
+          return applied(await label());
+        }
+        await trigger.hover({ timeout: 2000 });
+        // "低 快速、高效" also contains 高. Match a complete option title.
+        const choice = items.filter({
+          hasText: new RegExp("^(?:\\s*check_small)?\\s*(?:" + level + ")(?=\\s|$|超级详尽|深度适中|快速)", "i"),
+        }).first();
+        if (!(await choice.waitFor({ state: "visible", timeout: 800 }).then(() => true, () => false))) {
+          if (await trigger.getAttribute("aria-expanded") !== "true") await trigger.click({ timeout: 1500 });
+        }
+        await choice.click({ timeout: 2500 });
+      }
+      for (let i = 0; i < 8; i++) {
+        await sleep(200);
+        const value = await label();
+        if (matches(value)) return applied(value);
+      }
+    } catch (err) {
+      if (err.message === "MODEL_UNAVAILABLE" || page.isClosed?.()) throw err;
+    } finally {
+      await closeMenu();
     }
+    await sleep(250);
   }
-
-  const stillOpen = await page
-    .locator('[role="menuitemradio"]')
-    .first()
-    .isVisible()
-    .catch(() => false);
-  if (stillOpen) {
-    await page.keyboard.press("Escape").catch(() => {});
-    await sleep(200);
-  }
-
-  const finalLabel = (await menuBtn.innerText().catch(() => ""))
-    .replace(/\b(keyboard_arrow_down|keyboard_arrow_up|expand_more)\b/gi, "")
-    .trim()
-    .replace(/\s+/g, " ");
-
-  return {
-    applied_model: finalLabel || null,
-    applied_thinking: appliedThinking,
-  };
+  throw new Error("MODEL_SELECTION_UNCONFIRMED");
 }
 
 export async function navigateToNewChat(page) {
-  const stopBtn = page.locator('button[data-test-id="stop-button"]').first();
-  if (await stopBtn.isVisible().catch(() => false)) {
-    await stopBtn.click().catch(() => {});
-    await sleep(350);
-  }
-  const newChatBtn = page
-    .locator(
-      'a[aria-label="发起新对话"], a[aria-label="New chat"], button[aria-label="发起新对话"], button[aria-label="New chat"]'
-    )
-    .first();
-  if (await newChatBtn.isVisible().catch(() => false)) {
-    await newChatBtn.click({ timeout: 5000 }).catch(() => {});
-    await waitForEditorReady(page, 6000);
-    return;
-  }
-  await page.goto(GEMINI_HOME_URL, {
-    waitUntil: "domcontentloaded",
-    timeout: 25000,
-  });
+  requireGemini(page.url());
+  await page.goto(GEMINI_HOME_URL, { waitUntil: "domcontentloaded", timeout: 25000 });
   await waitForEditorReady(page, 8000);
+  if (isChat(page.url())) throw new Error("NEW_CHAT_FAILED");
 }
 
-export async function attachFilesToPage(page, filePaths = []) {
+export async function attachFilesToPage(page, filePaths = [], check = () => requireGemini(page.url())) {
+  check();
   if (!filePaths || filePaths.length === 0) return { attached: 0 };
 
   const multiInput = page.locator('input[type="file"][multiple]').first();
   const anyInput = page.locator('input[type="file"]').first();
 
   if ((await multiInput.count()) > 0) {
+    check();
     await multiInput.setInputFiles(filePaths);
     await sleep(1400);
     return { attached: filePaths.length, method: "multi_file_input" };
@@ -973,6 +1032,7 @@ export async function attachFilesToPage(page, filePaths = []) {
 
   if ((await anyInput.count()) > 0) {
     for (const fp of filePaths) {
+      check();
       await anyInput.setInputFiles(fp);
       await sleep(900);
     }
@@ -985,6 +1045,7 @@ export async function attachFilesToPage(page, filePaths = []) {
     )
     .first();
   if (await plusBtn.isVisible().catch(() => false)) {
+    check();
     await plusBtn.click({ timeout: 5000 });
     await sleep(450);
     const localUploadBtn = page
@@ -993,10 +1054,12 @@ export async function attachFilesToPage(page, filePaths = []) {
       )
       .first();
     if (await localUploadBtn.isVisible().catch(() => false)) {
+      check();
       const [chooser] = await Promise.all([
         page.waitForEvent("filechooser", { timeout: 8000 }),
         localUploadBtn.click({ timeout: 5000 }),
       ]);
+      check();
       await chooser.setFiles(filePaths);
       await sleep(1400);
       return { attached: filePaths.length, method: "filechooser" };
@@ -1028,11 +1091,33 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
         tag === "svg" ||
         tag === "style" ||
         tag === "script" ||
+        node.classList?.contains("katex-html") ||
         node.matches?.(
-          '.code-block-decoration, .header-formatted, .response-footer, message-actions, .thought-header, model-thoughts, .thoughts-container, [data-test-id="thoughts-content"], [data-testid="chat-thought-card"], [data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], [data-testid="elicitation"], [data-testid="chat-response-action-bar"]'
+          '.code-block-decoration, .header-formatted, .response-footer, message-actions, .thought-header, model-thoughts, .thoughts-container, [data-test-id="thoughts-content"], [data-testid="chat-thought-card"], [data-testid="spark-thinking-steps"], [data-testid="spark-thinking-steps-header"], [data-testid="spark-thinking-steps-window"], [data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], [data-testid="elicitation"], [data-testid="chat-response-action-bar"], [data-testid="response-language-live-region"]'
         )
       ) {
         return "";
+      }
+
+      if (
+        node.matches?.(
+          ".math-block, .math-inline, [data-math], [data-latex], .katex-display, .katex, math"
+        )
+      ) {
+        const tex = (
+          node.getAttribute?.("data-math") ||
+          node.getAttribute?.("data-latex") ||
+          node.querySelector?.('annotation[encoding="application/x-tex"], annotation')?.textContent ||
+          ""
+        ).trim();
+        if (tex) {
+          const isBlock =
+            tag === "div" ||
+            node.classList?.contains("math-block") ||
+            node.classList?.contains("katex-display") ||
+            node.getAttribute?.("display") === "block";
+          return isBlock ? `\n$$\n${tex}\n$$\n\n` : `$${tex}$`;
+        }
       }
 
       if (
@@ -1142,7 +1227,7 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
         const clone = contentRoot.cloneNode(true);
         clone
           .querySelectorAll(
-            'button, svg, mat-icon, [data-testid="chat-thought-card"], [data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], [data-testid="elicitation"], [data-testid="chat-response-action-bar"]'
+            'button, svg, mat-icon, model-thoughts, .thoughts-container, [data-test-id="thoughts-content"], [data-testid="chat-thought-card"], [data-testid="spark-thinking-steps"], [data-testid="spark-thinking-steps-header"], [data-testid="spark-thinking-steps-window"], [data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], [data-testid="elicitation"], [data-testid="chat-response-action-bar"], [data-testid="response-language-live-region"]'
           )
           .forEach((n) => n.remove());
         md = (clone.textContent || "").trim();
@@ -1169,7 +1254,7 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
     const count = list.length;
     const stopBtn = Array.from(
       document.querySelectorAll(
-        'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop'
+        'button[data-test-id="stop-button"], button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop'
       )
     ).find(isVisible);
 
@@ -1267,7 +1352,7 @@ async function locateVisibleEditor(page) {
   return null;
 }
 
-async function clickSendButton(page, editor) {
+async function clickSendButton(page, editor, check) {
   const sendSelectors = [
     "button.send-button:not([disabled])",
     'button[aria-label*="Send" i]:not([disabled])',
@@ -1279,11 +1364,13 @@ async function clickSendButton(page, editor) {
   for (const sel of sendSelectors) {
     const btn = page.locator(sel).first();
     if (await btn.isVisible().catch(() => false)) {
+      check();
       await btn.click({ timeout: 5000 });
       return true;
     }
   }
   await editor.focus();
+  check();
   await page.keyboard.press("Enter");
   return true;
 }
@@ -1292,44 +1379,71 @@ export async function executePromptOnPage({
   page,
   prompt,
   attachments = [],
+  uiMode = DEFAULT_UI_MODE,
   model = DEFAULT_MODEL,
   thinkingLevel = DEFAULT_THINKING,
   fallbackModel = null,
   stallSeconds = 75,
-  timeoutSeconds = 240,
+  timeoutSeconds = 1800,
   isCancelled = () => false,
-  onRegisterStopper = () => {},
+  onPhase = () => {},
+  onProgress = () => {},
+  sleepFn = sleep,
 }) {
   const startedAt = Date.now();
-  const clampedTimeout = Math.min(
-    Math.max(Number(timeoutSeconds) || 240, 20),
-    600
-  );
-  const stallLimitMs =
-    Math.min(Math.max(Number(stallSeconds) || 75, 25), clampedTimeout) * 1000;
-
+  const seconds = Number(timeoutSeconds);
+  if (!Number.isSafeInteger(seconds) || seconds < 0) throw new Error("INVALID_TIMEOUT");
   let fallbackUsed = false;
-
-  onRegisterStopper(async () => {
-    const stopBtn = page.locator('button[data-test-id="stop-button"]').first();
+  let sent = false;
+  let expected = page.url();
+  const initialPath = requireGemini(expected);
+  const fresh = !isChat(expected);
+  const check = () => {
+    if (isCancelled()) throw new Error("CANCELLED");
+    requireGemini(page.url(), expected);
+  };
+  const stop = async () => {
+    if (!sent || !geminiPath(page.url()) ||
+        (expected && geminiPath(page.url()) !== geminiPath(expected))) return;
+    const stopBtn = page
+      .locator(
+        'button[data-test-id="stop-button"], button[data-testid="stop-button"], button[aria-label*="停止回答"], button[aria-label*="Stop" i]'
+      )
+      .first();
     if (await stopBtn.isVisible().catch(() => false)) {
-      await stopBtn.click().catch(() => {});
+      await stopBtn.click({ timeout: 2000 }).catch(() => {});
     }
-  });
+  };
 
-  const runSingleAttempt = async (attemptModel, attemptThinking, canFallback) => {
-    const modelInfo = await switchModelAndThinking(
-      page,
-      attemptModel,
-      attemptThinking
-    );
+  try {
+    check();
+    const uiModeInfo = await selectGeminiUiMode(page, uiMode);
+    check();
+    let modelInfo;
+    try {
+      modelInfo = await switchModelAndThinking(page, model, thinkingLevel, {
+        uiMode: uiModeInfo.applied_ui_mode,
+      });
+    } catch (err) {
+      if (err.message !== "MODEL_UNAVAILABLE" || !fallbackModel || fallbackModel === model) throw err;
+      check();
+      modelInfo = await switchModelAndThinking(page, fallbackModel, "low", {
+        uiMode: uiModeInfo.applied_ui_mode,
+      });
+      fallbackUsed = true;
+    }
+    check();
     const before = await extractTurns(page, { maxTurns: 1 });
-    await page.bringToFront().catch(() => {});
+    check();
+    abandonedDrafts.add(page);
 
     if (attachments.length > 0) {
-      await attachFilesToPage(page, attachments);
+      onPhase("uploading");
+      await attachFilesToPage(page, attachments, check);
     }
 
+    check();
+    onPhase("typing");
     const editor = await locateVisibleEditor(page);
     if (!editor) {
       return {
@@ -1340,145 +1454,127 @@ export async function executePromptOnPage({
       };
     }
 
+    check();
     await editor.click({ timeout: 5000 });
+    check();
     await page.keyboard.press("Control+A");
+    check();
     await page.keyboard.press("Backspace");
 
     const normalized = String(prompt).replace(/\r\n/g, "\n");
     const lines = normalized.split("\n");
     for (let i = 0; i < lines.length; i++) {
       if (lines[i].length > 0) {
+        check();
         await page.keyboard.insertText(lines[i]);
       }
       if (i < lines.length - 1) {
+        check();
         await page.keyboard.press("Shift+Enter");
       }
     }
 
-    await sleep(250);
-    await clickSendButton(page, editor);
+    await sleepFn(250);
+    check();
+    onPhase("submitting");
+    await clickSendButton(page, editor, check);
+    sent = true;
+    onPhase("waiting");
+    abandonedDrafts.delete(page);
 
-    const attemptStart = Date.now();
-    const deadline = startedAt + clampedTimeout * 1000;
-    let sawNewTurn = false;
+    const submitted = Date.now();
+    const deadline = seconds === 0 ? Infinity : submitted + seconds * 1000;
+    const normalize = (text) => String(text || "").replace(/\s+/g, " ").trim();
+    const submittedText = normalize(prompt);
+    let stableSince = 0;
     let lastText = "";
-    let stableMs = 0;
-    const pollInterval = 600;
-    const requiredStableMs = 2400;
+    let lastActive = submitted;
+    let provisional;
+    let replaced = false;
+    let verifiedUrl = fresh ? null : expected;
 
-    while (Date.now() < deadline) {
-      if (isCancelled()) {
-        const stopBtn = page.locator('button[data-test-id="stop-button"]').first();
-        if (await stopBtn.isVisible().catch(() => false)) {
-          await stopBtn.click().catch(() => {});
-        }
-        return {
-          ok: false,
-          error: "CANCELLED",
-          conversation_url: page.url(),
-          message: "Task cancelled by user/agent.",
-        };
+    while (true) {
+      if (isCancelled()) throw new Error("CANCELLED");
+      await sleepFn(Date.now() - submitted > 60000 && !lastText ? 2000 : 600);
+      if (isCancelled()) throw new Error("CANCELLED");
+      const url = page.url();
+      if (/^https:\/\/(?:accounts|sorry)\.google\.com\//.test(url) || url.includes("/challenge/")) {
+        return { ok: false, error: "LOGIN_OR_VERIFICATION_REQUIRED",
+          message: "Complete login or verification in the dedicated browser." };
       }
-
-      await sleep(pollInterval);
-
-      const curUrl = page.url() || "";
-      if (
-        curUrl.includes("accounts.google.com") ||
-        curUrl.includes("sorry.google.com") ||
-        curUrl.includes("/challenge/")
-      ) {
-        return {
-          ok: false,
-          error: "LOGIN_OR_VERIFICATION_REQUIRED",
-          conversation_url: curUrl,
-          message:
-            "Google redirected to login or verification. Please complete it directly in the Edge window.",
-        };
+      const route = requireGemini(url, fresh ? undefined : expected);
+      if (fresh && route !== initialPath && !route.startsWith(initialPath + "/")) {
+        throw new Error("CONVERSATION_MISMATCH");
       }
-
       const snap = await extractTurns(page, { maxTurns: 1 });
-      if (
-        snap.count > before.count ||
-        snap.isGenerating ||
-        (snap.text && snap.text !== before.text)
-      ) {
-        sawNewTurn = true;
-      }
-
-      if (!sawNewTurn) continue;
-
-      if (
-        canFallback &&
-        !snap.text &&
-        snap.isGenerating &&
-        Date.now() - attemptStart >= stallLimitMs
-      ) {
-        const stopBtn = page
-          .locator('button[data-test-id="stop-button"]')
-          .first();
-        if (await stopBtn.isVisible().catch(() => false)) {
-          await stopBtn.click().catch(() => {});
-          await sleep(700);
+      if (isCancelled()) throw new Error("CANCELLED");
+      if (page.url() !== url) continue; // Never combine two different page snapshots.
+      const newTurn = snap.count > before.count;
+      const latestUser = normalize(snap.turns?.at(-1)?.user);
+      if (fresh) {
+        // Only a new chat can move from a provisional ID to a canonical one.
+        // A confirmed ID never follows another redirect without turn evidence.
+        if (isChat(url)) {
+          if (provisional && route !== provisional) {
+            if (replaced || !newTurn || !submittedText || latestUser !== submittedText) {
+              throw new Error("CONVERSATION_MISMATCH");
+            }
+            replaced = true;
+            stableSince = 0;
+          }
+          provisional = route;
+          expected = url;
+          if (newTurn && latestUser === submittedText) verifiedUrl = url;
+        } else if (provisional) {
+          if (replaced || (latestUser && latestUser !== submittedText)) {
+            throw new Error("CONVERSATION_MISMATCH");
+          }
+          stableSince = 0;
         }
-        return { stalled: true };
       }
+      const now = Date.now();
+      const text = newTurn ? snap.text || "" : "";
+      const generating = Boolean(snap.isGenerating);
+      if (generating || text !== lastText) lastActive = now;
+      const elapsed = now - submitted;
+      const timeoutReached = now >= deadline;
+      onProgress({
+        waiting_ms: elapsed, is_generating: generating, response_chars: text.length,
+        timeout_reached: timeoutReached, conversation_url: verifiedUrl,
+        effective_model: modelInfo.applied_model, fallback_used: fallbackUsed,
+        slow_response: !text && elapsed >= Math.max(1, Number(stallSeconds) || 75) * 1000,
+      });
 
-      if (snap.isGenerating) {
-        lastText = snap.text;
-        stableMs = 0;
-        continue;
-      }
-
-      if (snap.text && snap.text === lastText) {
-        stableMs += pollInterval;
-        if (stableMs >= requiredStableMs) {
+      if (generating || !text || (fresh && !isChat(url))) {
+        stableSince = 0;
+      } else {
+        if (text !== lastText) stableSince = 0;
+        stableSince ||= now;
+        if (now - stableSince >= 2400) {
           return {
-            ok: true,
-            conversation_url: page.url(),
-            active_model: modelInfo.applied_model,
-            thinking_level: modelInfo.applied_thinking,
-            fallback_used: fallbackUsed,
-            response_count: snap.count,
-            response_chars: snap.text.length,
-            duration_ms: Date.now() - startedAt,
-            response: snap.text,
+            ok: true, conversation_url: url,
+            ui_mode: uiModeInfo.applied_ui_mode || uiMode,
+            active_model: modelInfo.applied_model, thinking_level: modelInfo.applied_thinking,
+            fallback_used: fallbackUsed, response_count: snap.count, response_chars: text.length,
+            duration_ms: now - startedAt, response: text,
+            ...(fallbackUsed ? { original_model: model, fallback_reason: "Requested model unavailable before submission." } : {}),
           };
         }
-      } else {
-        lastText = snap.text;
-        stableMs = 0;
+      }
+      lastText = text;
+      // A soft deadline never stops a live generation or discards settling output.
+      if (timeoutReached && !generating && now - lastActive >= 10000) {
+        return {
+          ok: false, error: "TIMEOUT", conversation_url: verifiedUrl,
+          active_model: modelInfo.applied_model, thinking_level: modelInfo.applied_thinking,
+          is_generating: false, partial_response: text,
+          message: "No active generation or confirmed answer. Check the original chat before retrying.",
+        };
       }
     }
-
-    const finalSnap = await extractTurns(page, { maxTurns: 1 });
-    return {
-      ok: false,
-      error: "TIMEOUT",
-      conversation_url: page.url(),
-      active_model: modelInfo.applied_model,
-      thinking_level: modelInfo.applied_thinking,
-      is_generating: finalSnap.isGenerating,
-      partial_response: finalSnap.text || "",
-      message: `Timed out after ${clampedTimeout}s waiting for Gemini. If still thinking in Edge, call gemini_web_read_last shortly.`,
-    };
-  };
-
-  const canFallback =
-    Boolean(fallbackModel) &&
-    String(fallbackModel).toLowerCase() !== String(model).toLowerCase();
-
-  let outcome = await runSingleAttempt(model, thinkingLevel, canFallback);
-
-  if (outcome.stalled && canFallback) {
-    fallbackUsed = true;
-    await navigateToNewChat(page);
-    outcome = await runSingleAttempt(fallbackModel, "low", false);
-    if (outcome.ok) {
-      outcome.original_model = model;
-      outcome.fallback_reason = `Model ${model} stayed in thinking state with no output for ${stallSeconds}s; automatically retried with ${fallbackModel}.`;
-    }
+  } catch (err) {
+    if (!isCancelled()) throw err;
+    await stop();
+    return { ok: false, error: "CANCELLED", message: "Task cancelled." };
   }
-
-  return outcome;
 }

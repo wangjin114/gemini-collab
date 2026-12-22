@@ -3,10 +3,19 @@
 param(
   [ValidateSet("auto", "edge", "chrome")]
   [string]$Browser = "auto",
+  [ValidateRange(1, 65535)]
   [int]$Port = 9333,
   [string]$ProfileDir = "",
   [string]$Url = "https://gemini.google.com/app"
 )
+
+$target = [Uri]$Url
+if (-not $target.IsAbsoluteUri -or $target.Scheme -ne "https" -or
+    $target.Host -ne "gemini.google.com" -or -not $target.IsDefaultPort -or
+    $target.UserInfo -or $target.AbsolutePath -cnotmatch '^/(u/\d+/)?app(/[\w-]+)?/?$' -or
+    $Url -match '[\s"]') {
+  throw "Expected an HTTPS Gemini app or conversation URL."
+}
 
 $edgeCandidates = @(
   "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -57,8 +66,8 @@ if (-not $ProfileDir) {
 }
 
 try {
-  $existing = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/json/version" -TimeoutSec 2
-  Write-Host "Dedicated Gemini browser is already running on 127.0.0.1:$Port ($($existing.Browser))." -ForegroundColor Green
+  $existing = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/json/version" -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
+  Write-Warning "Port $Port already responds. Run gemini_web_doctor to verify the dedicated profile before use."
   exit 0
 } catch {
   # Not running yet; launch cleanly
@@ -67,7 +76,7 @@ try {
 New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
 
 $args = @(
-  "--user-data-dir=$ProfileDir",
+  ('"--user-data-dir={0}"' -f [System.IO.Path]::GetFullPath($ProfileDir)),
   "--remote-debugging-port=$Port",
   "--remote-debugging-address=127.0.0.1",
   "--no-first-run",

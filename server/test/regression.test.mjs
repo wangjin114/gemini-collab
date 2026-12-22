@@ -1,0 +1,215 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import * as pack from "../context-packer.mjs";
+
+process.env.GEMINI_MAX_TABS = "1";
+const edge = await import("../edge-browser.mjs");
+const home = "https://gemini.google.com/app";
+
+function temporaryRepo(t) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "collab-test-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd, windowsHide: true });
+  git("init", "-q");
+  return { cwd, git };
+}
+
+test("exclude sensitive diff entries and renamed sources from patch and stat", (t) => {
+  const { cwd, git } = temporaryRepo(t);
+  const write = (name, value) => fs.writeFileSync(path.join(cwd, name), value);
+  write(".env", "private_marker");
+  git("add", "-f", ".env");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
+  git("mv", ".env", "ordinary.txt");
+  write("secret.json", "another_marker");
+  write("ok [1].txt", "public_marker");
+  git("add", "-f", "secret.json", "ok [1].txt");
+  for (const mode of ["staged", "all"]) {
+    const result = pack.packGitDiff({ cwd, mode });
+    assert.match(result.markdown, /public_marker/);
+    assert.doesNotMatch(result.markdown, /private_marker|another_marker|secret\.json|\.env/);
+    assert.ok(result.summary.skipped > 0);
+  }
+});
+
+test("structured secret fields are redacted", () => {
+  const result = pack.redactSecrets('{"password":"synthetic_marker","api_key":"value with spaces"}');
+  assert.doesNotMatch(result.text, /synthetic_marker|value with spaces/);
+  assert.equal(result.redaction_count, 2);
+});
+
+test("corrupt sessions are preserved and write errors surface", async (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "collab-store-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const file = path.join(cwd, "sessions.json");
+  const previous = process.env.GEMINI_EDGE_SESSIONS_FILE;
+  process.env.GEMINI_EDGE_SESSIONS_FILE = file;
+  const store = await import("../session-store.mjs?fixture");
+  if (previous === undefined) delete process.env.GEMINI_EDGE_SESSIONS_FILE;
+  else process.env.GEMINI_EDGE_SESSIONS_FILE = previous;
+  fs.writeFileSync(file, "{broken");
+  assert.throws(() => store.upsertSession("test", {}), /SESSION_READ_FAILED/);
+  assert.equal(fs.readFileSync(file, "utf8"), "{broken");
+  fs.writeFileSync(file, "{}");
+  fs.mkdirSync(file + ".tmp." + process.pid);
+  assert.throws(() => store.upsertSession("test", {}), /SESSION_WRITE_FAILED/);
+  assert.equal(fs.readFileSync(file, "utf8"), "{}");
+});
+
+test("all-blocked paths fail closed in history and unstaged changes", (t) => {
+  const { cwd, git } = temporaryRepo(t);
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "empty");
+  fs.writeFileSync(path.join(cwd, ".env"), "initial_marker");
+  git("add", "-f", ".env");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture");
+  fs.writeFileSync(path.join(cwd, ".env"), "modified_marker");
+  for (const mode of ["unstaged", "commit_range"]) {
+    const result = pack.packGitDiff({ cwd, mode, ref: "HEAD~1..HEAD" });
+    assert.equal(result.markdown, "");
+    assert.equal(result.summary.skipped, 1);
+    assert.match(result.summary.error, /excluded/);
+  }
+});
+
+test("foreign pages cannot become ready even with a matching editor", async () => {
+  for (const url of [home.replace(".com", ".com.invalid"), "https://example.invalid/app", home + "/one/two"]) {
+    const state = await edge.inspectPageState({
+      url: () => url, title: async () => "", evaluate: async () => ({ hasEditor: true }),
+    });
+    assert.equal(state.ready, false);
+  }
+});
+
+function fakeTab(url) {
+  return {
+    url: () => url, isClosed: () => false, once() {},
+    goto: async (next) => { url = next; },
+    locator: () => ({ first() { return this; }, waitFor: async () => {} }),
+  };
+}
+
+test("recycling a dedicated tab starts fresh and all leases respect capacity", async () => {
+  const pages = [fakeTab(home + "/a"), fakeTab(home + "/b")];
+  const browser = { contexts: () => [{ pages: () => pages }] };
+  const lease = await edge.acquireGeminiTab(browser, { dedicatedTab: true });
+  try {
+    assert.equal(lease.page.url(), home);
+    await assert.rejects(edge.acquireGeminiTab(browser, { targetUrl: home + "/b" }), /limit/);
+  } finally { lease.release(); }
+});
+
+test("pre-cancelled tasks do not interact with the page", async () => {
+  const result = await edge.executePromptOnPage({
+    page: { url: () => home }, prompt: "test", attachments: ["dummy"],
+    isCancelled: () => true,
+  });
+  assert.equal(result.error, "CANCELLED");
+});
+
+test("extractTurns deduplicates KaTeX formulas and ignores stray thought-only turns", async () => {
+  const textNode = (t) => ({ nodeType: 3, textContent: t });
+  const elem = (tag, { cls = [], attrs = {}, children = [], matches = () => false, query = () => null, queryAll = () => [] } = {}) => {
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      className: cls.join(" "),
+      classList: { contains: (c) => cls.includes(c) },
+      getAttribute: (k) => attrs[k] ?? null,
+      childNodes: children,
+      get textContent() { return node.childNodes.map((c) => c.textContent || "").join(""); },
+      get innerText() { return node.childNodes.map((c) => c.innerText ?? c.textContent ?? "").join(""); },
+      matches,
+      querySelector: query,
+      querySelectorAll: queryAll,
+      remove() {
+        if (node._parent) {
+          node._parent.childNodes = node._parent.childNodes.filter((c) => c !== node);
+        }
+      },
+      cloneNode() { return node; },
+      getBoundingClientRect: () => ({ width: 10, height: 10 }),
+    };
+    for (const c of children) if (c && typeof c === "object") c._parent = node;
+    return node;
+  };
+
+  const inlineMath = elem("span", {
+    cls: ["math-inline"],
+    attrs: { "data-math": "(20 - 3) \\times (20 + 3)" },
+    matches: (sel) => sel.includes(".math-inline"),
+    children: [
+      textNode("(20−3)×(20+3)"),
+      textNode("(20 - 3) \\times (20 + 3)"),
+      elem("span", { cls: ["katex-html"], children: [textNode("(20−3)×(20+3)")] }),
+    ],
+  });
+  const blockMath = elem("div", {
+    cls: ["math-block"],
+    matches: (sel) => sel.includes(".math-block"),
+    query: (sel) => sel.includes("annotation") ? { textContent: "P = \\frac{5}{42}" } : null,
+    children: [textNode("P=5/42P = \\frac{5}{42}P=5/42")],
+  });
+  const paragraph = elem("p", {
+    children: [textNode("拆分为 "), inlineMath, textNode("，结果为：")],
+  });
+  const sparkThinkingSteps = elem("div", {
+    attrs: { "data-testid": "spark-thinking-steps" },
+    matches: (sel) => sel.includes('data-testid="spark-thinking-steps"'),
+    children: [textNode("计算并得出任意两个红色坐垫不相邻的概率。\nkeyboard_arrow_down")],
+  });
+  const actionBar = elem("div", {
+    attrs: { "data-testid": "chat-response-action-bar" },
+    matches: (sel) => sel.includes('data-testid="chat-response-action-bar"'),
+    children: [textNode("thumb_up\nthumb_down\ncontent_copy")],
+  });
+  const plainAnswerDiv = elem("div", {
+    children: [paragraph, blockMath],
+    queryAll: () => [],
+  });
+  const completedTurn = elem("section", {
+    attrs: { "data-test-id": "model-response" },
+    children: [sparkThinkingSteps, plainAnswerDiv, actionBar],
+    query: () => null,
+    queryAll: () => [],
+  });
+  const thinkingOnlyTurn = elem("section", {
+    attrs: { "data-test-id": "model-response" },
+    query: (sel) => sel.includes("chat-turn-thinking") ? elem("div") : null,
+    queryAll: (sel) => sel.includes("spark-thinking-steps") ? [sparkThinkingSteps] : [],
+    children: [sparkThinkingSteps],
+  });
+
+  const runWithList = async (turnEl) => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevNode = globalThis.Node;
+    globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
+    globalThis.window = { getComputedStyle: () => ({ visibility: "visible", display: "block" }) };
+    globalThis.document = {
+      querySelectorAll: (sel) => {
+        if (sel.includes("model-response")) return [turnEl];
+        if (sel.includes("user-query")) return [elem("user-query", { children: [textNode("math q")], queryAll: () => [] })];
+        return [];
+      },
+    };
+    try {
+      return await edge.extractTurns({ evaluate: (fn, arg) => fn(arg) }, { maxTurns: 1 });
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+      globalThis.Node = prevNode;
+    }
+  };
+
+  const doneSnap = await runWithList(completedTurn);
+  assert.equal(doneSnap.isGenerating, false);
+  assert.equal(doneSnap.text, "拆分为 $(20 - 3) \\times (20 + 3)$，结果为：\n\n$$\nP = \\frac{5}{42}\n$$");
+
+  const thinkingSnap = await runWithList(thinkingOnlyTurn);
+  assert.equal(thinkingSnap.isGenerating, true);
+  assert.equal(thinkingSnap.text, "");
+});

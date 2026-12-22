@@ -1,9 +1,12 @@
 {
   "name": "gemini-edge-mcp",
-  "version": "1.0.0",
+  "version": "3.4.0",
+  "scripts": {
+    "test": "node --test"
+  },
   "private": true,
   "type": "module",
-  "description": "Independent Antigravity MCP server bridging a dedicated Microsoft Edge profile to gemini.google.com via local loopback CDP.",
+  "description": "Antigravity MCP server bridging a dedicated Chrome or Edge profile to gemini.google.com via local loopback CDP.",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
     "playwright-core": "^1.52.0"

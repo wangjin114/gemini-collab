@@ -53,8 +53,13 @@ const SECRET_REGEXES = [
     keepPrefix: true,
   },
   {
+    name: "JSON_SECRET",
+    rx: /("[^"\r\n]*(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|cookie|session[_-]?id)"\s*:\s*")((?:\\.|[^"\\\r\n])+)(")/gi,
+    kv: true,
+  },
+  {
     name: "KEY_VALUE_SECRET",
-    rx: /((?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|cookie|session[_-]?id)\s*[:=]\s*["']?)([^\s"'`;,]{10,})(["']?)/gi,
+    rx: /((?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|cookie|session[_-]?id)["']?\s*[:=]\s*["']?)([^\s"'`;,]{10,})(["']?)/gi,
     kv: true,
   },
 ];
@@ -310,7 +315,7 @@ export function packGitDiff(gitDiffOpts) {
       redactions: 0,
     };
   }
-  if (BLOCKED_DIR_SEGMENT_RX.test(cwd)) {
+  if (BLOCKED_DIR_SEGMENT_RX.test(cwd) || BLOCKED_DIR_SEGMENT_RX.test(fs.realpathSync(cwd))) {
     return {
       markdown: "",
       summary: { error: `Blocked sensitive directory for git_diff: ${cwd}` },
@@ -331,7 +336,7 @@ export function packGitDiff(gitDiffOpts) {
     diffArgs = ["diff", "HEAD", "--no-color"];
   } else if (mode === "commit_range") {
     const ref = String(gitDiffOpts.ref || "").trim();
-    if (!ref || !/^[A-Za-z0-9._/^~-]{1,120}$/.test(ref)) {
+    if (!ref || !/^(?!-)[A-Za-z0-9._/^~-]{1,120}$/.test(ref)) {
       return {
         markdown: "",
         summary: {
@@ -356,17 +361,53 @@ export function packGitDiff(gitDiffOpts) {
     });
 
   try {
-    const statText = runGit([...diffArgs, "--stat"]).trim();
-    const rawDiff = runGit(diffArgs);
+    const root = runGit(["rev-parse", "--show-toplevel"]).trimEnd();
+    const base = ["--literal-pathspecs", ...diffArgs, "--no-ext-diff", "--no-textconv",
+      "--no-relative", "--ignore-submodules=all"];
+    // NUL boundaries preserve whitespace and newlines. Treat both sides of a
+    // rename as one decision, including historical files absent on disk.
+    const fields = runGit([...base, "--find-renames", "--name-status", "-z", "--"]).split("\0");
+    const allowed = [];
+    let skipped = 0;
+    for (let i = 0; i < fields.length - 1;) {
+      const status = fields[i++];
+      const names = /^[RC]/.test(status) ? [fields[i++], fields[i++]] : [fields[i++]];
+      if (names.some((name) => {
+        if (!name || name.includes("\uFFFD")) return true;
+        const file = path.resolve(root, name);
+        if (isBlockedNameOrDir(file)) return true;
+        if (!fs.existsSync(file)) return false;
+        return fs.lstatSync(file).isSymbolicLink() || !validateSafeFilePath(file).safe;
+      })) {
+        skipped++;
+      } else {
+        allowed.push(...names);
+      }
+    }
+    // No pathspec would request every file. Never run an unfiltered second pass.
+    if (!allowed.length && skipped) {
+      return {
+        markdown: "",
+        summary: { cwd, mode, skipped, error: "All changed files were excluded by path checks." },
+        redactions: 0,
+      };
+    }
+    const render = (...options) => allowed.length
+      ? runGit(["-C", root, ...base, "--no-renames", ...options, "--", ...allowed])
+      : "";
+    const stat = redactSecrets(render("--stat").trim());
+    const statText = stat.text;
+    const rawDiff = render();
     if (!rawDiff.trim()) {
       return {
         markdown: `--- Git Diff (${mode}, ${cwd}) ---\n(No changes found for mode '${mode}')`,
-        summary: { cwd, mode, chars: 0, truncated: false, empty: true },
+        summary: { cwd, mode, chars: 0, truncated: false, empty: true, skipped },
         redactions: 0,
       };
     }
 
     const redacted = redactSecrets(rawDiff);
+    redacted.redaction_count += stat.redaction_count;
     let body = redacted.text;
     let truncated = false;
     if (body.length > maxChars) {
@@ -388,19 +429,20 @@ export function packGitDiff(gitDiffOpts) {
         cwd,
         mode,
         ref: gitDiffOpts.ref || null,
+        skipped,
         chars: body.length,
         truncated,
         redactions: redacted.redaction_count,
       },
       redactions: redacted.redaction_count,
     };
-  } catch (err) {
+  } catch {
     return {
       markdown: "",
       summary: {
         cwd,
         mode,
-        error: `git diff failed: ${err?.message || String(err)}`,
+        error: "Git diff failed. Check the repository, revision range and diff size.",
       },
       redactions: 0,
     };

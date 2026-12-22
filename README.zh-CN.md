@@ -8,13 +8,14 @@
 
 <p>
   <strong>通过隔离 Google Chrome 或 Microsoft Edge，将 Antigravity 与 Gemini 网页版连成双端工程小队。</strong><br />
-  一次登录长期保持。Antigravity 专注本地写码与测试，云端并行跑最多 3 个异步标签页。
+  一次登录长期保持。默认切入 Gemini 网页<strong>「任务」模式</strong>并支持最多 3 标签异步排队，本地写码零阻塞。
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases"><img src="https://img.shields.io/badge/v3.3.0-111827?style=flat-square&labelColor=090D16" alt="v3.3.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.0"><img src="https://img.shields.io/badge/v3.4.0-111827?style=flat-square&labelColor=090D16" alt="v3.4.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
+  <a href="./server/test"><img src="https://img.shields.io/badge/43%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="43 Tests Passing" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
 
@@ -30,6 +31,11 @@
 
 <br />
 
+> [!TIP]
+> **[v3.4.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.0) 核心升级：** 默认自动选中 Gemini 网页端**「任务」模式标签**并采用非阻塞异步任务调用；新增支持优先级、防饥饿老化与重启中断检测的**异步任务队列**；强化专属目录归属校验与断开连接浏览器保活；补齐重命名敏感文件 `git_diff` 拦截、KaTeX 公式单次纯净提取及 **43 项离线回归测试**。
+
+<br />
+
 ## 为双端协作而生
 
 <table>
@@ -42,22 +48,22 @@
     </td>
     <td width="50%" valign="top">
       <br />
-      <strong>无竞态三标签异步并发池</strong><br /><br />
-      通过 <code>gemini_web_task_start</code> 将长耗时 Neon 高思考任务异步派发到最多 3 个独立标签页，Antigravity 本地继续写代码与跑测试，空闲多余标签 10 分钟自动回收。
+      <strong>默认网页「任务」模式与优先级异步队列</strong><br /><br />
+      新建会话自动切入 Gemini 网页<strong>「任务」模式</strong>并配合 MCP 非阻塞后台调用。默认并行 3 个独立任务，超出自动排队，支持优先级、等待防饥饿提权、排队即撤与服务重启中断识别。
       <br /><br />
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <br />
-      <strong>原生 <code>git_diff</code> 与纵深脱敏</strong><br /><br />
-      直接传入 <code>git_diff</code> 或 <code>context_files</code> 行号切片，由本地 MCP 读取（不占 Antigravity 输出额度），自动拦截软链接、敏感目录与二进制文件，屏蔽密钥、JWT、数据库连接串与私钥块。
+      <strong>原生 <code>git_diff</code> 与重命名纵深脱敏</strong><br /><br />
+      直接传入 <code>git_diff</code> 或 <code>context_files</code> 行号切片，由本地 MCP 读取（不占 Antigravity 输出额度），自动拦截软链接、重命名前后敏感路径与二进制文件，屏蔽密钥、JWT、数据库连接串与私钥块。
       <br /><br />
     </td>
     <td width="50%" valign="top">
       <br />
-      <strong>多模态直传与一键自检</strong><br /><br />
-      通过 <code>attachments</code> 直接上传本地截图、设计稿、PDF 与 CSV。默认 Neon 高思考并支持续聊模型继承、卡顿自动降级 <code>fallback_model</code> 以及 <code>gemini_web_doctor</code> 实时金丝雀自检。
+      <strong>多模态直传、纯净公式提取与一键自检</strong><br /><br />
+      通过 <code>attachments</code> 直接上传本地截图、设计稿、PDF 与 CSV；纯净提取 Markdown、生成图片与去重后的 <code>$...$</code> / <code>$$...$$</code> LaTeX 公式，配合 <code>gemini_web_doctor</code> 实时金丝雀自检。
       <br /><br />
     </td>
   </tr>
@@ -83,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-browser.ps1"
 ```
 
-**3. 在 Antigravity 中 30 秒验证** *（首次安装需先重启 Antigravity 或在插件页开关一次）*
+**3. 在 Antigravity 中 30 秒验证** *（首次安装需先重启 Antigravity 或在插件页开关一次；开发者也可随时运行 `npm --prefix server test` 执行 43 项离线回归测试）*
 
 ```text
 运行 gemini_web_doctor 检查我的 Gemini Collab Chrome/Edge 连接、登录状态和页面选择器是否全部正常。
@@ -127,7 +133,7 @@ flowchart TB
         AGY["Antigravity<br/>本地唯一写手 · 终端 · 测试 · Git"]
         MCP["gemini-collab_edge MCP<br/>11 个工具 · 单例 CDP 复用"]
         PACK["context-packer.mjs<br/>git_diff · 行切片 · 密钥脱敏"]
-        STORE["session-store.mjs<br/>session_key 映射 · 异步队列"]
+        STORE["session-store.mjs · task-queue.mjs<br/>会话绑定 · 任务调度"]
         AGY <--> MCP
         MCP --> PACK
         MCP --> STORE
@@ -135,7 +141,7 @@ flowchart TB
 
     subgraph EDGE["隔离 Chrome / Edge 运行层（127.0.0.1:9333）"]
         direction LR
-        POOL["无竞态三标签并发池<br/>空闲标签自动回收"]
+        POOL["共享标签池<br/>空闲标签自动回收"]
         WEB["gemini.google.com<br/>Neon 高思考 · 附件直传 · Markdown 提取"]
         POOL <--> WEB
     end
@@ -155,16 +161,26 @@ flowchart TB
 | `gemini_web_doctor` | 一键环境自检与实时 DOM 选择器金丝雀检测 | — |
 | `gemini_web_status` | 检查 Edge 状态、登录态、当前模型、标签数、任务数与可选截图 | `screenshot_path` |
 | `gemini_web_launch` | 拉起或复用专属隔离 Chrome 或 Edge 窗口 | `url`, `browser`（`auto`/`edge`/`chrome`） |
-| `gemini_web_ask` | 同步对话（默认 Neon 高思考；续聊继承绑定模型） | `prompt`, `preset`, `context_files`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model` |
-| `gemini_web_task_start` | 派发异步后台任务到三标签并发池 | 同上 + `dedicated_tab`, `wait_seconds` |
-| `gemini_web_task_status` | 查询指定 `task_id` 进度与结果，或列出近期任务 | `task_id`, `wait_seconds` |
-| `gemini_web_task_cancel` | 取消运行中的异步任务并点击页面停止按钮 | `task_id` |
+| `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `context_files`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
+| `gemini_web_task_status` | 查询指定 `task_id` 进度与结果（支持最长 25 秒长轮询），或列出近期任务 | `task_id`, `wait_seconds` |
+| `gemini_web_task_cancel` | 移除排队任务或请求停止执行中的任务 | `task_id` |
+| `gemini_web_ask` | 提问入口（默认 `mode: "task"` 走非阻塞后台任务模式；仅显式传 `mode: "sync"` 时单次阻塞等待） | 同上 + `mode`（`task` 默认 / `sync`） |
 | `gemini_web_list_chats` | 按关键词检索侧边栏历史对话与已绑定 `session_key` | `keyword`, `limit` |
 | `gemini_web_read_chat` | 按链接或 `session_key` 回读最近多轮纯净 Markdown | `conversation_url`, `session_key`, `max_turns` |
 | `gemini_web_read_last` | 读取当前标签页最新一条回复 | — |
 | `gemini_web_new_chat` | 开启新对话并可选清空指定 `session_key` 绑定 | `session_key` |
 
 内置 `preset` 模板：`draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`arch_critique`、`bug_diagnosis`、`multimodal_ui`、`generate_image`。
+
+#### 排队与重启
+
+用 `wait_seconds: 0` 立即取得任务编号。任务处于 `queued` 或 `running` 时，通过 `gemini_web_task_status` 查询进度。不传编号可查看排队总数和名额占用。
+
+- 每个服务进程内，标签操作共享 `GEMINI_MAX_TABS` 个名额，最多另有 100 个请求等待，超出返回 `QUEUE_FULL`。相同会话或已知对话按提交顺序执行。独立任务的优先级可以设为 `low`、`normal`（默认）或 `high`，每等待 30 秒提升一级。`queue_position` 按当前队列的到达顺序计数。
+- `queue_timeout_seconds` 可设为 1–3600 秒，默认 0 表示不限等待时间。`QUEUE_TIMEOUT` 表示尚未开始执行就已超时。回复超时单独计算。文件和 Git 改动在任务开始执行时读取。
+- 调用 Gemini 默认采用**异步任务模式**（`gemini_web_task_start`，`gemini_web_ask` 也默认 `mode: "task"`），避免 Neon 高思考长推理触发 MCP 客户端调用超时。`timeout_seconds` 从消息提交后计时，默认 1800 秒，设为 0 可无限等待。超过时限后，正在生成的任务保留标签页并继续运行；通过 `gemini_web_task_status` 轮询 `waiting_ms`、`is_generating`、`response_chars` 和 `timeout_reached` 直到完成。仅显式传入 `mode: "sync"` 时才在同一调用中阻塞等待。
+- `stall_seconds` 只控制慢回复提示。备用模型默认关闭，仅当发送前确认所选模型不可用时才尝试指定的 `fallback_model`。若网页已停止生成且没有可确认的答案，超过时限并经过短暂宽限后返回 `TIMEOUT`。可用已确认的对话链接回读，请勿直接重发。
+- 会话文件旁的 `.tasks` 目录只记录任务编号、进程号、时间和阶段。重启后最多列出 30 个 `interrupted` 任务。服务不会自动重发，重新提交前请核对 Gemini 历史。回复内容只保留在内存中。
 
 </details>
 
@@ -185,8 +201,10 @@ flowchart TB
 | `GEMINI_BROWSER` | `auto` | 首选浏览器（`auto` / `edge` / `chrome`） |
 | `GEMINI_EDGE_PORT` | `9333` | 本机回环调试端口（严格绑定 `127.0.0.1`，也支持 `GEMINI_BROWSER_PORT`） |
 | `GEMINI_EDGE_PROFILE` | `~/.gemini/<brand>-gemini-profile` | 可选自定义配置目录（默认按 Chrome/Edge 自动隔离） |
+| `GEMINI_DEFAULT_UI_MODE` | `task` | Gemini 网页新建会话默认标签模式（`task` 自动选中网页「任务」模式 / `chat`「对话」模式） |
 | `GEMINI_DEFAULT_MODEL` | `neon` | 默认模型（`neon` / `auto` / `helium`） |
 | `GEMINI_DEFAULT_THINKING` | `high` | Neon 默认思考等级（`high` / `medium` / `low`） |
+| `GEMINI_DEFAULT_CALL_MODE` | `task` | `gemini_web_ask` 默认执行模式（`task` 非阻塞后台任务 / `sync` 单次同步等待） |
 | `GEMINI_MAX_TABS` | `3` | 最大并发标签上限（1–4） |
 
 </details>
@@ -196,7 +214,9 @@ flowchart TB
 
 <br />
 
-- **回环隔离与浏览器归属校验**：仅绑定 `127.0.0.1`，连接前确认归属为 Google Chrome 或 Microsoft Edge。
+- **专属浏览器**　连接前核对回环端口和浏览器配置目录。Windows 需要能运行 Get-NetTCPConnection 和 Get-CimInstance。验证失败时用 `gemini_web_doctor` 检查。自定义启动目录应与 `GEMINI_BROWSER_PROFILE` 一致。
+- **会话与取消**　独立任务使用不同的 `session_key`。同一 MCP 进程内，相同键的操作按顺序执行。未绑定的键发送时新建对话，读取时返回 `SESSION_NOT_FOUND`。取消无法撤回已提交的消息或上传，请查询任务状态确认是否结束。
+- **发送范围**　Git 打包会过滤敏感路径，包含 Git 识别出的重命名前后路径。自动脱敏可能遗漏敏感内容。附件按原文件上传，发送前请检查内容。
 - **人工处理校验**：遇登录页、二次验证或人机校验立即暂停提示用户在可见窗口本人操作，绝不绕过校验。
 - **纵深防泄密**：通过 `realpathSync` 拦截敏感软链接，阻断 `.env`、`cookie.txt`、`*.pem`、`*.key`、`.ssh`、`.aws`、`.kube`、`edge-gemini-profile`、`chrome-gemini-profile` 与二进制文件，自动脱敏密钥、JWT、数据库连接串与私钥块。
 

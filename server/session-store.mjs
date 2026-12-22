@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { TaskRecovery } from "./task-recovery.mjs";
 
 const SESSIONS_FILE =
   process.env.GEMINI_EDGE_SESSIONS_FILE ||
@@ -9,15 +10,40 @@ const SESSIONS_FILE =
 
 const MAX_TASKS_RETAINED = 30;
 const tasks = new Map();
+const recovery = new TaskRecovery(SESSIONS_FILE);
+let recoveryWarning = null;
+
+export function recoverInterruptedTasks() {
+  try {
+    for (const item of recovery.interrupted(MAX_TASKS_RETAINED)) {
+      if (!tasks.has(item.task_id)) tasks.set(item.task_id, {
+        ...item, started_ms: Date.parse(item.created_at), finished_ms: Date.parse(item.updated_at),
+        response: "", response_chars: 0, queue_position: null,
+      });
+    }
+  } catch {
+    recoveryWarning = "TASK_RECOVERY_READ_FAILED";
+  }
+}
+
+function pruneHistory() {
+  const finished = Array.from(tasks.values())
+    .filter((task) => task.finished_ms != null)
+    .sort((a, b) => b.finished_ms - a.finished_ms);
+  for (const record of finished.slice(MAX_TASKS_RETAINED)) tasks.delete(record.task_id);
+}
 
 function loadSessionsRaw() {
   try {
-    if (!fs.existsSync(SESSIONS_FILE)) return {};
     const raw = fs.readFileSync(SESSIONS_FILE, "utf8");
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Invalid session data");
+    }
+    return Object.assign(Object.create(null), parsed);
+  } catch (err) {
+    if (err.code === "ENOENT") return Object.create(null);
+    throw new Error("SESSION_READ_FAILED");
   }
 }
 
@@ -28,14 +54,14 @@ function saveSessionsRaw(data) {
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
     fs.renameSync(tmp, SESSIONS_FILE);
   } catch {
-    // Non-fatal persistence error
+    throw new Error("SESSION_WRITE_FAILED");
   }
 }
 
 export function getSession(sessionKey) {
   if (!sessionKey) return null;
   const all = loadSessionsRaw();
-  return all[String(sessionKey)] || null;
+  return Object.hasOwn(all, String(sessionKey)) ? all[String(sessionKey)] : null;
 }
 
 export function upsertSession(sessionKey, patch) {
@@ -57,7 +83,7 @@ export function clearSession(sessionKey) {
   if (!sessionKey) return false;
   const key = String(sessionKey);
   const all = loadSessionsRaw();
-  if (key in all) {
+  if (Object.hasOwn(all, key)) {
     delete all[key];
     saveSessionsRaw(all);
     return true;
@@ -70,15 +96,22 @@ export function listSessions() {
 }
 
 export function createTask(meta = {}) {
-  const id = `gw_${Date.now().toString(36)}_${crypto
+  const now = Date.now();
+  const id = `gw_${now.toString(36)}_${crypto
     .randomBytes(3)
     .toString("hex")}`;
   const task = {
     task_id: id,
     status: "queued",
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-    started_ms: Date.now(),
+    phase: "queued",
+    priority: meta.priority || "normal",
+    queue_position: null,
+    started_at: null,
+    finished_ms: null,
+    track: Boolean(meta.track),
+    created_at: new Date(now).toISOString(),
+    updated_at: new Date(now).toISOString(),
+    started_ms: now,
     session_key: meta.session_key || null,
     preset: meta.preset || null,
     requested_model: meta.model || null,
@@ -90,29 +123,41 @@ export function createTask(meta = {}) {
     response: "",
     response_chars: 0,
     error: null,
-    message: "",
+    message: meta.message || "",
     cancelRequested: false,
-    cancelHook: null,
     donePromise: null,
   };
 
-  tasks.set(id, task);
-  // Prune oldest completed tasks beyond retention cap
-  if (tasks.size > MAX_TASKS_RETAINED) {
-    for (const [k, v] of tasks) {
-      if (tasks.size <= MAX_TASKS_RETAINED) break;
-      if (v.status !== "running" && v.status !== "queued") {
-        tasks.delete(k);
-      }
+  if (task.track) {
+    try {
+      recovery.save(task);
+    } catch {
+      throw new Error("TASK_RECOVERY_WRITE_FAILED");
     }
   }
+  tasks.set(id, task);
   return task;
 }
 
 export function updateTask(taskId, patch) {
   const t = tasks.get(taskId);
-  if (!t) return null;
+  if (!t || t.finished_ms != null) return t || null;
   Object.assign(t, patch, { updated_at: new Date().toISOString() });
+  if (t.status !== "queued" && t.status !== "running") {
+    t.is_generating = false;
+    t.finished_ms = Date.now();
+    t.queue_position = null;
+    t.phase = t.status;
+    pruneHistory();
+  }
+  if (t.track) {
+    try {
+      if (t.finished_ms != null) recovery.finish(t.task_id);
+      else if (patch.phase) recovery.save(t);
+    } catch {
+      t.recovery_warning = "TASK_RECOVERY_WRITE_FAILED";
+    }
+  }
   return t;
 }
 
@@ -127,7 +172,13 @@ export function serializeTask(t, { includeResponse = true } = {}) {
     status: t.status,
     created_at: t.created_at,
     updated_at: t.updated_at,
-    elapsed_ms: Date.now() - t.started_ms,
+    phase: t.phase,
+    priority: t.priority,
+    queue_position: t.queue_position,
+    started_at: t.started_at,
+    elapsed_ms: (t.finished_ms ?? Date.now()) - t.started_ms,
+    queued_ms: (t.started_at ? Date.parse(t.started_at) : t.finished_ms ?? Date.now()) - t.started_ms,
+    recovery_warning: t.recovery_warning,
     session_key: t.session_key,
     preset: t.preset,
     requested_model: t.requested_model,
@@ -137,6 +188,10 @@ export function serializeTask(t, { includeResponse = true } = {}) {
     conversation_url: t.conversation_url,
     prompt_preview: t.prompt_preview,
     response_chars: t.response_chars,
+    waiting_ms: t.waiting_ms ?? 0,
+    is_generating: Boolean(t.is_generating),
+    timeout_reached: Boolean(t.timeout_reached),
+    slow_response: Boolean(t.slow_response),
     error: t.error,
     message: t.message,
   };
@@ -155,7 +210,13 @@ export function listTaskSummaries() {
 export function countRunningTasks() {
   let n = 0;
   for (const t of tasks.values()) {
-    if (t.status === "running" || t.status === "queued") n++;
+    if (t.status === "running") n++;
   }
   return n;
+}
+
+export function queueSummary() {
+  let queued_count = 0;
+  for (const task of tasks.values()) if (task.status === "queued") queued_count++;
+  return { running_count: countRunningTasks(), queued_count, recovery_warning: recoveryWarning };
 }

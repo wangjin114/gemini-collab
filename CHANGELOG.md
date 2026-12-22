@@ -2,6 +2,33 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.4.0] - 2026-12-21
+
+### Added
+- A bounded queue shares the configured tab limit across synchronous and background operations in one server. Independent jobs support priorities, aging and optional wait deadlines. Work for the same session or known conversation stays in submission order.
+- Task status exposes queue position, phase, wait duration, and separate queued and running counts. Queued tasks can be removed immediately. Status and doctor report slot usage.
+- After a restart, status reports interrupted tasks from metadata-only markers. The server never replays a previous request. Completed responses remain in memory.
+- Offline tests cover overload, worker failures, cancellation, ordering, client disconnect, restart and the existing 11-tool MCP interface.
+
+### Changed
+- **Default task mode when calling Gemini (Web UI "任务" tab + MCP async task mode)**: New conversations now automatically select Gemini Web's `"任务"` (Task) composer tab (`ui_mode: "task"` default, configurable via `GEMINI_DEFAULT_UI_MODE=task|chat` or `ui_mode`), adapting model selection to `"任务"` mode's native deep-thinking menu and stripping `spark-thinking-steps` headers cleanly. Collaboration rules, skill runbook, and `gemini_web_ask` (`mode: "task"` default, configurable via `GEMINI_DEFAULT_CALL_MODE=task|sync`) also default to non-blocking background task execution.
+- Keep dedicated Chrome/Edge running when MCP disconnects by connecting Playwright over the HTTP CDP endpoint after verifying WebSocket and profile ownership.
+- Wait 30 minutes by default or indefinitely with `timeout_seconds: 0`. Keep active turns running after the deadline and expose live progress. Only allow model fallback before submission.
+- Verify model selection after menu updates and check turn identity when a newly created chat replaces a provisional URL.
+- Cleanly extract KaTeX/LaTeX inline (`$...$`) and block (`$$...$$`) formulas without duplicate MathML/HTML spans, avoid scraping stray thought-card text before answer Markdown renders, fix `gemini_web_status` Gemini tab filtering, and preserve explicit CLI flag precedence + `npm` exit-code checks in `install.ps1`.
+- Concurrent requests share browser startup. A disconnected client no longer starts queued work.
+- Run the regression suite with `npm --prefix server test` after installing server dependencies.
+
+## [3.3.1] - 2026-12-21
+
+### Fixed
+- Start unbound sessions in a fresh chat, serialize same-key requests within each server, and reject missing reads. Enforce the tab cap before reuse and require a new response turn.
+- Check cancellation before file selection, typing, submission and retries. Only the worker holding the tab may stop generation. Preserve terminal task states.
+- Filter Git paths including detected renames before generating patch and stat output. Redact quoted field names and new prompt previews.
+- Check the dedicated browser profile and loopback endpoint before connecting. Validate Gemini origins and chat paths before sending. Report profile verification failures in doctor.
+
+Run the offline regression suite with `npm --prefix server test` after installing server dependencies.
+
 ## [3.3.0] - 2026-12-21
 
 ### Added

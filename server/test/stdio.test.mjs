@@ -1,0 +1,64 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+test("MCP initialization, tool inventory and rejected destinations", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "collab-stdio-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const request = (id, method, params) => ({ jsonrpc: "2.0", id, method, params });
+  const messages = [
+    request(1, "initialize", {
+      protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "offline", version: "1" },
+    }),
+    request(undefined, "notifications/initialized", {}),
+    request(2, "tools/list", {}),
+    request(3, "tools/call", {
+      name: "gemini_web_ask",
+      arguments: { prompt: "test", conversation_url: "https://example.invalid/app", auto_launch: false },
+    }),
+  ];
+  const entry = fileURLToPath(new URL("../index.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [entry], {
+    input: messages.map((m) => JSON.stringify(m)).join("\n") + "\n",
+    encoding: "utf8", timeout: 15000, windowsHide: true,
+    env: {
+      ...process.env, GEMINI_BROWSER_PORT: "0",
+      GEMINI_EDGE_SESSIONS_FILE: join(dir, "sessions.json"),
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = new Map(result.stdout.trim().split("\n").map((line) => {
+    const reply = JSON.parse(line);
+    return [reply.id, reply.result];
+  }));
+  const version = replies.get(1).serverInfo.version;
+  for (const file of ["../../plugin.json", "../package.json"]) {
+    assert.equal(JSON.parse(readFileSync(new URL(file, import.meta.url), "utf8")).version, version);
+  }
+  const tools = replies.get(2).tools;
+  assert.equal(new Set(tools.map((tool) => tool.name)).size, 11);
+  const schema = tools.find((tool) => tool.name === "gemini_web_task_start").inputSchema;
+  assert.deepEqual(schema.properties.priority.enum, ["low", "normal", "high"]);
+  assert.equal(schema.properties.queue_timeout_seconds.default, 0);
+  const askSchema = tools.find((tool) => tool.name === "gemini_web_ask").inputSchema;
+  assert.equal(askSchema.properties.mode.default, "task");
+  assert.deepEqual(askSchema.properties.mode.enum, ["task", "sync"]);
+  assert.equal(askSchema.properties.wait_seconds.default, 5);
+  assert.ok(
+    tools.findIndex((t) => t.name === "gemini_web_task_start") <
+      tools.findIndex((t) => t.name === "gemini_web_ask")
+  );
+  for (const name of ["gemini_web_task_start", "gemini_web_ask"]) {
+    const { timeout_seconds, ui_mode } = tools.find(t => t.name === name).inputSchema.properties;
+    assert.equal(timeout_seconds.default, 1800);
+    assert.equal(timeout_seconds.minimum, 0);
+    assert.equal(ui_mode.default, "task");
+    assert.deepEqual(ui_mode.enum, ["task", "chat"]);
+  }
+  assert.equal(replies.get(3).isError, true);
+  assert.equal(JSON.parse(replies.get(3).content[0].text).error, "UNTRUSTED_GEMINI_URL");
+});

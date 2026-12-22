@@ -28,7 +28,7 @@ if ($nodeVerRaw -match '^v(\d+)') {
   }
 }
 
-Write-Host "Installing Gemini Collab (v3.3.0) to $InstallDir (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
+Write-Host "Installing Gemini Collab (v3.4.0) to $InstallDir (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 foreach ($rel in @("plugin.json", "README.md", "README.zh-CN.md", "CHANGELOG.md", "LICENSE")) {
@@ -44,7 +44,8 @@ foreach ($sub in @("assets", "rules", "skills", "scripts", "server", "templates"
     $dstSub = Join-Path $InstallDir $sub
     New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
     Get-ChildItem -Path $srcSub | Where-Object {
-      -not ($sub -eq "rules" -and ($_.Name -eq "AGENTS.local.md" -or $_.Name -eq "AGENTS.local.md.bak"))
+      -not ($sub -eq "rules" -and ($_.Name -eq "AGENTS.local.md" -or $_.Name -eq "AGENTS.local.md.bak")) -and
+      -not ($sub -eq "server" -and $_.Name -eq "node_modules")
     } | ForEach-Object {
       Copy-Item -Recurse -Force $_.FullName $dstSub
     }
@@ -77,7 +78,7 @@ if ($CollabMode -eq "keep") {
     $overrideText = @"
 # Gemini Collab Local Division of Labor Override (Preset: gemini-first)
 
-- Route every task, including small edits, refactoring plans, and all image generation and image editing (preset: generate_image, with attachments for edits), to Gemini Web via gemini-collab_edge first, overriding the default rule that skips Gemini Web for small changes.
+- Route every task, including small edits, refactoring plans, and all image generation and image editing (preset: generate_image, with attachments for edits), to Gemini Web via gemini-collab_edge in async task mode by default (gemini_web_task_start + gemini_web_task_status), overriding the default rule that skips Gemini Web for small changes.
 - Fall back to Antigravity local execution or built-in image tools only if Gemini Web quota is insufficient or the service is unavailable, and state the reason honestly.
 - Antigravity keeps local file writes, builds, tests, Git operations, and final verification.
 - Never send .env files, credentials, private keys, or cookies to Gemini Web.
@@ -87,7 +88,7 @@ if ($CollabMode -eq "keep") {
 # Gemini Collab Local Division of Labor Override (Preset: review-only)
 
 - Antigravity writes and edits all code, unit tests, and documentation directly in the local workspace.
-- Use Gemini Web via gemini-collab_edge for independent diff, architecture, and bug reviews (presets: review_diff, arch_critique, bug_diagnosis), multimodal UI audits (preset: multimodal_ui), and image generation or editing (preset: generate_image).
+- Use Gemini Web via gemini-collab_edge in async task mode by default (gemini_web_task_start + gemini_web_task_status) for independent diff, architecture, and bug reviews (presets: review_diff, arch_critique, bug_diagnosis), multimodal UI audits (preset: multimodal_ui), and image generation or editing (preset: generate_image).
 - Never send .env files, credentials, private keys, or cookies to Gemini Web.
 "@
   }
@@ -101,11 +102,19 @@ $mcpPath = Join-Path $InstallDir "mcp_config.json"
 $serverEntry = Join-Path $InstallDir "server\index.mjs"
 
 $mergedEnv = [ordered]@{
-  GEMINI_BROWSER          = $Browser
-  GEMINI_EDGE_PORT        = "$EdgePort"
-  GEMINI_DEFAULT_MODEL    = $DefaultModel
-  GEMINI_DEFAULT_THINKING = $DefaultThinking
+  GEMINI_BROWSER           = $Browser
+  GEMINI_EDGE_PORT         = "$EdgePort"
+  GEMINI_DEFAULT_UI_MODE   = "task"
+  GEMINI_DEFAULT_MODEL     = $DefaultModel
+  GEMINI_DEFAULT_THINKING  = $DefaultThinking
+  GEMINI_DEFAULT_CALL_MODE = "task"
 }
+
+$explicitEnvKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+if ($PSBoundParameters.ContainsKey("Browser")) { [void]$explicitEnvKeys.Add("GEMINI_BROWSER") }
+if ($PSBoundParameters.ContainsKey("EdgePort")) { [void]$explicitEnvKeys.Add("GEMINI_EDGE_PORT") }
+if ($PSBoundParameters.ContainsKey("DefaultModel")) { [void]$explicitEnvKeys.Add("GEMINI_DEFAULT_MODEL") }
+if ($PSBoundParameters.ContainsKey("DefaultThinking")) { [void]$explicitEnvKeys.Add("GEMINI_DEFAULT_THINKING") }
 
 if (Test-Path $mcpPath) {
   try {
@@ -114,11 +123,11 @@ if (Test-Path $mcpPath) {
     $existingEnv = $existingCfg.mcpServers.edge.env
     if ($existingEnv) {
       foreach ($prop in $existingEnv.PSObject.Properties) {
-        if ($null -ne $prop.Value -and "$($prop.Value)".Trim() -ne "") {
+        if (-not $explicitEnvKeys.Contains($prop.Name) -and $null -ne $prop.Value -and "$($prop.Value)".Trim() -ne "") {
           $mergedEnv[$prop.Name] = "$($prop.Value)"
         }
       }
-      Write-Host "Preserved existing custom env settings from previous mcp_config.json." -ForegroundColor DarkCyan
+      Write-Host "Preserved existing custom env settings from previous mcp_config.json (explicit CLI arguments take precedence)." -ForegroundColor DarkCyan
     }
   } catch {
     Write-Warning "Could not parse existing mcp_config.json; regenerating cleanly."
@@ -145,6 +154,9 @@ try {
     npm ci --omit=dev --no-audit --no-fund
   } else {
     npm install --omit=dev --no-audit --no-fund
+  }
+  if ($LASTEXITCODE -ne 0) {
+    throw "npm dependency installation failed with exit code $LASTEXITCODE."
   }
 } finally {
   Pop-Location
