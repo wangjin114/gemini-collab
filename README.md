@@ -12,10 +12,10 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.0"><img src="https://img.shields.io/badge/v3.4.0-111827?style=flat-square&labelColor=090D16" alt="v3.4.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.2"><img src="https://img.shields.io/badge/v3.4.2-111827?style=flat-square&labelColor=090D16" alt="v3.4.2" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
   <a href="#reference"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
-  <a href="./server/test"><img src="https://img.shields.io/badge/43%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="43 Tests Passing" /></a>
+  <a href="./server/test"><img src="https://img.shields.io/badge/62%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="62 Tests Passing" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
 
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **New in [v3.4.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.0):** Default Gemini Web **Task Mode (`任务` UI tab)** + non-blocking MCP task execution, bounded **priority queue** (`low` / `normal` / `high` with 30s aging & crash-safe `interrupted` task detection), CDP profile-ownership verification without closing your browser on disconnect, rename-safe `git_diff` secret filtering, clean single-copy KaTeX/LaTeX extraction, and **43 automated regression tests**.
+> **[v3.4.2](https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.2)** can resume reading a reply after a browser disconnect without sending your prompt twice. This release also protects concurrent session writes, verifies multiline input and reports where each task spent its time. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-browser.ps1"
 ```
 
-**3. Verify in Antigravity** *(restart Antigravity or toggle the plugin once first; run `npm --prefix server test` anytime to execute the 43 offline regression tests)*
+**3. Verify in Antigravity** *(restart Antigravity or toggle the plugin once first; run `npm --prefix server test` anytime to execute the 62 offline regression tests)*
 
 ```text
 Run gemini_web_doctor to verify my Gemini Collab Chrome/Edge connection, login state, and live DOM selectors.
@@ -175,6 +175,22 @@ Built-in `preset` templates: `draft_code`, `draft_tests`, `draft_docs`, `review_
 #### Queue and restart behavior
 
 Use `wait_seconds: 0` to get a task ID immediately. Poll `gemini_web_task_status` while the task is `queued` or `running`. Omit the ID to see queue totals and slot usage.
+
+**Connection recovery and concurrent writes in v3.4.2**
+
+- If the browser connection drops after submission and the chat URL is known, the task enters `reconnecting` for up to three attempts. Reading resumes only when the original tab, chat, prompt and turn count match. `reconnect_count` reports reconnections. Cancelling during recovery stops local polling only.
+- Check Gemini history after `RECONNECT_FAILED`, `CONVERSATION_MISMATCH` or an `interrupted` task following a server restart. The plugin never resends the prompt or recreates a closed tab during recovery.
+- Updated processes on one machine coordinate session writes through a sibling `.lock` directory. A busy lock times out after about three seconds with `SESSION_BUSY`. A binding changed or cleared by another writer results in `SESSION_CHANGED`. Completed answers keep their text and URL with a `session_warning`. Tab scheduling remains process-local.
+- After a UI change, check `checks.dom_canary` in `gemini_web_doctor` for the editor, send button, prompt and response counts, and fallback extraction. Gemini may hide the send button when the editor is empty.
+
+**Task diagnostics in v3.4.1**
+
+- Individual results report the applied `ui_mode` and `thinking_level` along with `context_packing`, `attachments_summary` and `rejected_attachments` when relevant. Task lists omit these file details.
+- After submission, `timing` covers queueing, preparation, browser readiness, mode selection, upload, input, submission and response stages. Synchronous results use the same fields. `first_text_ms` runs from submission to the first poll that sees new answer text. It stays `null` until then. Polling limits its precision and cannot measure server-side token latency.
+- `generation_ms` spans the first visible text through the start of the final stable answer. `finalize_ms` measures stability confirmation. `total_ms` covers all stages from queue entry to the latest page sample.
+- Prompts of four or more lines use one verified insert (`input_method: "bulk"`). A mismatch clears the draft and triggers one line-by-line retry (`line_fallback`). A second mismatch returns `PROMPT_INPUT_MISMATCH` before submission. Shorter prompts still use `line`.
+
+**Queueing and timeouts**
 
 - Each server shares `GEMINI_MAX_TABS` slots across tab operations and allows 100 waiting requests. Further requests fail with `QUEUE_FULL`. A session or known chat runs in submission order. Independent work supports `low`, `normal` (default) and `high`. Every 30 seconds of waiting adds one priority level. `queue_position` is the current position in arrival order.
 - `queue_timeout_seconds` limits waiting to 1–3600 seconds. The default 0 disables expiry. `QUEUE_TIMEOUT` means execution never began. The response timeout is separate. Local files and Git changes are read when work starts.

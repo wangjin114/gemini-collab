@@ -69,7 +69,7 @@ const REQUEST_ERRORS = new Set([
   "QUEUE_FULL", "QUEUE_TIMEOUT", "TASK_RECOVERY_WRITE_FAILED", "CANCELLED",
   "UNTRUSTED_GEMINI_URL", "CONVERSATION_MISMATCH", "CONVERSATION_BUSY",
   "NEW_CHAT_FAILED", "BROWSER_BRAND_MISMATCH", "BROWSER_PROFILE_MISMATCH",
-  "SESSION_READ_FAILED", "SESSION_WRITE_FAILED",
+  "SESSION_READ_FAILED", "SESSION_WRITE_FAILED", "SESSION_BUSY", "SESSION_CHANGED", "PROMPT_INPUT_MISMATCH",
   "BROWSER_PROFILE_UNVERIFIED", "INVALID_BROWSER_ENDPOINT", "UNSUPPORTED_BROWSER",
 ]);
 
@@ -127,17 +127,20 @@ export function withSession(key, work, options = {}) {
 
 function runGeminiRequest(args) {
   const task = args.taskRef;
-  return withSession(args.session_key, () => runSessionRequest(args), {
+  const requestStarted = task?.started_ms ?? Date.now();
+  let admittedAt;
+  return withSession(args.session_key, () => runSessionRequest({ ...args, requestStarted, admittedAt }), {
     target: args.new_chat ? null : args.conversation_url,
     fresh: args.new_chat,
     task,
     priority: task?.priority,
     timeoutMs: task ? Math.min(3600, Math.max(0, Number(args.queue_timeout_seconds) || 0)) * 1000 : 0,
     onStart: () => {
+      admittedAt = Date.now();
       if (task) updateTask(task.task_id, {
         status: "running",
         phase: "preparing",
-        started_at: new Date().toISOString(),
+        started_at: new Date(admittedAt).toISOString(),
         message: "Task running in background. Poll gemini_web_task_status with task_id until completed.",
       });
     },
@@ -145,6 +148,8 @@ function runGeminiRequest(args) {
 }
 
 async function runSessionRequest({
+  requestStarted,
+  admittedAt,
   prompt,
   preset,
   context_files,
@@ -204,8 +209,8 @@ async function runSessionRequest({
   let effectiveModel = model;
   let effectiveThinking = thinking_level;
 
+  const bound = session_key ? getSession(session_key) : null;
   if (session_key && !new_chat) {
-    const bound = getSession(session_key);
     if (bound && !resolvedUrl && !isChat(bound.conversation_url)) {
       return { ok: false, error: "SESSION_NOT_FOUND" };
     }
@@ -225,6 +230,7 @@ async function runSessionRequest({
     phase: "connecting", requested_model: effectiveModel,
     requested_thinking: effectiveThinking, conversation_url: resolvedUrl || null,
   });
+  const browserStarted = Date.now();
   const { browser } = await ensureEdgeConnected(
     auto_launch,
     resolvedUrl || GEMINI_HOME_URL
@@ -279,6 +285,7 @@ async function runSessionRequest({
 
     const result = await executePromptOnPage({
       page,
+      requestStarted, admittedAt, browserStarted,
       prompt: composed.finalPrompt,
       attachments: attCheck.valid,
       uiMode: effectiveUiMode,
@@ -290,7 +297,7 @@ async function runSessionRequest({
       isCancelled: () => shuttingDown || Boolean(taskRef?.cancelRequested),
       onProgress: (progress) => {
         if (!taskRef && handoff && progress.timeout_reached && progress.is_generating) {
-          taskRef = handoff(progress);
+          taskRef = handoff(progress, requestStarted, admittedAt);
         }
         if (taskRef) updateTask(taskRef.task_id, progress);
       },
@@ -305,15 +312,13 @@ async function runSessionRequest({
         return { ok: false, error: "SESSION_NOT_BOUND", message: "No stable Gemini chat URL after send." };
       }
       try {
-        const prev = new_chat ? null : getSession(session_key);
-        upsertSession(session_key, {
+        await upsertSession(session_key, {
           conversation_url: result.conversation_url,
           ui_mode: result.ui_mode || effectiveUiMode || DEFAULT_UI_MODE,
           model: normalizeModelAlias(result.active_model) || effectiveModel || DEFAULT_MODEL,
           thinking_level: result.thinking_level || effectiveThinking,
-          turns: (prev?.turns || 0) + 1,
           last_prompt_preview: redactSecrets(prompt).text.slice(0, 120),
-        });
+        }, { expectedUrl: bound?.conversation_url ?? null, increment: true });
       } catch (err) {
         // The message has already been sent. Keep the answer and URL for recovery.
         result.session_warning = requestError(err, "SESSION_WRITE_FAILED");
@@ -533,6 +538,17 @@ export async function handleTaskStart(args = {}) {
 function trackResult(task, work) {
   task.donePromise = work
     .then((res) => {
+      // Keep file paths in memory, out of task lists and recovery markers.
+      const details = {
+        context_packing: res.context_packing,
+        attachments_summary: res.attachments_summary,
+        rejected_attachments: res.rejected_attachments,
+        session_warning: res.session_warning,
+        fallback_reason: res.fallback_reason,
+        original_model: res.original_model,
+        duration_ms: res.duration_ms,
+        response_count: res.response_count,
+      };
       if (task.cancelRequested || res.error === "CANCELLED") {
         updateTask(task.task_id, {
           status: "cancelled",
@@ -542,6 +558,11 @@ function trackResult(task, work) {
       } else if (res.ok) {
         updateTask(task.task_id, {
           status: "completed",
+          details,
+          timing: res.timing,
+          input_method: res.input_method,
+          ui_mode: res.ui_mode,
+          thinking_level: res.thinking_level,
           conversation_url: res.conversation_url,
           effective_model: res.active_model || task.requested_model,
           fallback_used: Boolean(res.fallback_used),
@@ -558,6 +579,7 @@ function trackResult(task, work) {
             : "failed";
         updateTask(task.task_id, {
           status: mappedStatus,
+          details,
           conversation_url: res.conversation_url || task.conversation_url,
           error: res.error || "FAILED",
           response: res.partial_response || "",
@@ -592,7 +614,7 @@ export function handleAsk(args = {}, run = runGeminiRequest) {
   }
   let resolveHandoff;
   const pending = new Promise((resolve) => { resolveHandoff = resolve; });
-  const handoff = (progress) => {
+  const handoff = (progress, requestStarted, admittedAt) => {
     const meta = { ...args, prompt: redactSecrets(args.prompt).text };
     let task;
     try {
@@ -603,10 +625,10 @@ export function handleAsk(args = {}, run = runGeminiRequest) {
       task = createTask({ ...meta, track: false });
       task.recovery_warning = err.message;
     }
-    const started = Date.now() - progress.waiting_ms;
+    const started = requestStarted ?? Date.now() - progress.waiting_ms;
     updateTask(task.task_id, {
       ...progress, status: "running", phase: "waiting",
-      created_at: new Date(started).toISOString(), started_at: new Date(started).toISOString(),
+      created_at: new Date(started).toISOString(), started_at: new Date(admittedAt ?? started).toISOString(),
       started_ms: started,
       message: "Still generating. Poll gemini_web_task_status with this task_id.",
     });
@@ -763,6 +785,7 @@ export async function handleReadChat({
 }
 
 async function handleNewChat({ session_key } = {}) {
+  const expectedUrl = session_key ? getSession(session_key)?.conversation_url ?? null : null;
   const { browser } = await ensureEdgeConnected(true, GEMINI_HOME_URL);
   let lease;
   try {
@@ -770,7 +793,7 @@ async function handleNewChat({ session_key } = {}) {
     await navigateToNewChat(lease.page);
     const pageState = await inspectPageState(lease.page);
     if (pageState.ready && isChat(lease.page.url())) throw new Error("NEW_CHAT_FAILED");
-    if (pageState.ready && session_key) clearSession(session_key);
+    if (pageState.ready && session_key) await clearSession(session_key, expectedUrl);
     return {
       ok: pageState.ready,
       cleared_session_key: pageState.ready ? session_key || null : null,
@@ -898,7 +921,7 @@ const COMMON_TASK_PROPERTIES = {
 };
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.4.0" },
+  { name: "gemini-edge-mcp", version: "3.4.2" },
   { capabilities: { tools: {} } }
 );
 
@@ -1028,7 +1051,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_task_status",
       description:
-        "Poll status and output of a background `task_id` (supports long-poll `wait_seconds` up to 25s), or omit `task_id` to list recent background tasks.",
+        "Poll a background task (wait_seconds up to 25s), or omit task_id to list recent tasks. During reconnecting keep polling. On RECONNECT_FAILED check Gemini history before retrying.",
       inputSchema: {
         type: "object",
         additionalProperties: false,

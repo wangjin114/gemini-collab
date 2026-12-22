@@ -12,10 +12,10 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.0"><img src="https://img.shields.io/badge/v3.4.0-111827?style=flat-square&labelColor=090D16" alt="v3.4.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.2"><img src="https://img.shields.io/badge/v3.4.2-111827?style=flat-square&labelColor=090D16" alt="v3.4.2" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
-  <a href="./server/test"><img src="https://img.shields.io/badge/43%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="43 Tests Passing" /></a>
+  <a href="./server/test"><img src="https://img.shields.io/badge/62%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="62 Tests Passing" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
 
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.4.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.0) 核心升级：** 默认自动选中 Gemini 网页端**「任务」模式标签**并采用非阻塞异步任务调用；新增支持优先级、防饥饿老化与重启中断检测的**异步任务队列**；强化专属目录归属校验与断开连接浏览器保活；补齐重命名敏感文件 `git_diff` 拦截、KaTeX 公式单次纯净提取及 **43 项离线回归测试**。
+> **[v3.4.2](https://github.com/wangjin114/gemini-collab/releases/tag/v3.4.2)** 支持断连后在原标签页继续读取回答，避免重复提交。新版还保护多进程会话写入，发送前校验多行文本，并按阶段报告任务耗时。[查看完整更新](./CHANGELOG.md)。
 
 <br />
 
@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-browser.ps1"
 ```
 
-**3. 在 Antigravity 中 30 秒验证** *（首次安装需先重启 Antigravity 或在插件页开关一次；开发者也可随时运行 `npm --prefix server test` 执行 43 项离线回归测试）*
+**3. 在 Antigravity 中 30 秒验证** *（首次安装需先重启 Antigravity 或在插件页开关一次；开发者也可随时运行 `npm --prefix server test` 执行 62 项离线回归测试）*
 
 ```text
 运行 gemini_web_doctor 检查我的 Gemini Collab Chrome/Edge 连接、登录状态和页面选择器是否全部正常。
@@ -175,6 +175,22 @@ flowchart TB
 #### 排队与重启
 
 用 `wait_seconds: 0` 立即取得任务编号。任务处于 `queued` 或 `running` 时，通过 `gemini_web_task_status` 查询进度。不传编号可查看排队总数和名额占用。
+
+**v3.4.2 断连与并发写入**
+
+- 消息提交后，若已确认对话地址且浏览器控制连接断开，任务进入 `reconnecting`，最多尝试 3 次。插件只在原标签页、对话地址、题目和轮次都匹配时恢复读取。`reconnect_count` 记录重连次数。恢复期间取消只停止本地等待。
+- 遇到 `RECONNECT_FAILED`、`CONVERSATION_MISMATCH` 或服务重启后的 `interrupted`，先核对 Gemini 历史。插件不会自动重发，也不会重建已关闭的标签页。
+- 同一台机器上的新版服务进程通过会话文件旁的 `.lock` 目录协调写入。等待约 3 秒仍未获得锁时返回 `SESSION_BUSY`。会话已被重新绑定或清除时返回 `SESSION_CHANGED`。若已有回答，这些提示出现在 `session_warning` 中，回答和对话地址仍可读取。标签调度仍限单进程。
+- 网页布局变化时，查看 `gemini_web_doctor` 的 `checks.dom_canary`。它会报告输入框、发送按钮、提问和回答计数，以及是否启用了备用回答选择器。输入框为空时，发送按钮可能隐藏。
+
+**v3.4.1 任务诊断**
+
+- 单个任务返回实际网页模式 `ui_mode` 和 `thinking_level`。按需返回 `context_packing`、`attachments_summary`、`rejected_attachments` 等明细。任务列表不展示这些文件明细。
+- 提交后，`timing` 记录排队、请求准备、浏览器就绪、模式选择、上传、输入、提交和等待回复的耗时。同步结果也有相同字段。`first_text_ms` 从提交完成算到首次轮询发现新正文，尚无正文时为 `null`。该值受轮询间隔影响，无法直接测量服务端首个 token 的生成时间。
+- `generation_ms` 从首次观察到正文算到最终文本开始稳定，`finalize_ms` 是确认稳定的时间。`total_ms` 从进入队列算到本次网页采样，包含上述阶段。
+- 四行及以上的提示词会批量输入并核对（`input_method: "bulk"`）。内容有差异时先清空草稿，再逐行重试（`line_fallback`）。若仍不匹配，返回 `PROMPT_INPUT_MISMATCH` 并停止提交。短提示词沿用 `line`。
+
+**排队和超时**
 
 - 每个服务进程内，标签操作共享 `GEMINI_MAX_TABS` 个名额，最多另有 100 个请求等待，超出返回 `QUEUE_FULL`。相同会话或已知对话按提交顺序执行。独立任务的优先级可以设为 `low`、`normal`（默认）或 `high`，每等待 30 秒提升一级。`queue_position` 按当前队列的到达顺序计数。
 - `queue_timeout_seconds` 可设为 1–3600 秒，默认 0 表示不限等待时间。`QUEUE_TIMEOUT` 表示尚未开始执行就已超时。回复超时单独计算。文件和 Git 改动在任务开始执行时读取。

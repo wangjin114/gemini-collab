@@ -37,8 +37,90 @@ function fixture(t, { initial = home, answerAt = 5, route, user = prompt, clockS
     isCancelled: () => state.samples > answerAt + 10,
     ...extra,
   });
-  return { run, state };
+  return { run, state, page };
 }
+
+test("timing separates first visible text, generation and final stability", async t => {
+  const { run, state } = fixture(t, { initial: home + "/abc", clockStep: 600 });
+  const result = await run();
+  assert.equal(state.progress[0].timing.first_text_ms, null);
+  assert.equal(state.progress[2].timing.first_text_ms, 1800);
+  assert.equal(result.timing.first_text_ms, 1800);
+  assert.equal(result.timing.generation_ms, 1200);
+  assert.equal(result.timing.finalize_ms, 2400);
+  assert.equal(result.timing.total_ms, 5400);
+  assert.equal(result.duration_ms, 5400);
+});
+
+test("queuing and browser startup add to the total without changing page duration", async t => {
+  const { run } = fixture(t, { initial: home + "/abc", clockStep: 600, answerAt: 1 });
+  const { timing, duration_ms } = await run({ requestStarted: -900, admittedAt: -500, browserStarted: -400 });
+  assert.equal(timing.queue_ms, 400);
+  assert.equal(timing.prepare_ms, 100);
+  assert.equal(timing.browser_ready_ms, 400);
+  assert.equal(timing.generation_ms, 0);
+  assert.equal(timing.total_ms, duration_ms + 900);
+  const stages = Object.entries(timing).filter(([key]) => key !== "total_ms");
+  assert.equal(stages.reduce((sum, [, ms]) => sum + ms, 0), timing.total_ms);
+});
+
+const multi = "count:\n  1\n\n  2\n  3\nend";
+function multilineFixture(t, corruptAttempts) {
+  const f = fixture(t, { initial: home + "/abc", user: multi });
+  let draft = "", reads = 0;
+  const inserts = [];
+  f.page.keyboard = {
+    async press(key) {
+      if (key === "Backspace") draft = "";
+      if (key === "Shift+Enter") draft += "\n";
+    },
+    async insertText(value) { inserts.push(value); draft += value; },
+  };
+  const locate = f.page.locator;
+  f.page.locator = selector => Object.assign(locate(selector), {
+    async evaluate() { return ++reads <= corruptAttempts ? draft.replace(/\n/g, "") : draft; },
+  });
+  return { ...f, inserts, draft: () => draft };
+}
+
+test("multiline text uses a single verified insert, preserving blank lines and indentation", async t => {
+  const f = multilineFixture(t, 0);
+  const result = await f.run({ prompt: multi.replace(/\n/g, "\r\n") });
+  assert.equal(result.input_method, "bulk");
+  assert.deepEqual(f.inserts, [multi]);
+  assert.equal(f.state.sends, 1);
+});
+
+test("bulk mismatch clears the draft and retries by line before one submit", async t => {
+  const f = multilineFixture(t, 1);
+  const result = await f.run({ prompt: multi });
+  assert.equal(result.input_method, "line_fallback");
+  assert.equal(f.draft(), multi);
+  assert.equal(f.state.sends, 1);
+});
+
+test("a second input mismatch never sends a damaged draft", async t => {
+  const f = multilineFixture(t, Infinity);
+  await assert.rejects(f.run({ prompt: multi }), /PROMPT_INPUT_MISMATCH/);
+  assert.equal(f.state.sends, 0);
+});
+
+test("losing editor focus stops bulk input without clearing another target", async t => {
+  const f = multilineFixture(t, 0);
+  const locate = f.page.locator;
+  f.page.locator = selector => Object.assign(locate(selector), { async evaluate() { return null; } });
+  await assert.rejects(f.run({ prompt: multi }), /PROMPT_INPUT_MISMATCH/);
+  assert.deepEqual(f.inserts, [multi]);
+  assert.equal(f.state.sends, 0);
+});
+
+test("cancel after bulk input prevents fallback and submission", async t => {
+  const f = multilineFixture(t, 1);
+  const result = await f.run({ prompt: multi, isCancelled: () => f.inserts.length > 0 });
+  assert.equal(result.error, "CANCELLED");
+  assert.deepEqual(f.inserts, [multi]);
+  assert.equal(f.state.sends, 0);
+});
 
 test("soft deadline never stops or replays a thinking turn", async t => {
   const { run, state } = fixture(t, { initial: home + "/abc" });
@@ -98,6 +180,82 @@ test("bound chats cannot change IDs even for repeated prompts", async t => {
 test("foreign origins are never accepted after submit", async t => {
   const { run } = fixture(t, { route: () => "https://example.invalid/app/abc" });
   await assert.rejects(run(), /UNTRUSTED_GEMINI_URL/);
+});
+
+function droppedConnection(t, { nextUser = prompt, count = 1, nextUrl = home + "/abc" } = {}) {
+  const f = fixture(t, { initial: home + "/abc", clockStep: 600 });
+  const evaluate = f.page.evaluate;
+  let lost = false;
+  f.page.isClosed = () => lost;
+  f.page.evaluate = async () => {
+    if (f.state.samples === 3) {
+      lost = true;
+      throw new Error("connection lost");
+    }
+    return evaluate();
+  };
+  const recovered = {
+    url: () => nextUrl,
+    async evaluate() {
+      return { count, text: "recovered", isGenerating: false,
+        turns: [{ user: nextUser, assistant: "recovered" }] };
+    },
+  };
+  return { ...f, recovered };
+}
+
+test("disconnected poll recovers on the same turn without another submission", async t => {
+  const f = droppedConnection(t);
+  const phases = [];
+  const result = await f.run({ reconnectPage: async () => f.recovered, onPhase: phase => phases.push(phase) });
+  assert.equal(result.response, "recovered");
+  assert.equal(result.reconnect_count, 1);
+  assert.deepEqual(phases.slice(-2), ["reconnecting", "waiting"]);
+  assert.equal(f.state.sends, 1);
+});
+
+for (const change of [{ nextUser: "other prompt" }, { count: 2 }, { nextUrl: home + "/different" }]) {
+  test("recovery rejects mismatched evidence " + JSON.stringify(change), async t => {
+    const f = droppedConnection(t, change);
+    await assert.rejects(f.run({ reconnectPage: async () => f.recovered }), /CONVERSATION_MISMATCH/);
+    assert.equal(f.state.sends, 1);
+  });
+}
+
+test("reconnect retries are bounded, preserve the URL and never resubmit", async t => {
+  const f = droppedConnection(t);
+  let tries = 0;
+  const result = await f.run({ reconnectPage: async () => { tries++; return null; } });
+  assert.equal(tries, 3);
+  assert.equal(result.error, "RECONNECT_FAILED");
+  assert.equal(result.conversation_url, home + "/abc");
+  assert.equal(f.state.sends, 1);
+});
+
+test("cancelling during reconnect never sends or stops a possibly different turn", async t => {
+  const f = droppedConnection(t);
+  let cancelled = false;
+  const result = await f.run({
+    isCancelled: () => cancelled,
+    reconnectPage: async () => { cancelled = true; return f.recovered; },
+  });
+  assert.equal(result.error, "CANCELLED");
+  assert.equal(f.state.stops, 0);
+  assert.equal(f.state.sends, 1);
+});
+
+test("disconnect before a fresh chat is identified never guesses the destination", async t => {
+  const f = fixture(t, { clockStep: 600 });
+  const evaluate = f.page.evaluate;
+  f.page.isClosed = () => f.state.sends > 0;
+  f.page.evaluate = async () => {
+    if (f.state.sends) throw new Error("closed");
+    return evaluate();
+  };
+  const result = await f.run({ reconnectPage: async () => assert.fail("unexpected reconnect") });
+  assert.equal(result.error, "RECONNECT_FAILED");
+  assert.equal(result.conversation_url, null);
+  assert.equal(f.state.sends, 1);
 });
 
 test("an already confirmed Neon high selection does not require opening the menu", async () => {

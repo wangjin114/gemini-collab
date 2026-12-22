@@ -28,7 +28,7 @@ if ($nodeVerRaw -match '^v(\d+)') {
   }
 }
 
-Write-Host "Installing Gemini Collab (v3.4.0) to $InstallDir (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
+Write-Host "Installing Gemini Collab (v3.4.2) to $InstallDir (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 foreach ($rel in @("plugin.json", "README.md", "README.zh-CN.md", "CHANGELOG.md", "LICENSE")) {

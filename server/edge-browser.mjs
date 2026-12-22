@@ -348,7 +348,6 @@ export async function connectEdge() {
     browser.on("disconnected", () => {
       if (cachedBrowser === browser) {
         cachedBrowser = null;
-        activeTabLocks.clear();
       }
     });
     return browser;
@@ -381,7 +380,8 @@ async function getPageTargetId(page) {
   if (!trackedPages.has(page)) {
     trackedPages.add(page);
     const cleanup = () => {
-      activeTabLocks.delete(tid);
+      // The lease owner releases in finally. CDP disconnect also closes local
+      // Page handles, but its target can still be generating in the browser.
       tabLastUsed.delete(tid);
     };
     page.once("close", cleanup);
@@ -391,6 +391,18 @@ async function getPageTargetId(page) {
     });
   }
   return tid;
+}
+
+// Reattach only to the original, still-reserved CDP target. Never open a tab,
+// navigate to a lookalike chat, or submit a second request during recovery.
+async function reconnectOriginalTab(previous) {
+  const tid = pageTargetIds.get(previous);
+  if (!tid || !activeTabLocks.has(tid) || tid.startsWith("page_")) return null;
+  const browser = await connectEdge();
+  for (const candidate of browser?.contexts()[0]?.pages() || []) {
+    if (!candidate.isClosed() && await getPageTargetId(candidate) === tid) return candidate;
+  }
+  return null;
 }
 
 export async function reclaimIdleTabs(browser) {
@@ -517,12 +529,34 @@ export async function acquireGeminiTab(
   });
 }
 
+// A custom element and its nested data-testid wrapper can describe one turn.
+function outermost(selector) {
+  const group = ":is(" + selector + ")";
+  return group + ":not(" + group + " " + group + ")";
+}
+
+const domSelectors = {
+  editors: [
+    'rich-textarea div.ql-editor[contenteditable="true"]',
+    'div.ql-editor[role="textbox"][contenteditable="true"]',
+    'div[role="textbox"][contenteditable="true"]:not(.ql-clipboard)',
+    'rich-textarea [role="textbox"][contenteditable="plaintext-only"]',
+  ],
+  send: [
+    "button.send-button", 'button[data-test-id="send-button"]', 'button[data-testid="send-button"]',
+    'button[aria-label*="Send" i]', 'button[aria-label*="发送"]', 'button[aria-label*="提交"]',
+    'button[mattooltip*="Send" i]', 'button[mattooltip*="发送"]',
+  ],
+  stop: 'button[data-test-id="stop-button"], button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop',
+  responses: outermost('[data-test-id="model-response"], [data-testid="model-response"], model-response'),
+  users: outermost('[data-test-id="user-query"], [data-testid="user-query"], user-query'),
+  fallback: "message-content",
+};
+
 export async function waitForEditorReady(page, timeoutMs = 8000) {
   try {
     await page
-      .locator(
-        'rich-textarea div.ql-editor[role="textbox"][contenteditable="true"], div.ql-editor[role="textbox"][contenteditable="true"], div[role="textbox"][contenteditable="true"]:not(.ql-clipboard)'
-      )
+      .locator(domSelectors.editors.map(sel => sel + ":visible").join(", "))
       .first()
       .waitFor({ state: "visible", timeout: timeoutMs });
     return true;
@@ -578,7 +612,7 @@ export async function inspectPageState(page) {
   if (!geminiPath(url)) {
     return { state: "untrusted_gemini_url", ready: false, logged_in: null };
   }
-  const domInfo = await page.evaluate(() => {
+  const domInfo = await page.evaluate((selectors) => {
     const isVisible = (el) => {
       if (!el) return false;
       const rect = el.getBoundingClientRect();
@@ -593,19 +627,8 @@ export async function inspectPageState(page) {
       )
     );
 
-    const editorSelectors = [
-      'rich-textarea div.ql-editor[role="textbox"][contenteditable="true"]',
-      'div.ql-editor[role="textbox"][contenteditable="true"]',
-      'div[role="textbox"][contenteditable="true"]:not(.ql-clipboard)',
-    ];
-    let matchedEditorSelector = null;
-    for (const sel of editorSelectors) {
-      const el = document.querySelector(sel);
-      if (isVisible(el)) {
-        matchedEditorSelector = sel;
-        break;
-      }
-    }
+    const matchedEditorSelector = selectors.editors.find(sel =>
+      Array.from(document.querySelectorAll(sel)).some(isVisible));
 
     const signInLinks = Array.from(
       document.querySelectorAll(
@@ -645,15 +668,8 @@ export async function inspectPageState(page) {
       }
     }
 
-    const responseEls = document.querySelectorAll(
-      'section[data-test-id="model-response"], [data-test-id="model-response"], model-response, response-container'
-    );
-
-    const stopBtn = Array.from(
-      document.querySelectorAll(
-        'button[data-test-id="stop-button"], button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop'
-      )
-    ).find(isVisible);
+    const responses = document.querySelectorAll(selectors.responses);
+    const stopBtn = Array.from(document.querySelectorAll(selectors.stop)).find(isVisible);
 
     const fileInputCount = document.querySelectorAll('input[type="file"]').length;
     const sidebarLinkCount = document.querySelectorAll('a[href*="/app/"]').length;
@@ -680,12 +696,15 @@ export async function inspectPageState(page) {
       activeUiMode,
       hasTaskModeTab,
       hasModelPicker,
-      responseCount: responseEls.length,
+      responseCount: responses.length || document.querySelectorAll(selectors.fallback).length,
+      responseFallback: !responses.length && Boolean(document.querySelector(selectors.fallback)),
+      userCount: document.querySelectorAll(selectors.users).length,
+      sendVisible: Array.from(document.querySelectorAll(selectors.send.join(", "))).some(isVisible),
       isGenerating: Boolean(stopBtn),
       fileInputCount,
       sidebarLinkCount,
     };
-  });
+  }, domSelectors);
 
   if (domInfo.captchaFound) {
     return {
@@ -712,8 +731,20 @@ export async function inspectPageState(page) {
     };
   }
 
+  const canary = {
+    editor_selector: domInfo.matchedEditorSelector || null,
+    model_picker_visible: domInfo.hasModelPicker,
+    task_mode_tab_present: domInfo.hasTaskModeTab,
+    file_inputs_present: domInfo.fileInputCount,
+    sidebar_chats_present: domInfo.sidebarLinkCount,
+    send_button_visible: domInfo.sendVisible,
+    user_query_count: domInfo.userCount,
+    response_count: domInfo.responseCount,
+    response_fallback: domInfo.responseFallback,
+  };
   if (!domInfo.hasEditor) {
     return {
+      _canary: canary,
       state: "loading_or_unrecognized",
       ready: false,
       logged_in: null,
@@ -734,13 +765,7 @@ export async function inspectPageState(page) {
     active_ui_mode: domInfo.activeUiMode,
     response_count: domInfo.responseCount,
     is_generating: domInfo.isGenerating,
-    _canary: {
-      editor_selector: domInfo.matchedEditorSelector,
-      model_picker_visible: domInfo.hasModelPicker,
-      task_mode_tab_present: domInfo.hasTaskModeTab,
-      file_inputs_present: domInfo.fileInputCount,
-      sidebar_chats_present: domInfo.sidebarLinkCount,
-    },
+    _canary: canary,
   };
 }
 
@@ -841,6 +866,12 @@ export async function runDoctorDiagnostics() {
     active_model: state.active_model || null,
   };
   report.checks.dom_canary = state._canary || null;
+  if (state._canary?.response_fallback) {
+    report.recommendations.push("Using fallback message containers. Verify turn extraction after Gemini UI changes.");
+  }
+  if (state._canary?.response_count && !state._canary.user_query_count) {
+    report.recommendations.push("User prompts could not be identified. Reconnection cannot verify these turns.");
+  }
 
   if (!state.ready) {
     report.ok = false;
@@ -1070,7 +1101,7 @@ export async function attachFilesToPage(page, filePaths = [], check = () => requ
 }
 
 export async function extractTurns(page, { maxTurns = 1 } = {}) {
-  return await page.evaluate((limit) => {
+  return await page.evaluate(({ limit, selectors }) => {
     const isVisible = (el) => {
       if (!el) return false;
       const rect = el.getBoundingClientRect();
@@ -1241,22 +1272,14 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
       return md;
     }
 
-    const containers = Array.from(
-      document.querySelectorAll(
-        'section[data-test-id="model-response"], [data-test-id="model-response"], model-response'
-      )
-    );
+    const containers = Array.from(document.querySelectorAll(selectors.responses));
     const list =
       containers.length > 0
         ? containers
-        : Array.from(document.querySelectorAll("message-content"));
+        : Array.from(document.querySelectorAll(selectors.fallback));
 
     const count = list.length;
-    const stopBtn = Array.from(
-      document.querySelectorAll(
-        'button[data-test-id="stop-button"], button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop'
-      )
-    ).find(isVisible);
+    const stopBtn = Array.from(document.querySelectorAll(selectors.stop)).find(isVisible);
 
     if (count === 0) {
       return { count: 0, turns: [], text: "", isGenerating: Boolean(stopBtn) };
@@ -1270,30 +1293,34 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
     );
 
     const slice = list.slice(Math.max(0, count - limit));
-    const userQueries = Array.from(
-      document.querySelectorAll('[data-test-id="user-query"], user-query')
-    ).map((q) => {
-      const clone = q.cloneNode(true);
-      clone.querySelectorAll("button, svg, mat-icon").forEach((n) => n.remove());
-      return (clone.textContent || "").trim();
-    });
+    const userQueries = document.querySelectorAll(selectors.users);
+    // textContent alone joins adjacent paragraphs, breaking multiline turn identity.
+    function userText(node) {
+      if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
+      if (node.nodeType !== Node.ELEMENT_NODE || /^(button|svg|mat-icon)$/i.test(node.tagName)) return "";
+      if (node.tagName === "BR") return "\n";
+      const text = Array.from(node.childNodes, userText).join("");
+      if (node.tagName !== "P") return text;
+      return (text === "\u00a0" || text === "\n" ? "" : text) + "\n";
+    }
 
     const turns = slice.map((el, idx) => {
       const absIdx = count - slice.length + idx;
       return {
         turn: absIdx + 1,
-        user: userQueries[absIdx] || null,
+        user: userQueries[absIdx] ? userText(userQueries[absIdx]).trim() || null : null,
         assistant: extractOne(el),
       };
     });
 
     return {
       count,
+      userCount: userQueries.length,
       turns,
       text: turns[turns.length - 1]?.assistant || "",
       isGenerating: Boolean(stopBtn) || thinkingActive,
     };
-  }, maxTurns);
+  }, { limit: maxTurns, selectors: domSelectors });
 }
 
 export async function listSidebarChats(page, { keyword = "", limit = 20 } = {}) {
@@ -1340,29 +1367,16 @@ export async function listSidebarChats(page, { keyword = "", limit = 20 } = {}) 
 }
 
 async function locateVisibleEditor(page) {
-  const selectors = [
-    'rich-textarea div.ql-editor[role="textbox"][contenteditable="true"]',
-    'div.ql-editor[role="textbox"][contenteditable="true"]',
-    'div[role="textbox"][contenteditable="true"]:not(.ql-clipboard)',
-  ];
-  for (const sel of selectors) {
-    const loc = page.locator(sel).first();
+  for (const sel of domSelectors.editors) {
+    const loc = page.locator(sel + ":visible").first();
     if (await loc.isVisible().catch(() => false)) return loc;
   }
   return null;
 }
 
 async function clickSendButton(page, editor, check) {
-  const sendSelectors = [
-    "button.send-button:not([disabled])",
-    'button[aria-label*="Send" i]:not([disabled])',
-    'button[aria-label*="发送"]:not([disabled])',
-    'button[aria-label*="提交"]:not([disabled])',
-    'button[mattooltip*="Send" i]:not([disabled])',
-    'button[mattooltip*="发送"]:not([disabled])',
-  ];
-  for (const sel of sendSelectors) {
-    const btn = page.locator(sel).first();
+  for (const sel of domSelectors.send) {
+    const btn = page.locator(sel + ':not([disabled]):not([aria-disabled="true"]):visible').first();
     if (await btn.isVisible().catch(() => false)) {
       check();
       await btn.click({ timeout: 5000 });
@@ -1373,6 +1387,60 @@ async function clickSendButton(page, editor, check) {
   check();
   await page.keyboard.press("Enter");
   return true;
+}
+
+// Read Quill paragraphs separately: innerText can double paragraph boundaries.
+// Preserve indentation, empty lines and trailing spaces when comparing code.
+async function draftText(editor) {
+  return editor.evaluate(el => {
+    if (!el.isContentEditable || !el.contains(document.activeElement)) return null;
+    const blocks = Array.from(el.childNodes);
+    if (blocks.length && blocks.every(n => n.nodeName === "P" || n.nodeName === "DIV")) {
+      return blocks.map(n => n.innerHTML === "<br>" ? "" : n.innerText).join("\n");
+    }
+    return el.innerText;
+  }, undefined, { timeout: 3000 });
+}
+
+async function typePrompt(page, editor, prompt, check, sleepFn) {
+  const normalized = String(prompt).replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const clear = async () => {
+    check();
+    await editor.click({ timeout: 5000 });
+    check();
+    await page.keyboard.press("Control+A");
+    check();
+    await page.keyboard.press("Backspace");
+    check();
+  };
+  await clear();
+  const bulk = lines.length >= 4;
+  if (bulk) {
+    await page.keyboard.insertText(normalized);
+    check();
+    await sleepFn(250);
+    check();
+    const text = await draftText(editor);
+    check();
+    if (text === normalized) return "bulk";
+    if (text === null) throw new Error("PROMPT_INPUT_MISMATCH");
+    await clear();
+  }
+  for (let i = 0; i < lines.length; i++) {
+    if (i) {
+      check();
+      await page.keyboard.press("Shift+Enter");
+    }
+    if (lines[i]) {
+      check();
+      await page.keyboard.insertText(lines[i]);
+    }
+  }
+  await sleepFn(250);
+  check();
+  if (bulk && await draftText(editor) !== normalized) throw new Error("PROMPT_INPUT_MISMATCH");
+  return bulk ? "line_fallback" : "line";
 }
 
 export async function executePromptOnPage({
@@ -1389,11 +1457,20 @@ export async function executePromptOnPage({
   onPhase = () => {},
   onProgress = () => {},
   sleepFn = sleep,
+  reconnectPage = reconnectOriginalTab,
+  requestStarted,
+  admittedAt,
+  browserStarted,
 }) {
   const startedAt = Date.now();
+  browserStarted ??= startedAt;
+  admittedAt ??= browserStarted;
+  requestStarted ??= admittedAt;
   const seconds = Number(timeoutSeconds);
   if (!Number.isSafeInteger(seconds) || seconds < 0) throw new Error("INVALID_TIMEOUT");
   let fallbackUsed = false;
+  let reconnectAttempts = 0;
+  let reconnectCount = 0;
   let sent = false;
   let expected = page.url();
   const initialPath = requireGemini(expected);
@@ -1403,7 +1480,7 @@ export async function executePromptOnPage({
     requireGemini(page.url(), expected);
   };
   const stop = async () => {
-    if (!sent || !geminiPath(page.url()) ||
+    if (!sent || reconnectAttempts || !geminiPath(page.url()) ||
         (expected && geminiPath(page.url()) !== geminiPath(expected))) return;
     const stopBtn = page
       .locator(
@@ -1437,12 +1514,14 @@ export async function executePromptOnPage({
     check();
     abandonedDrafts.add(page);
 
+    const modelReady = Date.now();
     if (attachments.length > 0) {
       onPhase("uploading");
       await attachFilesToPage(page, attachments, check);
     }
 
     check();
+    const inputStarted = Date.now();
     onPhase("typing");
     const editor = await locateVisibleEditor(page);
     if (!editor) {
@@ -1454,35 +1533,31 @@ export async function executePromptOnPage({
       };
     }
 
+    const inputMethod = await typePrompt(page, editor, prompt, check, sleepFn);
     check();
-    await editor.click({ timeout: 5000 });
-    check();
-    await page.keyboard.press("Control+A");
-    check();
-    await page.keyboard.press("Backspace");
-
-    const normalized = String(prompt).replace(/\r\n/g, "\n");
-    const lines = normalized.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].length > 0) {
-        check();
-        await page.keyboard.insertText(lines[i]);
-      }
-      if (i < lines.length - 1) {
-        check();
-        await page.keyboard.press("Shift+Enter");
-      }
-    }
-
-    await sleepFn(250);
-    check();
+    const submitStarted = Date.now();
     onPhase("submitting");
     await clickSendButton(page, editor, check);
+    const submitted = Date.now();
     sent = true;
     onPhase("waiting");
     abandonedDrafts.delete(page);
 
-    const submitted = Date.now();
+    const settings = {
+      ui_mode: uiModeInfo.applied_ui_mode || uiMode,
+      thinking_level: modelInfo.applied_thinking,
+      input_method: inputMethod,
+    };
+    const preparation = {
+      queue_ms: admittedAt - requestStarted,
+      prepare_ms: browserStarted - admittedAt,
+      browser_ready_ms: startedAt - browserStarted,
+      model_switch_ms: modelReady - startedAt,
+      upload_ms: inputStarted - modelReady,
+      input_ms: submitStarted - inputStarted,
+      submit_ms: submitted - submitStarted,
+    };
+    let firstTextAt = null;
     const deadline = seconds === 0 ? Infinity : submitted + seconds * 1000;
     const normalize = (text) => String(text || "").replace(/\s+/g, " ").trim();
     const submittedText = normalize(prompt);
@@ -1502,15 +1577,55 @@ export async function executePromptOnPage({
         return { ok: false, error: "LOGIN_OR_VERIFICATION_REQUIRED",
           message: "Complete login or verification in the dedicated browser." };
       }
-      const route = requireGemini(url, fresh ? undefined : expected);
+      const route = requireGemini(url, reconnectCount ? verifiedUrl : fresh ? undefined : expected);
       if (fresh && route !== initialPath && !route.startsWith(initialPath + "/")) {
         throw new Error("CONVERSATION_MISMATCH");
       }
-      const snap = await extractTurns(page, { maxTurns: 1 });
+      let snap;
+      try {
+        snap = await extractTurns(page, { maxTurns: 1 });
+      } catch (err) {
+        const browser = page.context?.().browser?.();
+        if (!page.isClosed?.() && browser?.isConnected?.() !== false &&
+            !/target page, context or browser has been closed|connection closed/i.test(err.message)) throw err;
+        if (isCancelled()) throw new Error("CANCELLED");
+        let restored;
+        if (isChat(verifiedUrl)) {
+          onPhase("reconnecting");
+          while (!restored && reconnectAttempts < 3) {
+            const delay = 300 * 2 ** reconnectAttempts;
+            reconnectAttempts++;
+            await sleepFn(delay);
+            if (isCancelled()) throw new Error("CANCELLED");
+            try { restored = await reconnectPage(page); }
+            catch (failure) {
+              if (!/ECONNRESET|ECONNREFUSED|connection closed|timed out|timeout/i.test(failure.message)) throw failure;
+            }
+            if (isCancelled()) throw new Error("CANCELLED");
+          }
+        }
+        if (!restored) {
+          return {
+            ok: false, error: "RECONNECT_FAILED", conversation_url: verifiedUrl,
+            message: "The submitted turn could not be verified. Check Gemini history before retrying.",
+          };
+        }
+        requireGemini(restored.url(), verifiedUrl);
+        page = restored;
+        reconnectCount++;
+        stableSince = 0;
+        onPhase("waiting");
+        continue;
+      }
       if (isCancelled()) throw new Error("CANCELLED");
       if (page.url() !== url) continue; // Never combine two different page snapshots.
       const newTurn = snap.count > before.count;
       const latestUser = normalize(snap.turns?.at(-1)?.user);
+      if (reconnectCount && (snap.count !== before.count + 1 ||
+          (snap.userCount != null && snap.userCount !== snap.count) ||
+          !submittedText || latestUser !== submittedText)) {
+        throw new Error("CONVERSATION_MISMATCH");
+      }
       if (fresh) {
         // Only a new chat can move from a provisional ID to a canonical one.
         // A confirmed ID never follows another redirect without turn evidence.
@@ -1538,35 +1653,44 @@ export async function executePromptOnPage({
       if (generating || text !== lastText) lastActive = now;
       const elapsed = now - submitted;
       const timeoutReached = now >= deadline;
+      if (text && firstTextAt === null) firstTextAt = now;
+      if (generating || !text || (fresh && !isChat(url))) {
+        stableSince = 0;
+      } else {
+        if (text !== lastText) stableSince = 0;
+        stableSince ||= now;
+      }
+      // These are observations of the page, not server-side token timestamps.
+      const timing = {
+        ...preparation,
+        first_text_ms: firstTextAt === null ? null : firstTextAt - submitted,
+        generation_ms: firstTextAt === null ? null : (stableSince || now) - firstTextAt,
+        finalize_ms: stableSince ? now - stableSince : 0,
+        total_ms: now - requestStarted,
+      };
       onProgress({
+        ...settings, timing, reconnect_count: reconnectCount,
         waiting_ms: elapsed, is_generating: generating, response_chars: text.length,
         timeout_reached: timeoutReached, conversation_url: verifiedUrl,
         effective_model: modelInfo.applied_model, fallback_used: fallbackUsed,
         slow_response: !text && elapsed >= Math.max(1, Number(stallSeconds) || 75) * 1000,
       });
 
-      if (generating || !text || (fresh && !isChat(url))) {
-        stableSince = 0;
-      } else {
-        if (text !== lastText) stableSince = 0;
-        stableSince ||= now;
-        if (now - stableSince >= 2400) {
-          return {
-            ok: true, conversation_url: url,
-            ui_mode: uiModeInfo.applied_ui_mode || uiMode,
-            active_model: modelInfo.applied_model, thinking_level: modelInfo.applied_thinking,
-            fallback_used: fallbackUsed, response_count: snap.count, response_chars: text.length,
-            duration_ms: now - startedAt, response: text,
-            ...(fallbackUsed ? { original_model: model, fallback_reason: "Requested model unavailable before submission." } : {}),
-          };
-        }
+      if (stableSince && now - stableSince >= 2400) {
+        return {
+          ok: true, conversation_url: url, ...settings, timing, reconnect_count: reconnectCount,
+          active_model: modelInfo.applied_model,
+          fallback_used: fallbackUsed, response_count: snap.count, response_chars: text.length,
+          duration_ms: now - startedAt, response: text,
+          ...(fallbackUsed ? { original_model: model, fallback_reason: "Requested model unavailable before submission." } : {}),
+        };
       }
       lastText = text;
       // A soft deadline never stops a live generation or discards settling output.
       if (timeoutReached && !generating && now - lastActive >= 10000) {
         return {
           ok: false, error: "TIMEOUT", conversation_url: verifiedUrl,
-          active_model: modelInfo.applied_model, thinking_level: modelInfo.applied_thinking,
+          active_model: modelInfo.applied_model, ...settings, timing,
           is_generating: false, partial_response: text,
           message: "No active generation or confirmed answer. Check the original chat before retrying.",
         };

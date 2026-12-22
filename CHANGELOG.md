@@ -2,6 +2,19 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.4.2] - 2026-12-22
+
+- Resume reading a submitted turn after a browser control connection drops. Recovery keeps the original tab reserved and verifies the tab, chat, prompt and turn count. It never sends the prompt again.
+- Serialize local session updates across MCP processes. Increment turn counts inside the lock and report stale session bindings without overwriting them.
+- Share editor and conversation selectors across page readiness checks, input and readback. Recognize both test ID spellings, skip hidden editors and expose more details in `gemini_web_doctor`.
+
+### Included from 3.4.1 (first released in 3.4.2)
+
+- Added stage timings for synchronous requests and background tasks. First text is measured when a poll sees a new answer on the page.
+- Preserved the applied web mode, thinking setting, context and attachment summaries, rejection details and warnings on individual task results. File details stay out of task lists and recovery markers.
+- Prompts of four or more lines use one verified insert. If the draft differs, the plugin clears it and retries line by line before sending. A second mismatch stops submission.
+- Preserved paragraph boundaries and blank lines when reading back multiline questions and checking the submitted turn.
+
 ## [3.4.0] - 2026-12-21
 
 ### Added

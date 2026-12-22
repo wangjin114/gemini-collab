@@ -23,12 +23,20 @@ function gate() {
 
 test("a synchronous deadline hands off the original turn without running another worker", async () => {
   const hold = gate();
+  const details = {
+    ui_mode: "task", thinking_level: "task", input_method: "bulk",
+    timing: { queue_ms: 0, first_text_ms: 100, total_ms: 1800200 },
+    context_packing: { included_files: ["sample.txt"], skipped_files: [], secrets_redacted: 1,
+      git_diff: { truncated: true } },
+    attachments_summary: { uploaded: ["notes.txt"], rejected: [] },
+    session_warning: "SESSION_WRITE_FAILED", fallback_reason: "model unavailable",
+  };
   let sends = 0;
   const result = await api.handleAsk({ prompt: "offline" }, async ({ handoff }) => {
     sends++;
     handoff({ waiting_ms: 1800100, is_generating: true, timeout_reached: true, response_chars: 3 });
     await hold.ready;
-    return { ok: true, response: "done", response_chars: 4 };
+    return { ok: true, response: "done", response_chars: 4, ...details };
   });
   assert.equal(result.status, "running");
   assert.equal(result.queued_ms, 0);
@@ -38,7 +46,20 @@ test("a synchronous deadline hands off the original turn without running another
   assert.equal(done.status, "completed");
   assert.equal(done.is_generating, false);
   assert.equal(done.response, "done");
+  for (const [key, value] of Object.entries(details)) assert.deepEqual(done[key], value, key);
+  const summary = store.listTaskSummaries().find(t => t.task_id === result.task_id);
+  assert.equal(summary.attachments_summary, undefined);
+  assert.equal(summary.context_packing, undefined);
   assert.equal(sends, 1);
+});
+
+test("async attachment rejection gives the caller the reason without contacting Gemini", async () => {
+  const result = await api.handleTaskStart({ prompt: "offline", attachments: [path.join(dir, ".env")] });
+  assert.equal(result.error, "ATTACHMENTS_REJECTED");
+  assert.equal(result.rejected_attachments?.length, 1);
+  const polled = await api.handleTaskStatus({ task_id: result.task_id });
+  assert.deepEqual(polled.rejected_attachments, result.rejected_attachments);
+  assert.equal(store.listTaskSummaries().find(t => t.task_id === result.task_id).rejected_attachments, undefined);
 });
 
 test("all tab users share the same concurrency cap, and failure releases a slot", async () => {

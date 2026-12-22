@@ -3,9 +3,9 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 const idPattern = /^gw_[a-z0-9]+_[0-9a-f]{6}$/;
-const stages = new Set(["queued", "preparing", "connecting", "uploading", "typing", "submitting", "waiting"]);
+const stages = new Set(["queued", "preparing", "connecting", "uploading", "typing", "submitting", "waiting", "reconnecting"]);
 
-function ownerExited(pid) {
+export function ownerExited(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);

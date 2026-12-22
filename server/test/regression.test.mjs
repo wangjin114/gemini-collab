@@ -52,11 +52,11 @@ test("corrupt sessions are preserved and write errors surface", async (t) => {
   if (previous === undefined) delete process.env.GEMINI_EDGE_SESSIONS_FILE;
   else process.env.GEMINI_EDGE_SESSIONS_FILE = previous;
   fs.writeFileSync(file, "{broken");
-  assert.throws(() => store.upsertSession("test", {}), /SESSION_READ_FAILED/);
+  await assert.rejects(store.upsertSession("test", {}), /SESSION_READ_FAILED/);
   assert.equal(fs.readFileSync(file, "utf8"), "{broken");
   fs.writeFileSync(file, "{}");
   fs.mkdirSync(file + ".tmp." + process.pid);
-  assert.throws(() => store.upsertSession("test", {}), /SESSION_WRITE_FAILED/);
+  await assert.rejects(store.upsertSession("test", {}), /SESSION_WRITE_FAILED/);
   assert.equal(fs.readFileSync(file, "utf8"), "{}");
 });
 
@@ -73,6 +73,35 @@ test("all-blocked paths fail closed in history and unstaged changes", (t) => {
     assert.equal(result.summary.skipped, 1);
     assert.match(result.summary.error, /excluded/);
   }
+});
+
+test("readiness and diagnostics agree when a hidden editor precedes the live composer", async t => {
+  const hidden = { getBoundingClientRect: () => ({ width: 0, height: 0 }) };
+  const shown = { getBoundingClientRect: () => ({ width: 100, height: 80 }) };
+  const match = sel => {
+    if (sel.includes("contenteditable")) return [hidden, shown];
+    if (sel.includes('data-testid="send-button"')) return [shown];
+    if (sel.includes('data-testid="model-response"')) return [shown];
+    if (sel.includes('data-testid="user-query"')) return [shown];
+    return [];
+  };
+  globalThis.document = { querySelectorAll: match, querySelector: sel => match(sel)[0] };
+  globalThis.window = { getComputedStyle: () => ({ visibility: "visible", display: "block" }) };
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  const page = {
+    url: () => home, title: async () => "",
+    evaluate: (fn, arg) => fn(arg),
+    locator: sel => ({
+      first() { return this; },
+      async waitFor() { if (!sel.includes(":visible")) throw new Error("hidden first"); },
+    }),
+  };
+  assert.equal(await edge.waitForEditorReady(page), true);
+  const state = await edge.inspectPageState(page);
+  assert.equal(state.ready, true);
+  assert.equal(state.response_count, 1);
+  assert.equal(state._canary.send_button_visible, true);
+  assert.equal(state._canary.user_query_count, 1);
 });
 
 test("foreign pages cannot become ready even with a matching editor", async () => {
@@ -183,7 +212,7 @@ test("extractTurns deduplicates KaTeX formulas and ignores stray thought-only tu
     children: [sparkThinkingSteps],
   });
 
-  const runWithList = async (turnEl) => {
+  const runWithList = async (turnEl, attr = "data-test-id") => {
     const prevDoc = globalThis.document;
     const prevWin = globalThis.window;
     const prevNode = globalThis.Node;
@@ -191,8 +220,14 @@ test("extractTurns deduplicates KaTeX formulas and ignores stray thought-only tu
     globalThis.window = { getComputedStyle: () => ({ visibility: "visible", display: "block" }) };
     globalThis.document = {
       querySelectorAll: (sel) => {
-        if (sel.includes("model-response")) return [turnEl];
-        if (sel.includes("user-query")) return [elem("user-query", { children: [textNode("math q")], queryAll: () => [] })];
+        if (sel.includes(attr + '="model-response"')) return [turnEl];
+        if (sel.includes(attr + '="user-query"')) return [elem("user-query", { children: [
+          elem("p", { children: [textNode("math q")] }),
+          elem("p", { children: [textNode("next line")] }),
+          elem("p", { children: [textNode("\u00a0")] }),
+          elem("p", { children: [textNode("  1"), elem("br"), textNode("  2")] }),
+          elem("button", { children: [textNode("content_copy")] }),
+        ] })];
         return [];
       },
     };
@@ -206,7 +241,9 @@ test("extractTurns deduplicates KaTeX formulas and ignores stray thought-only tu
   };
 
   const doneSnap = await runWithList(completedTurn);
+  assert.deepEqual(await runWithList(completedTurn, "data-testid"), doneSnap);
   assert.equal(doneSnap.isGenerating, false);
+  assert.equal(doneSnap.turns[0].user, "math q\nnext line\n\n  1\n  2");
   assert.equal(doneSnap.text, "拆分为 $(20 - 3) \\times (20 + 3)$，结果为：\n\n$$\nP = \\frac{5}{42}\n$$");
 
   const thinkingSnap = await runWithList(thinkingOnlyTurn);
