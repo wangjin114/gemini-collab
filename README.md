@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.0"><img src="https://img.shields.io/badge/v3.5.0-111827?style=flat-square&labelColor=090D16" alt="v3.5.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.1"><img src="https://img.shields.io/badge/v3.5.1-111827?style=flat-square&labelColor=090D16" alt="v3.5.1" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
   <a href="#reference"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/74%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="74 Tests Passing" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.5.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.0)** adds opt-in context reuse, separate conversations for Git branches and structured review findings. Existing calls still send files in the supplied order. [See all changes](./CHANGELOG.md).
+> **[v3.5.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.1)** adds startup diagnostics, review location checks and Windows upgrade recovery. A slow task tab is rechecked before another selection attempt. Prompts are never automatically resent. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -82,6 +82,8 @@ git clone https://github.com/wangjin114/gemini-collab.git
 cd gemini-collab
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
+
+From v3.5.1, finish active tasks before upgrading. The installer stages locked dependencies and checks MCP before switching directories. It carries over MCP settings and local rules, and stops on invalid configuration. Other local files remain in the sibling `.gemini-collab.upgrade/previous` directory. Rerun the same command after an interrupted switch. Older installations remain under `backup-*`. Keep these backups private.
 
 **2. Sign in once in the isolated Chrome or Edge window**
 
@@ -193,6 +195,8 @@ Pass these arguments to `gemini_web_task_start` or `gemini_web_ask`. Replace the
 - `incremental` adds references for unchanged, complete files after verifying the previous chat URL, turn count, prompt and answer. List the files needed on every turn. The first request, a restart, a mismatch or a truncated block causes repacking within budget. Fingerprints stay in memory for up to 64 sessions. Choose `full` for a forced refresh.
 - `project_root` isolates sessions by checkout, branch (commit for detached HEAD) and `session_key` (default `default`). Use the same arguments for reading or resetting the chat. Omit `conversation_url`. Keep files and attachments inside the worktree and point `git_diff.cwd` at its root. A branch switch while queued returns `PROJECT_CHANGED`.
 - Check `included_files`, `reused_files`, `skipped_files` and `context_chars` under `context_packing` on the individual task. A valid review includes `review.summary` and `review.findings` with `severity`, `file`, `line`, `issue` and `fix`. If validation fails, read the original response and `review_warning: "INVALID_REVIEW_FORMAT"`. A format error does not imply a clean review.
+- Ranges are 1-based and inclusive. Reversed, out-of-bounds and empty slices appear in `skipped_files`.
+- `review.findings[].location_verified` checks the supplied complete or reused ranges and new-side hunks of complete diffs. A null line checks the file only. Unmatched locations return `UNVERIFIED_REVIEW_LOCATION` and keep the original reply. Verify each proposed fix separately.
 - `custom_template` accepts up to 4,000 characters of inline instructions with the same redaction as the prompt. Only supply content approved for sharing with Gemini.
 
 #### Queue and restart behavior
@@ -206,10 +210,13 @@ Use `wait_seconds: 0` to get a task ID immediately. Poll `gemini_web_task_status
 - Updated processes on one machine coordinate session writes through a sibling `.lock` directory. A busy lock times out after about three seconds with `SESSION_BUSY`. A binding changed or cleared by another writer results in `SESSION_CHANGED`. Completed answers keep their text and URL with a `session_warning`. Tab scheduling remains process-local.
 - After a UI change, check `checks.dom_canary` in `gemini_web_doctor` for the editor, send button, prompt and response counts, and fallback extraction. Gemini may hide the send button when the editor is empty.
 
-**Task diagnostics in v3.4.1**
+**Task diagnostics**
 
 - Individual results report the applied `ui_mode` and `thinking_level` along with `context_packing`, `attachments_summary` and `rejected_attachments` when relevant. Task lists omit these file details.
 - After submission, `timing` covers queueing, preparation, browser readiness, mode selection, upload, input, submission and response stages. Synchronous results use the same fields. `first_text_ms` runs from submission to the first poll that sees new answer text. It stays `null` until then. Polling limits its precision and cannot measure server-side token latency.
+- Starting in v3.5.1, individual failed requests report `failure.stage`, `cause`, `stage_ms` and `elapsed_ms`. For example, `ui_mode` with `timeout` indicates a mode selection timeout. These diagnostics contain fixed labels and milliseconds only.
+- Inspect `failure.submission`. For `not_attempted`, run `gemini_web_doctor` first. For `uncertain` or `action_completed`, read the original chat before retrying. Completing the click does not prove the page accepted the message.
+- `timing.context_pack_ms` measures the final project check and prompt assembly separately from model selection. Git diff extraction remains in `prepare_ms`.
 - `generation_ms` spans the first visible text through the start of the final stable answer. `finalize_ms` measures stability confirmation. `total_ms` covers all stages from queue entry to the latest page sample.
 - Prompts of four or more lines use one verified insert (`input_method: "bulk"`). A mismatch clears the draft and triggers one line-by-line retry (`line_fallback`). A second mismatch returns `PROMPT_INPUT_MISMATCH` before submission. Shorter prompts still use `line`.
 

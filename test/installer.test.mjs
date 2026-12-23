@@ -1,0 +1,94 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const shell = process.env.INSTALL_TEST_SHELL || "powershell.exe";
+const options = { windowsHide: true, encoding: "utf8", timeout: 120000 };
+const read = file => fs.readFileSync(file, "utf8");
+const json = file => JSON.parse(read(file));
+
+test("Windows install, upgrade, preserved configuration and rollback", { skip: process.platform !== "win32" }, t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collab-install-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 4 }));
+  const target = path.join(dir, "plugin [test]");
+  const state = path.join(dir, ".plugin [test].upgrade");
+  const config = path.join(target, "mcp_config.json");
+  const manifest = path.join(target, "plugin.json");
+  const rules = path.join(target, "rules", "AGENTS.local.md");
+  function run(dest, args = [], env = {}) {
+    const r = spawnSync(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+      path.join(root, "install.ps1"), "-InstallDir", dest, ...args],
+      { ...options, env: { ...process.env, ...env } });
+    assert.ifError(r.error);
+    return r;
+  }
+  function ok(args) {
+    const r = run(target, args);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+  }
+  ok();
+  const version = json(path.join(root, "plugin.json")).version;
+  assert.equal(json(manifest).version, version);
+  const cfg = json(config);
+  assert.equal(cfg.mcpServers.edge.args[0], path.join(target, "server", "index.mjs"));
+  cfg.mcpServers.extra = { args: ["one"], nested: { a: { b: { c: { d: [1] } } } } };
+  cfg.mcpServers.edge.env.EXTRA = "自定义";
+  cfg.mcpServers.edge.disabled = true;
+  cfg.custom = false;
+  fs.writeFileSync(config, JSON.stringify(cfg));
+  fs.writeFileSync(rules, "local rules");
+  const old = JSON.stringify({ ...json(manifest), version: "3.5.0" });
+  fs.writeFileSync(manifest, old);
+  const broken = run(target, [], { npm_config_offline: "true", npm_config_cache: path.join(dir, "empty-cache") });
+  assert.notEqual(broken.status, 0);
+  assert.equal(read(manifest), old);
+  assert.deepEqual(json(config), cfg);
+  ok(["-EdgePort", "9334"]);
+  cfg.mcpServers.edge.env.GEMINI_EDGE_PORT = "9334";
+  assert.deepEqual(json(config), cfg);
+  assert.equal(read(rules), "local rules");
+  assert.equal(json(manifest).version, version);
+  assert.equal(read(path.join(state, "previous", "plugin.json")), old);
+
+  // A second installer must fail before reading or replacing the target.
+  const locked = spawnSync(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", [
+    "$lock = [IO.File]::Open($env:TEST_LOCK, 'Open', 'ReadWrite', 'None')",
+    "try { & $env:TEST_INSTALL -InstallDir $env:TEST_TARGET }",
+    "catch { if ($_.Exception.GetBaseException() -is [IO.IOException]) { exit 42 }; throw }",
+    "finally { $lock.Dispose() }",
+  ].join("\n")], { ...options, env: { ...process.env, TEST_TARGET: target,
+    TEST_LOCK: path.join(state, "install.lock"), TEST_INSTALL: path.join(root, "install.ps1") } });
+  assert.equal(locked.status, 42, locked.stdout + locked.stderr);
+
+  // Only the staged npm process simulates a concurrent edit of the live rules.
+  const hook = path.join(dir, "edit.cjs");
+  fs.writeFileSync(hook, 'if (process.argv[1]?.endsWith("npm-cli.js")) require("node:fs").writeFileSync(' +
+    JSON.stringify(rules) + ', "edited while installing");');
+  const race = run(target, [], { NODE_OPTIONS: '--require "' + hook.replaceAll("\\", "/") + '"' });
+  assert.notEqual(race.status, 0);
+  assert.match(race.stderr, /settings changed during installation/);
+  assert.equal(read(rules), "edited while installing");
+  assert.deepEqual(json(config), cfg);
+  assert.equal(read(path.join(state, "previous", "plugin.json")), old);
+
+  // Simulate an interrupted directory swap and a malformed config on recovery.
+  fs.renameSync(target, path.join(dir, "away"));
+  fs.writeFileSync(path.join(state, "previous", "mcp_config.json"), "{bad");
+  assert.notEqual(run(target).status, 0);
+  assert.equal(read(config), "{bad");
+  assert.equal(read(manifest), old);
+  const link = path.join(dir, "link");
+  fs.symlinkSync(target, link, "junction");
+  assert.notEqual(run(link).status, 0);
+  assert.equal(read(config), "{bad");
+  const other = path.join(dir, "unrelated");
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, "important"), "keep");
+  assert.notEqual(run(other).status, 0);
+  assert.deepEqual(fs.readdirSync(other), ["important"]);
+});

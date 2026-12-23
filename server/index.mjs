@@ -79,8 +79,20 @@ const REQUEST_ERRORS = new Set([
 ]);
 
 function requestError(err, fallback) {
-  const code = err?.message?.split(":")[0];
+  const code = String(err?.message ?? "").split(":")[0];
   return REQUEST_ERRORS.has(code) ? code : fallback;
+}
+
+// Browser exceptions can include prompts, URLs, paths and Playwright call logs.
+// Return only fixed labels, never excerpts or the underlying stack.
+function failureCause(err) {
+  const text = String(err?.message ?? "");
+  if (err?.name === "TimeoutError" || /timeout|timed out|ETIMEDOUT/i.test(text)) return "timeout";
+  if (/connection closed|has been closed|ECONNRESET|ECONNREFUSED|disconnected/i.test(text)) return "disconnected";
+  if (/execution context was destroyed|navigation|net::ERR_/i.test(text)) return "navigation";
+  if (/detached|not attached/i.test(text)) return "detached";
+  if (/EACCES|EPERM|access denied/i.test(text)) return "permission";
+  return "unknown";
 }
 
 function stripInternalFields(state) {
@@ -91,17 +103,20 @@ function stripInternalFields(state) {
 
 let startingBrowser;
 
-async function ensureEdgeConnected(autoLaunch = true, url = GEMINI_HOME_URL) {
+async function ensureEdgeConnected(autoLaunch = true, url = GEMINI_HOME_URL, markStage = () => {}) {
+  markStage("browser_probe");
   let ver = await fetchCdpVersion();
   if (!ver) {
     if (!autoLaunch) {
       return { browser: null, ver: null };
     }
     startingBrowser ??= launchDedicatedEdge(url).finally(() => { startingBrowser = null; });
+    markStage("browser_launch");
     const launched = await startingBrowser;
     ver = launched.version;
     await sleep(1200);
   }
+  markStage("browser_connect");
   const browser = await connectEdge();
   return { browser, ver };
 }
@@ -130,11 +145,22 @@ export function withSession(key, work, options = {}) {
   });
 }
 
-function runGeminiRequest(args) {
+export async function runGeminiRequest(args, run = runSessionRequest) {
   const task = args.taskRef;
   const requestStarted = task?.started_ms ?? Date.now();
   let admittedAt;
-  return withSession(args.storageKey, () => runSessionRequest({ ...args, requestStarted, admittedAt }), {
+  let stage = "queued", since = requestStarted, submission = "not_attempted";
+  const markStage = next => {
+    stage = next;
+    since = Date.now();
+    if (next === "submitting") submission = "uncertain";
+    if (next === "waiting") submission = "action_completed";
+  };
+  const failure = cause => {
+    const now = Date.now();
+    return { stage, cause, submission, elapsed_ms: now - requestStarted, stage_ms: now - since };
+  };
+  const options = {
     target: args.new_chat ? null : args.conversation_url,
     fresh: args.new_chat,
     task,
@@ -142,6 +168,7 @@ function runGeminiRequest(args) {
     timeoutMs: task ? Math.min(3600, Math.max(0, Number(args.queue_timeout_seconds) || 0)) * 1000 : 0,
     onStart: () => {
       admittedAt = Date.now();
+      markStage("preparing");
       if (task) updateTask(task.task_id, {
         status: "running",
         phase: "preparing",
@@ -149,12 +176,26 @@ function runGeminiRequest(args) {
         message: "Task running in background. Poll gemini_web_task_status with task_id until completed.",
       });
     },
-  });
+  };
+  try {
+    const result = await withSession(args.storageKey, () =>
+      run({ ...args, requestStarted, admittedAt, markStage }), options);
+    if (result.ok || result.error === "CANCELLED") return result;
+    return { ...result, failure: failure("reported_error") };
+  } catch (err) {
+    const error = requestError(err, "TASK_EXCEPTION");
+    const info = failure(error === "TASK_EXCEPTION" ? failureCause(err) : "reported_error");
+    const advice = submission === "not_attempted"
+      ? "No send attempted. Check gemini_web_doctor."
+      : "Check the original chat before retrying.";
+    return { ok: false, error, failure: info, message: `${error} during ${stage} (${info.cause}). ${advice}` };
+  }
 }
 
 async function runSessionRequest({
   requestStarted,
   admittedAt,
+  markStage,
   storageKey,
   project,
   context_mode = "full",
@@ -189,8 +230,9 @@ async function runSessionRequest({
 
   if (shuttingDown || taskRef?.cancelRequested) return { ok: false, error: "CANCELLED" };
   if (conversation_url) requireGemini(conversation_url);
-  checkProject(project, session_key);
-  const diffPacked = packGitDiff(git_diff, project?.root);
+  await checkProject(project, session_key);
+  const diffPacked = await packGitDiff(git_diff, project?.root);
+  if (shuttingDown || taskRef?.cancelRequested) return { ok: false, error: "CANCELLED" };
   if (diffPacked.summary?.error) {
     return { ok: false, error: "DIFF_FAILED", message: diffPacked.summary.error };
   }
@@ -238,7 +280,8 @@ async function runSessionRequest({
   const browserStarted = Date.now();
   const { browser } = await ensureEdgeConnected(
     auto_launch,
-    resolvedUrl || GEMINI_HOME_URL
+    resolvedUrl || GEMINI_HOME_URL,
+    markStage
   );
   if (!browser) {
     return {
@@ -252,19 +295,24 @@ async function runSessionRequest({
   let lease;
   try {
     if (shuttingDown || taskRef?.cancelRequested) return { ok: false, error: "CANCELLED" };
+    markStage("tab_acquisition");
     lease = await acquireGeminiTab(browser, {
       targetUrl: !new_chat && resolvedUrl ? resolvedUrl : undefined,
       dedicatedTab: dedicated_tab || fresh,
     });
     const { page } = lease;
 
+    markStage("editor_ready");
     if (resolvedUrl || fresh) {
       await waitForEditorReady(page, 6000);
     }
 
+    markStage("page_inspection");
     let state = await inspectPageState(page);
     if (state.state === "loading_or_unrecognized") {
+      markStage("editor_ready");
       await waitForEditorReady(page, 6000);
+      markStage("page_inspection");
       state = await inspectPageState(page);
     }
 
@@ -292,8 +340,9 @@ async function runSessionRequest({
     const result = await executePromptOnPage({
       page,
       requestStarted, admittedAt, browserStarted,
-      preparePrompt: before => {
-        checkProject(project, session_key);
+      onStage: markStage,
+      preparePrompt: async before => {
+        await checkProject(project, session_key);
         const previous = context_mode === "incremental" && !fresh && bound
           ? previousContext(storageKey, resolvedUrl, before) : undefined;
         composed = buildComposedPrompt({
@@ -321,12 +370,14 @@ async function runSessionRequest({
         if (taskRef) updateTask(taskRef.task_id, progress);
       },
       onPhase: (phase) => {
+        markStage(phase);
         if (taskRef) updateTask(taskRef.task_id, { phase });
       },
     });
 
     if (taskRef?.cancelRequested) return { ok: false, error: "CANCELLED" };
     if (!composed) return result;
+    if (result.ok) markStage("finalizing");
     if ((result.ok || (result.error === "TIMEOUT" && isChat(result.conversation_url))) && session_key) {
       if (!isChat(result.conversation_url)) {
         return { ok: false, error: "SESSION_NOT_BOUND", message: "No stable Gemini chat URL after send." };
@@ -347,9 +398,11 @@ async function runSessionRequest({
 
     rememberContext(storageKey, result, composed);
     if (result.ok && preset === "review_structured") {
-      const review = parseReview(result.response);
-      if (review) result.review = review;
-      else result.review_warning = "INVALID_REVIEW_FORMAT";
+      const review = parseReview(result.response, composed.locations);
+      if (review) {
+        result.review = review;
+        if (review.findings.some(f => !f.location_verified)) result.review_warning = "UNVERIFIED_REVIEW_LOCATION";
+      } else result.review_warning = "INVALID_REVIEW_FORMAT";
     }
     return {
       ...result,
@@ -509,8 +562,8 @@ async function handleLaunch({ url, browser: requestedBrowser } = {}) {
   }
 }
 
-function prepareRequest(args) {
-  const scoped = scopeRequest(args);
+async function prepareRequest(args) {
+  const scoped = await scopeRequest(args);
   if (!["full", "smart", "incremental"].includes(args.context_mode ?? "full") ||
       (args.context_mode === "incremental" && (!scoped.storageKey || args.conversation_url)) ||
       (args.context_budget_chars !== undefined && (!Number.isInteger(args.context_budget_chars) ||
@@ -550,7 +603,7 @@ export async function handleTaskStart(args = {}) {
     return { ok: false, error: "INVALID_QUEUE_OPTIONS" };
   }
   const waitSec = Math.min(Math.max(Number(args.wait_seconds ?? 5), 0), 25);
-  args = prepareRequest(args);
+  args = await prepareRequest(args);
   const bound = args.storageKey && !args.new_chat ? getSession(args.storageKey) : null;
   const task = createTask({
     priority: args.priority,
@@ -586,6 +639,7 @@ function trackResult(task, work) {
     .then((res) => {
       // Keep file paths in memory, out of task lists and recovery markers.
       const details = {
+        failure: res.failure,
         review: res.review,
         review_warning: res.review_warning,
         context_packing: res.context_packing,
@@ -641,7 +695,7 @@ function trackResult(task, work) {
       updateTask(task.task_id, {
         status: task.cancelRequested ? "cancelled" : "failed",
         error: task.cancelRequested ? "CANCELLED" : requestError(err, "TASK_EXCEPTION"),
-        message: err?.message || String(err),
+        message: "Could not finalize task. Check the original chat before retrying.",
       });
     });
 }
@@ -684,7 +738,7 @@ export function handleAsk(args = {}, run = runGeminiRequest) {
     resolveHandoff({ ok: true, ...serializeTask(task, { includeResponse: false }) });
     return task;
   };
-  const work = Promise.resolve().then(() => run({ ...prepareRequest(args), taskRef: null, handoff }));
+  const work = prepareRequest(args).then(prepared => run({ ...prepared, taskRef: null, handoff }));
   return Promise.race([work, pending]);
 }
 
@@ -880,13 +934,13 @@ const COMMON_TASK_PROPERTIES = {
     type: "string",
     enum: PRESET_NAMES,
     description:
-      "Built-in collaboration template. review_structured returns validated review.findings alongside the original response, or review_warning on malformed output.",
+      "Built-in collaboration template. review_structured returns findings with location_verified. Check review_warning for unverified locations or malformed replies.",
   },
   context_files: {
     type: "array",
     items: { type: "string" },
     description:
-      "Optional local file paths (or `path:start-end` line ranges) auto-read, secret-redacted, symlink/binary-checked, and packed into Markdown context without burning Antigravity output tokens.",
+      "Optional local file paths (or `path:start-end` line ranges, 1-based inclusive, invalid ranges skipped) auto-read, secret-redacted, symlink/binary-checked, and packed into Markdown context without burning Antigravity output tokens.",
   },
   git_diff: {
     type: "object",
@@ -987,7 +1041,7 @@ const COMMON_TASK_PROPERTIES = {
 };
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.5.0" },
+  { name: "gemini-edge-mcp", version: "3.5.1" },
   { capabilities: { tools: {} } }
 );
 
@@ -1215,9 +1269,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     } else if (name === "gemini_web_list_chats") {
       result = await withSession(null, () => handleListChats(args));
     } else if (name === "gemini_web_read_chat" || name === "gemini_web_new_chat") {
-      const scoped = scopeRequest(args);
+      const scoped = await scopeRequest(args);
       result = await withSession(scoped.storageKey, async () => {
-        checkProject(scoped.project, scoped.session_key);
+        await checkProject(scoped.project, scoped.session_key);
         const local = { ...args, session_key: scoped.storageKey };
         if (name === "gemini_web_read_chat") return handleReadChat(local);
         const opened = await handleNewChat(local);

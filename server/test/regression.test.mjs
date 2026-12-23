@@ -18,7 +18,7 @@ function temporaryRepo(t) {
   return { cwd, git };
 }
 
-test("exclude sensitive diff entries and renamed sources from patch and stat", (t) => {
+test("exclude sensitive diff entries and renamed sources from patch and stat", async (t) => {
   const { cwd, git } = temporaryRepo(t);
   const write = (name, value) => fs.writeFileSync(path.join(cwd, name), value);
   write(".env", "private_marker");
@@ -29,7 +29,7 @@ test("exclude sensitive diff entries and renamed sources from patch and stat", (
   write("ok [1].txt", "public_marker");
   git("add", "-f", "secret.json", "ok [1].txt");
   for (const mode of ["staged", "all"]) {
-    const result = pack.packGitDiff({ cwd, mode });
+    const result = await pack.packGitDiff({ cwd, mode });
     assert.match(result.markdown, /public_marker/);
     assert.doesNotMatch(result.markdown, /private_marker|another_marker|secret\.json|\.env/);
     assert.ok(result.summary.skipped > 0);
@@ -60,7 +60,7 @@ test("corrupt sessions are preserved and write errors surface", async (t) => {
   assert.equal(fs.readFileSync(file, "utf8"), "{}");
 });
 
-test("all-blocked paths fail closed in history and unstaged changes", (t) => {
+test("all-blocked paths fail closed in history and unstaged changes", async (t) => {
   const { cwd, git } = temporaryRepo(t);
   git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "empty");
   fs.writeFileSync(path.join(cwd, ".env"), "initial_marker");
@@ -68,7 +68,7 @@ test("all-blocked paths fail closed in history and unstaged changes", (t) => {
   git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture");
   fs.writeFileSync(path.join(cwd, ".env"), "modified_marker");
   for (const mode of ["unstaged", "commit_range"]) {
-    const result = pack.packGitDiff({ cwd, mode, ref: "HEAD~1..HEAD" });
+    const result = await pack.packGitDiff({ cwd, mode, ref: "HEAD~1..HEAD" });
     assert.equal(result.markdown, "");
     assert.equal(result.summary.skipped, 1);
     assert.match(result.summary.error, /excluded/);

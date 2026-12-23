@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.0"><img src="https://img.shields.io/badge/v3.5.0-111827?style=flat-square&labelColor=090D16" alt="v3.5.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.1"><img src="https://img.shields.io/badge/v3.5.1-111827?style=flat-square&labelColor=090D16" alt="v3.5.1" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/74%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="74 Tests Passing" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.5.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.0)** 新增可选的增量上下文、按 Git 分支隔离的会话和结构化代码审查。原有调用默认仍按指定顺序打包文件。[查看完整更新](./CHANGELOG.md)
+> **[v3.5.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.1)** 新增冷启动失败诊断、审查位置校验和 Windows 升级回滚。任务模式切换超时后会先核对选中状态，插件不会自动重发问题。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -82,6 +82,8 @@ git clone https://github.com/wangjin114/gemini-collab.git
 cd gemini-collab
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
+
+v3.5.1 会在同卷临时目录中按锁文件安装依赖并验证 MCP。升级前请结束运行中的任务。脚本保留 MCP 配置和本地规则，配置损坏时停止。上次安装保存在同级的 `.gemini-collab.upgrade/previous`，其他自定义文件可从中找回。若目录切换中断，请用相同参数重跑。更早的备份会保留在该目录的 `backup-*` 下。备份含私人配置，请妥善保管。
 
 **2. 在专属隔离 Chrome 或 Edge 窗口完成一次性登录**
 
@@ -193,6 +195,8 @@ flowchart TB
 - `incremental` 在智能排序基础上，核对同一会话上一轮的地址、轮次、提问和回答，只为不变的完整片段发送引用。首次请求、服务重启、核对失败或上次片段被截断时，按预算重新打包。每次仍需列出所需文件。内存中最多保留 64 个会话的指纹。用 `full` 强制重发。
 - `project_root` 按工作树、分支和 `session_key`（默认 `default`）隔离会话。分离 HEAD 时按提交区分。回读与重置也要传相同参数。不能同时指定 `conversation_url`。附件和文件必须在项目内，`git_diff.cwd` 必须指向该根目录。排队期间切换分支会触发 `PROJECT_CHANGED`。
 - 在单个任务的 `context_packing` 中核对 `included_files`、`reused_files`、`skipped_files` 和 `context_chars`。审查结果包含 `review.summary` 和 `review.findings`，每条问题有 `severity`、`file`、`line`、`issue` 和 `fix`。格式不合规时保留原文并返回 `review_warning: "INVALID_REVIEW_FORMAT"`，不能据此判定没有问题。
+- 行号从 1 开始，包含首尾。倒序、越界和空片段记入 `skipped_files`。
+- `review.findings[].location_verified` 核对本轮完整发送或复用的文件片段，以及未截断 Git 差异中新文件一侧的行号。行号为 `null` 时只核对文件。无法核对时保留原文并返回 `UNVERIFIED_REVIEW_LOCATION`。位置匹配不能证明问题成立。
 - `custom_template` 接收最多 4,000 个字符的纯文本指令，使用与提示词相同的脱敏规则。仅提供允许发往 Gemini 的内容。
 
 #### 排队与重启
@@ -206,10 +210,13 @@ flowchart TB
 - 同一台机器上的新版服务进程通过会话文件旁的 `.lock` 目录协调写入。等待约 3 秒仍未获得锁时返回 `SESSION_BUSY`。会话已被重新绑定或清除时返回 `SESSION_CHANGED`。若已有回答，这些提示出现在 `session_warning` 中，回答和对话地址仍可读取。标签调度仍限单进程。
 - 网页布局变化时，查看 `gemini_web_doctor` 的 `checks.dom_canary`。它会报告输入框、发送按钮、提问和回答计数，以及是否启用了备用回答选择器。输入框为空时，发送按钮可能隐藏。
 
-**v3.4.1 任务诊断**
+**任务诊断**
 
 - 单个任务返回实际网页模式 `ui_mode` 和 `thinking_level`。按需返回 `context_packing`、`attachments_summary`、`rejected_attachments` 等明细。任务列表不展示这些文件明细。
 - 提交后，`timing` 记录排队、请求准备、浏览器就绪、模式选择、上传、输入、提交和等待回复的耗时。同步结果也有相同字段。`first_text_ms` 从提交完成算到首次轮询发现新正文，尚无正文时为 `null`。该值受轮询间隔影响，无法直接测量服务端首个 token 的生成时间。
+- v3.5.1 的单任务失败结果包含 `failure.stage`、`cause`、`stage_ms` 和 `elapsed_ms`。例如 `ui_mode` 配合 `timeout` 表示切换模式时超时。诊断信息仅使用固定标签和毫秒数，不保存异常原文。
+- 查看 `failure.submission`。值为 `not_attempted` 时尚未尝试发送，可先运行 `gemini_web_doctor`。值为 `uncertain` 或 `action_completed` 时请先回读原会话。点击完成也不能证明网页已接收。
+- `timing.context_pack_ms` 单独记录发送前的项目复核和上下文组装耗时。提取 Git 差异的耗时计入 `prepare_ms`。
 - `generation_ms` 从首次观察到正文算到最终文本开始稳定，`finalize_ms` 是确认稳定的时间。`total_ms` 从进入队列算到本次网页采样，包含上述阶段。
 - 四行及以上的提示词会批量输入并核对（`input_method: "bulk"`）。内容有差异时先清空草稿，再逐行重试（`line_fallback`）。若仍不匹配，返回 `PROMPT_INPUT_MISMATCH` 并停止提交。短提示词沿用 `line`。
 

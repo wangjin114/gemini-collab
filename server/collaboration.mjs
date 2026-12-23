@@ -1,8 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { geminiPath } from "./browser-safety.mjs";
+
+const runFile = promisify(execFile);
 
 export function fingerprint(value) {
   return createHash("sha256").update(value).digest("hex");
@@ -10,18 +13,21 @@ export function fingerprint(value) {
 
 // A branch name alone is ambiguous across clones and worktrees. Detached
 // checkouts use their commit instead. Never pass a branch name as a git option.
-export function projectSession(root, key = "default") {
+export async function projectSession(root, key = "default") {
   try {
     if (!path.isAbsolute(root)) throw new Error();
     const cwd = fs.realpathSync.native(root);
-    const git = (...args) => execFileSync("git", ["-C", cwd, ...args], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: 3000,
-    }).trimEnd();
-    const top = fs.realpathSync.native(git("rev-parse", "--show-toplevel"));
+    const git = async (...args) => (await runFile("git", ["-C", cwd, ...args], {
+      encoding: "utf8", windowsHide: true, timeout: 3000,
+    })).stdout.trimEnd();
+    const top = fs.realpathSync.native(await git("rev-parse", "--show-toplevel"));
     if (path.relative(top, cwd)) throw new Error();
     let ref;
-    try { ref = git("symbolic-ref", "--quiet", "HEAD"); }
-    catch { ref = git("rev-parse", "--verify", "HEAD"); }
+    try { ref = await git("symbolic-ref", "--quiet", "HEAD"); }
+    catch (err) {
+      if (err.code !== 1) throw err;
+      ref = await git("rev-parse", "--verify", "HEAD");
+    }
     if (!ref) throw new Error();
     const identity = process.platform === "win32" ? top.toLowerCase() : top;
     const id = fingerprint(JSON.stringify([identity, ref, key]));
@@ -31,19 +37,38 @@ export function projectSession(root, key = "default") {
   }
 }
 
-export function checkProject(project, key) {
-  if (project && projectSession(project.root, key).key !== project.key) throw new Error("PROJECT_CHANGED");
+export async function checkProject(project, key) {
+  if (project && (await projectSession(project.root, key)).key !== project.key) throw new Error("PROJECT_CHANGED");
 }
 
-export function scopeRequest(args) {
+// Finish resolving a project's requests in FIFO order before tab admission.
+// An unrelated worktree and non-project calls never wait on this chain.
+const resolving = new Map();
+export async function scopeRequest(args) {
   if (args.project_root === undefined) {
     if (/^project:[a-f0-9]{64}$/.test(args.session_key)) throw new Error("RESERVED_SESSION_KEY");
     return { ...args, project: null, storageKey: args.session_key };
   }
   if (args.conversation_url) throw new Error("PROJECT_URL_CONFLICT");
   const key = args.session_key || "default";
-  const project = projectSession(args.project_root, key);
-  return { ...args, project, storageKey: project.key, session_key: key };
+  let root;
+  try {
+    if (!path.isAbsolute(args.project_root)) throw new Error();
+    root = fs.realpathSync.native(args.project_root);
+  } catch {
+    throw new Error("INVALID_PROJECT_ROOT");
+  }
+  const identity = process.platform === "win32" ? root.toLowerCase() : root;
+  const prior = resolving.get(identity) ?? Promise.resolve();
+  const pending = prior.then(() => projectSession(root, key));
+  const done = pending.catch(() => {});
+  resolving.set(identity, done);
+  try {
+    const project = await pending;
+    return { ...args, project, storageKey: project.key, session_key: key };
+  } finally {
+    if (resolving.get(identity) === done) resolving.delete(identity);
+  }
 }
 
 // Only the most recent successful exchange can establish a baseline. Never

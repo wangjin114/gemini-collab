@@ -37,8 +37,29 @@ function fixture(t, { initial = home, answerAt = 5, route, user = prompt, clockS
     isCancelled: () => state.samples > answerAt + 10,
     ...extra,
   });
-  return { run, state, page };
+  return { run, state, page, advance: ms => { now += ms; } };
 }
+
+test("a cold snapshot failure records the exact stage before any submission", async t => {
+  const f = fixture(t, { initial: home + "/abc" });
+  const stages = [];
+  f.page.evaluate = async () => { throw new Error("Execution context was destroyed"); };
+  await assert.rejects(f.run({ onStage: s => stages.push(s) }), /context was destroyed/);
+  assert.deepEqual(stages, ["ui_mode", "model_selection", "turn_snapshot"]);
+  assert.equal(f.state.sends, 0);
+});
+
+test("async prompt preparation is measured separately from model selection", async t => {
+  const f = fixture(t, { initial: home + "/abc", clockStep: 600 });
+  const result = await f.run({ preparePrompt: async () => {
+    await Promise.resolve();
+    f.advance(325);
+    return prompt;
+  } });
+  assert.equal(result.timing.context_pack_ms, 325);
+  assert.equal(result.timing.model_switch_ms, 0);
+  assert.equal(result.timing.total_ms, 5725);
+});
 
 test("timing separates first visible text, generation and final stability", async t => {
   const { run, state } = fixture(t, { initial: home + "/abc", clockStep: 600 });
@@ -348,6 +369,43 @@ test("default low thinking can be confirmed from the parent menu", async () => {
   const result = await switchModelAndThinking(page, "neon", "low");
   assert.equal(result.applied_thinking, "low");
   assert.equal(open, false);
+});
+
+test("cold task tabs recheck selection after click timeout and stop on navigation or cancellation", async () => {
+  let url = home, selected = false, clicks = 0, cancelled = false;
+  let effect = () => {};
+  const tab = {
+    first() { return this; },
+    filter() { return this; },
+    async count() { return 0; },
+    async isVisible() { return true; },
+    async getAttribute() { return String(selected); },
+    async click() {
+      clicks++;
+      effect();
+      if (!selected || clicks === 1) throw Object.assign(new Error("click timed out"), { name: "TimeoutError" });
+    },
+  };
+  const page = { url: () => url, locator: () => tab };
+  effect = () => { selected = clicks === 2; };
+  assert.equal((await selectGeminiUiMode(page)).applied_ui_mode, "task");
+  assert.equal(clicks, 2);
+  clicks = 0;
+  selected = false;
+  effect = () => { selected = true; };
+  assert.equal((await selectGeminiUiMode(page)).applied_ui_mode, "task");
+  assert.equal(clicks, 1);
+  selected = false;
+  effect = () => { url = home + "/other"; };
+  await assert.rejects(selectGeminiUiMode(page), /CONVERSATION_MISMATCH/);
+  assert.equal(clicks, 2);
+  url = home;
+  effect = () => { cancelled = true; };
+  await assert.rejects(selectGeminiUiMode(page, "task", () => cancelled), /CANCELLED/);
+  assert.equal(clicks, 3);
+  effect = () => {};
+  await assert.rejects(selectGeminiUiMode(page), { name: "TimeoutError" });
+  assert.equal(clicks, 6);
 });
 
 test("selectGeminiUiMode clicks 任务 tab by default and switchModelAndThinking skips thinking submenu in task UI", async () => {

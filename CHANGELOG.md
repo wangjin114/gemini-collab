@@ -2,6 +2,17 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.5.1] - 2026-12-22
+
+- Report the failure stage, cause, elapsed time and submission state for individual requests.
+- Recheck task mode after a cold-start selection timeout. Stop on cancellation or conversation changes. Never replay a send.
+
+- Skip invalid and empty line slices before creating incremental fingerprints.
+- Check structured findings against submitted ranges and diff hunks. Keep unverified findings with a warning.
+- Run bounded Git commands asynchronously, preserve project request order and report context_pack_ms separately.
+- Stage and verify Windows upgrades with pinned dependencies, configuration preservation, an exclusive lock and recovery on restart.
+- Add Windows CI for MCP regression tests, clean installation, upgrade failures and rollback.
+
 ## [3.5.0] - 2026-12-22
 
 - Opt into `smart` ordering or `incremental` reuse of explicitly supplied context files. The file budget includes Markdown framing. Truncated files never establish a reusable baseline.

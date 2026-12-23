@@ -20,6 +20,70 @@ function fixture(t) {
   return { root, write, git };
 }
 
+test("invalid ranges and empty files cannot establish incremental baselines", t => {
+  const { write } = fixture(t);
+  const file = write("tiny.js", "a\r\nb\r\n");
+  const invalid = ["0-2", "2-1", "3-3", "2-9", "9007199254740992-9007199254740993"];
+  const specs = [...invalid.map(range => file + ":" + range), write("empty.js", "")];
+  for (const contextMode of ["full", "smart", "incremental"]) {
+    const res = pack.packContextFiles(specs, 1000, { contextMode });
+    assert.equal(res.skippedFiles.length, specs.length);
+    assert.equal(res.packedMarkdown, "");
+    assert.equal(res.fingerprints.size, 0);
+    assert.equal(pack.packContextFiles([file + ":2-2"]).includedFiles.length, 1);
+  }
+});
+
+test("review locations are checked against sent ranges without opening model-supplied paths", t => {
+  const { root, write } = fixture(t);
+  write("tiny.js", "a\nb\nc\n");
+  const options = { projectRoot: root, contextMode: "incremental" };
+  const first = pack.packContextFiles(["tiny.js:2-3"], 1000, options);
+  const next = pack.packContextFiles(["tiny.js:2-3"], 1000, { ...options, previous: first.fingerprints });
+  const findings = [["tiny.js", 2], ["tiny.js", 1], ["tiny.js", 4], ["../tiny.js", 3],
+    ["missing.js", null], ["tiny.js", null]].map(([file, line]) =>
+    ({ file, line, severity: "high", issue: "check", fix: "fix" }));
+  for (const snapshot of [first, next]) {
+    const review = pack.parseReview(JSON.stringify({ summary: "test", findings }), snapshot.locations);
+    assert.deepEqual(review.findings.map(f => f.location_verified), [true, false, false, false, false, true]);
+  }
+});
+
+test("Git project resolution and diff yield to the event loop", async t => {
+  const { root, git } = fixture(t);
+  git("init", "-q");
+  for (const run of [() => scopeRequest({ project_root: root }), () => pack.packGitDiff({ cwd: root })]) {
+    let ticked = false;
+    setImmediate(() => { ticked = true; });
+    await run();
+    assert.ok(ticked);
+  }
+});
+
+test("a diff-only review verifies just the new-side lines of supplied hunks", async t => {
+  const { root, git, write } = fixture(t);
+  git("init", "-q");
+  write("task list.js", "one\ntwo\n");
+  git("add", "task list.js");
+  const opts = { cwd: root, mode: "staged" };
+  const diffPacked = await pack.packGitDiff(opts, root);
+  const res = pack.buildComposedPrompt({ prompt: "review", diffPacked });
+  assert.deepEqual(res.locations, [{ file: "task list.js", start: 1, end: 2 }]);
+  write("task list.js", "x".repeat(4000));
+  git("add", "task list.js");
+  const partial = await pack.packGitDiff({ ...opts, max_chars: 2000 }, root);
+  assert.deepEqual(partial.locations, []);
+});
+
+test("concurrent project scope lookups resolve in submission order", async t => {
+  const { root, git } = fixture(t);
+  git("init", "-q");
+  const order = [];
+  await Promise.all(Array.from({ length: 6 }, (_, i) =>
+    scopeRequest({ project_root: root }).then(() => order.push(i))));
+  assert.deepEqual(order, [0, 1, 2, 3, 4, 5]);
+});
+
 test("smart file budget favors a named source, deduplicates it, and counts framing", t => {
   const { write } = fixture(t);
   const other = write("other.js", "x".repeat(4096));
@@ -32,7 +96,7 @@ test("smart file budget favors a named source, deduplicates it, and counts frami
   assert.ok(res.includedFiles.at(-1).truncated);
 });
 
-test("smart selection favors files already in the explicit diff and never walks the directory", t => {
+test("smart selection favors files already in the explicit diff and never walks the directory", async t => {
   const { write, git, root } = fixture(t);
   git("init", "-q");
   const other = write("large.js", "x".repeat(4000));
@@ -40,7 +104,7 @@ test("smart selection favors files already in the explicit diff and never walks 
   write("neighbor.txt", "unrequested data");
   git("add", "edit.js");
   const res = pack.buildComposedPrompt({ prompt: "check changes", contextFiles: [other, edited],
-    gitDiff: { cwd: root, mode: "staged" }, contextMode: "smart", budget: 1000 });
+    diffPacked: await pack.packGitDiff({ cwd: root, mode: "staged" }), contextMode: "smart", budget: 1000 });
   assert.equal(res.includedFiles[0].path, edited);
   assert.doesNotMatch(res.finalPrompt, /unrequested data/);
 });
@@ -89,30 +153,30 @@ test("structured review accepts fenced JSON and rejects missing fixes", () => {
   assert.equal(pack.parseReview("not JSON"), null);
 });
 
-test("project keys isolate repositories, branches and task names and detect a queued checkout change", t => {
+test("project keys isolate repositories, branches and task names and detect a queued checkout change", async t => {
   const a = fixture(t), b = fixture(t);
   const args = { project_root: a.root, session_key: "review" };
-  assert.throws(() => scopeRequest(args), /INVALID_PROJECT_ROOT/);
+  await assert.rejects(scopeRequest(args), /INVALID_PROJECT_ROOT/);
   for (const f of [a, b]) f.git("init", "-q", "-b", "main");
-  const current = scopeRequest(args);
-  assert.equal(scopeRequest(args).storageKey, current.storageKey);
-  assert.notEqual(scopeRequest({ ...args, project_root: b.root }).storageKey, current.storageKey);
-  assert.notEqual(scopeRequest({ ...args, session_key: "test" }).storageKey, current.storageKey);
-  assert.equal(scopeRequest({ project_root: a.root }).session_key, "default");
-  assert.equal(scopeRequest({ session_key: "review" }).storageKey, "review");
-  assert.throws(() => scopeRequest({ session_key: current.storageKey }), /RESERVED_SESSION_KEY/);
-  assert.throws(() => scopeRequest({ ...args, conversation_url: "https://gemini.google.com/app/a" }), /PROJECT_URL_CONFLICT/);
+  const current = await scopeRequest(args);
+  assert.equal((await scopeRequest(args)).storageKey, current.storageKey);
+  assert.notEqual((await scopeRequest({ ...args, project_root: b.root })).storageKey, current.storageKey);
+  assert.notEqual((await scopeRequest({ ...args, session_key: "test" })).storageKey, current.storageKey);
+  assert.equal((await scopeRequest({ project_root: a.root })).session_key, "default");
+  assert.equal((await scopeRequest({ session_key: "review" })).storageKey, "review");
+  await assert.rejects(scopeRequest({ session_key: current.storageKey }), /RESERVED_SESSION_KEY/);
+  await assert.rejects(scopeRequest({ ...args, conversation_url: "https://gemini.google.com/app/a" }), /PROJECT_URL_CONFLICT/);
   a.git("symbolic-ref", "HEAD", "refs/heads/other");
-  assert.notEqual(scopeRequest(args).storageKey, current.storageKey);
-  assert.throws(() => checkProject(current.project, args.session_key), /PROJECT_CHANGED/);
+  assert.notEqual((await scopeRequest(args)).storageKey, current.storageKey);
+  await assert.rejects(checkProject(current.project, args.session_key), /PROJECT_CHANGED/);
 });
 
-test("project packing blocks directory junction escapes and unrelated git diffs", t => {
+test("project packing blocks directory junction escapes and unrelated git diffs", async t => {
   const a = fixture(t), b = fixture(t);
   b.write("private.js", "do not include");
   fs.symlinkSync(b.root, path.join(a.root, "linked"), "junction");
   const res = pack.buildComposedPrompt({ prompt: "review", projectRoot: a.root,
-    contextFiles: ["linked/private.js"], gitDiff: { cwd: b.root } });
+    contextFiles: ["linked/private.js"], diffPacked: await pack.packGitDiff({ cwd: b.root }, a.root) });
   assert.equal(res.skippedFiles.length, 1);
   assert.match(res.gitDiffSummary.error, /project_root/);
   assert.doesNotMatch(res.finalPrompt, /do not include/);

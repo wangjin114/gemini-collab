@@ -1,7 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
 import { fingerprint } from "./collaboration.mjs";
+
+const runFile = promisify(execFile);
 
 const BLOCKED_BASENAME_PATTERNS = [
   /^\.env(\..+)?$/i,
@@ -226,8 +229,8 @@ function parseFileSpec(spec) {
   if (match) {
     return {
       filePath: match[1],
-      startLine: Math.max(1, Number(match[2])),
-      endLine: Math.max(1, Number(match[3])),
+      startLine: Number(match[2]),
+      endLine: Number(match[3]),
     };
   }
   return { filePath: String(spec), startLine: null, endLine: null };
@@ -240,6 +243,7 @@ export function packContextFiles(specs = [], maxTotalChars = 48000, {
   const skippedFiles = [];
   const reusedFiles = [];
   const fingerprints = new Set();
+  const locations = [];
   const seen = new Set();
   const header = "--- Local Workspace Context (auto-packed & redacted) ---\n\n";
   const sections = [];
@@ -283,18 +287,29 @@ export function packContextFiles(specs = [], maxTotalChars = 48000, {
     }
 
     let content = fs.readFileSync(check.resolved, "utf8");
+    const lines = content.split(/\r?\n/);
+    const lineCount = lines.length - Number(lines.at(-1) === "");
+    if (!lineCount || (startLine !== null && (!Number.isSafeInteger(startLine) ||
+        !Number.isSafeInteger(endLine) || startLine < 1 || endLine < startLine || endLine > lineCount))) {
+      skippedFiles.push({ spec: rawSpec, reason: lineCount ? "Invalid line range" : "Empty file" });
+      continue;
+    }
     let rangeLabel = "";
     if (startLine !== null && endLine !== null) {
-      const lines = content.split(/\r?\n/);
       const slice = lines.slice(startLine - 1, endLine);
       content = slice.join("\n");
-      rangeLabel = ` (lines ${startLine}-${Math.min(endLine, lines.length)})`;
+      if (!content.trim()) {
+        skippedFiles.push({ spec: rawSpec, reason: "Empty line range" });
+        continue;
+      }
+      rangeLabel = ` (lines ${startLine}-${endLine})`;
     }
 
     const redacted = redactSecrets(content);
     totalRedactions += redacted.redaction_count;
 
     const label = projectRoot ? path.relative(projectRoot, check.resolved).split(path.sep).join("/") : check.resolved;
+    const location = { file: label.replaceAll("\\", "/"), start: startLine ?? 1, end: endLine ?? lineCount };
     const prefix = `### File: ${path.basename(check.resolved)}${rangeLabel}\nPath: ${label}\n\`\`\`${guessLang(check.resolved)}\n`;
     const suffix = "\n```";
     const id = contextMode === "incremental" ? fingerprint(identity + "\n" + redacted.text) : null;
@@ -303,6 +318,7 @@ export function packContextFiles(specs = [], maxTotalChars = 48000, {
     const available = maxTotalChars - totalChars - gap;
     const reference = `Unchanged from earlier context: ${label}${rangeLabel}`;
     if (reuse && reference.length <= available) {
+      locations.push(location);
       sections.push(reference);
       totalChars += gap + reference.length;
       fingerprints.add(id);
@@ -327,6 +343,7 @@ export function packContextFiles(specs = [], maxTotalChars = 48000, {
     }
 
     if (id && !truncated) fingerprints.add(id);
+    if (!truncated) locations.push(location);
     const block = prefix + body + suffix;
     sections.push(block);
     totalChars += gap + block.length;
@@ -341,6 +358,7 @@ export function packContextFiles(specs = [], maxTotalChars = 48000, {
 
   return {
     packedMarkdown: sections.length ? header + sections.join("\n\n") : "",
+    locations,
     fingerprints,
     reusedFiles,
     includedFiles,
@@ -349,7 +367,32 @@ export function packContextFiles(specs = [], maxTotalChars = 48000, {
   };
 }
 
-export function packGitDiff(gitDiffOpts, projectRoot) {
+// Only trust paths admitted by the name-status pass and new-side hunk ranges.
+// Quoted or otherwise unfamiliar diff headers remain unverified.
+function diffLocations(diff, allowed) {
+  const locations = [];
+  const paths = new Set(allowed);
+  let file;
+  let header = false;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      header = true;
+      file = undefined;
+    } else if (header && line.startsWith("+++ ")) {
+      header = false;
+      const name = line.slice(4).match(/^b\/([^\t]+)\t?$/)?.[1];
+      if (paths.has(name)) file = name;
+    } else if (file && line.startsWith("@@ ")) {
+      const range = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
+      if (!range) continue;
+      const start = Number(range[1]), count = Number(range[2] ?? 1);
+      if (count) locations.push({ file, start, end: start + count - 1 });
+    }
+  }
+  return locations;
+}
+
+export async function packGitDiff(gitDiffOpts, projectRoot) {
   if (!gitDiffOpts || typeof gitDiffOpts !== "object") {
     return { markdown: "", summary: null, redactions: 0 };
   }
@@ -401,23 +444,23 @@ export function packGitDiff(gitDiffOpts, projectRoot) {
     diffArgs = ["diff", "--no-color"];
   }
 
-  const runGit = (args) =>
-    execFileSync("git", args, {
+  const runGit = async (args) =>
+    (await runFile("git", args, {
       cwd,
       encoding: "utf8",
       maxBuffer: 4 * 1024 * 1024,
       timeout: 10000,
       windowsHide: true,
-    });
+    })).stdout;
 
   try {
-    const root = runGit(["rev-parse", "--show-toplevel"]).trimEnd();
+    const root = (await runGit(["rev-parse", "--show-toplevel"])).trimEnd();
     if (projectRoot && path.relative(projectRoot, fs.realpathSync.native(root))) throw new Error("PROJECT_CHANGED");
     const base = ["--literal-pathspecs", ...diffArgs, "--no-ext-diff", "--no-textconv",
       "--no-relative", "--ignore-submodules=all"];
     // NUL boundaries preserve whitespace and newlines. Treat both sides of a
     // rename as one decision, including historical files absent on disk.
-    const fields = runGit([...base, "--find-renames", "--name-status", "-z", "--"]).split("\0");
+    const fields = (await runGit([...base, "--find-renames", "--name-status", "-z", "--"])).split("\0");
     const allowed = [];
     let skipped = 0;
     for (let i = 0; i < fields.length - 1;) {
@@ -446,9 +489,9 @@ export function packGitDiff(gitDiffOpts, projectRoot) {
     const render = (...options) => allowed.length
       ? runGit(["-C", root, ...base, "--no-renames", ...options, "--", ...allowed])
       : "";
-    const stat = redactSecrets(render("--stat").trim());
+    const stat = redactSecrets((await render("--stat")).trim());
     const statText = stat.text;
-    const rawDiff = render();
+    const rawDiff = await render();
     if (!rawDiff.trim()) {
       return {
         markdown: `--- Git Diff (${mode}, ${displayRoot}) ---\n(No changes found for mode '${mode}')`,
@@ -476,6 +519,7 @@ export function packGitDiff(gitDiffOpts, projectRoot) {
 
     return {
       markdown,
+      locations: truncated ? [] : diffLocations(body, allowed),
       changed: new Set(allowed.map(name => path.resolve(root, name))),
       summary: {
         cwd,
@@ -519,7 +563,7 @@ export function validateAttachments(attachmentPaths = [], projectRoot) {
   return { valid, rejected };
 }
 
-export function parseReview(response) {
+export function parseReview(response, locations) {
   const raw = String(response || "").trim();
   const fenced = raw.match(/^(```|~~~)(?:json)?\s*\n([\s\S]*?)\n\1$/i);
   try {
@@ -531,15 +575,22 @@ export function parseReview(response) {
       if (!["critical", "high", "medium", "low"].includes(severity) ||
           ![file, issue, fix].every(nonempty) ||
           !(line === null || (Number.isSafeInteger(line) && line > 0))) return null;
-      findings.push({ severity, file, line, issue, fix });
+      const finding = { severity, file, line, issue, fix };
+      // Match the local snapshot only. Never open a path supplied by the model.
+      if (locations) {
+        const name = file.replaceAll("\\", "/").replace(/^\.\//, "");
+        finding.location_verified = locations.some(loc => loc.file === name &&
+          (line === null || (line >= loc.start && line <= loc.end)));
+      }
+      findings.push(finding);
     }
     return { summary: doc.summary, findings };
   } catch { return null; }
 }
 
 export function buildComposedPrompt({
-  prompt, preset, contextFiles, gitDiff, projectRoot, customTemplate,
-  contextMode = "full", budget = 48000, previous, diffPacked = packGitDiff(gitDiff, projectRoot),
+  prompt, preset, contextFiles, projectRoot, customTemplate,
+  contextMode = "full", budget = 48000, previous, diffPacked = { redactions: 0 },
 }) {
   const promptRedacted = redactSecrets(prompt);
   const template = redactSecrets(customTemplate);
@@ -566,6 +617,7 @@ export function buildComposedPrompt({
   return {
     finalPrompt: parts.join("\n\n"),
     fingerprints: packed.fingerprints,
+    locations: packed.locations.concat(diffPacked.locations ?? []),
     reusedFiles: packed.reusedFiles,
     contextChars: packed.packedMarkdown.length,
     includedFiles: packed.includedFiles,

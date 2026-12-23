@@ -17,7 +17,9 @@ For a project-specific chat, pass the absolute Git worktree root in `project_roo
 
 Use `context_mode: "smart"` to prioritize named or changed files from `context_files`. For follow-ups use `"incremental"` on every turn of the same task. Check `context_packing.included_files`, `reused_files` and `skipped_files` before relying on a review. Force `"full"` if earlier context is uncertain. `custom_template` takes inline instructions.
 
-Use `preset: "review_structured"` for `review.summary` and `review.findings`. On `review_warning` inspect the original response. Never interpret a format error as a clean review.
+On task failure, inspect `failure.stage` and `failure.submission`. If the send was attempted or its status is unclear, read the original chat before considering a retry.
+
+Use `preset: "review_structured"` for `review.summary` and `review.findings`. Check `location_verified` for each finding. On `UNVERIFIED_REVIEW_LOCATION`, confirm the path and line against the supplied code before acting. On any `review_warning` inspect the original response. Never interpret a format error as a clean review.
 
 ## Full Toolset (11 Tools on `gemini-collab_edge`)
 

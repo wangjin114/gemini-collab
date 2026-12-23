@@ -892,12 +892,17 @@ export async function runDoctorDiagnostics() {
   return report;
 }
 
-export async function selectGeminiUiMode(page, requestedUiMode = DEFAULT_UI_MODE) {
+export async function selectGeminiUiMode(page, requestedUiMode = DEFAULT_UI_MODE, isCancelled = () => false) {
   const modeKey =
     String(requestedUiMode || DEFAULT_UI_MODE).trim().toLowerCase() === "chat"
       ? "chat"
       : "task";
-  requireGemini(page.url());
+  const initial = page.url();
+  const check = () => {
+    if (isCancelled()) throw new Error("CANCELLED");
+    requireGemini(page.url(), initial);
+  };
+  check();
 
   const remyPill = page
     .locator('[data-testid="remy-plan-pill"], [data-test-id="remy-plan-pill"]')
@@ -920,18 +925,26 @@ export async function selectGeminiUiMode(page, requestedUiMode = DEFAULT_UI_MODE
     return { applied_ui_mode: isChat(page.url()) ? modeKey : null };
   }
 
-  for (let attempt = 0; attempt < 3; attempt++) {
-    requireGemini(page.url());
-    const selected = await targetTab.getAttribute("aria-selected").catch(() => null);
-    if (selected === "true") {
-      return { applied_ui_mode: modeKey };
+  // A cold tab can be replaced while a click is pending. Re-read its state
+  // before another click, including when the previous click timed out.
+  let timeout;
+  for (let attempt = 0; attempt <= 3; attempt++) {
+    check();
+    try {
+      const selected = await targetTab.getAttribute("aria-selected", { timeout: 800 });
+      check();
+      if (selected === "true") return { applied_ui_mode: modeKey };
+      if (attempt === 3) break;
+      await targetTab.click({ timeout: 2500 });
+      timeout = undefined;
+    } catch (err) {
+      check();
+      if (err.name !== "TimeoutError" || attempt === 3) throw err;
+      timeout = err;
     }
-    await targetTab.click({ timeout: 2500 });
     await sleep(250);
   }
-  if ((await targetTab.getAttribute("aria-selected").catch(() => null)) === "true") {
-    return { applied_ui_mode: modeKey };
-  }
+  if (timeout) throw timeout;
   throw new Error("UI_MODE_SELECTION_UNCONFIRMED");
 }
 
@@ -1455,6 +1468,7 @@ export async function executePromptOnPage({
   stallSeconds = 75,
   timeoutSeconds = 1800,
   isCancelled = () => false,
+  onStage = () => {},
   onPhase = () => {},
   onProgress = () => {},
   sleepFn = sleep,
@@ -1495,8 +1509,10 @@ export async function executePromptOnPage({
 
   try {
     check();
-    const uiModeInfo = await selectGeminiUiMode(page, uiMode);
+    onStage("ui_mode");
+    const uiModeInfo = await selectGeminiUiMode(page, uiMode, isCancelled);
     check();
+    onStage("model_selection");
     let modelInfo;
     try {
       modelInfo = await switchModelAndThinking(page, model, thinkingLevel, {
@@ -1511,15 +1527,18 @@ export async function executePromptOnPage({
       fallbackUsed = true;
     }
     check();
+    onStage("turn_snapshot");
     const before = await extractTurns(page, { maxTurns: 1 });
     check();
+    const modelReady = Date.now();
     if (preparePrompt) {
-      prompt = preparePrompt(before);
+      onStage("context_pack");
+      prompt = await preparePrompt(before);
       check();
     }
     abandonedDrafts.add(page);
 
-    const modelReady = Date.now();
+    const contextReady = Date.now();
     if (attachments.length > 0) {
       onPhase("uploading");
       await attachFilesToPage(page, attachments, check);
@@ -1558,7 +1577,8 @@ export async function executePromptOnPage({
       prepare_ms: browserStarted - admittedAt,
       browser_ready_ms: startedAt - browserStarted,
       model_switch_ms: modelReady - startedAt,
-      upload_ms: inputStarted - modelReady,
+      context_pack_ms: contextReady - modelReady,
+      upload_ms: inputStarted - contextReady,
       input_ms: submitStarted - inputStarted,
       submit_ms: submitted - submitStarted,
     };

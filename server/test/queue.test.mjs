@@ -55,6 +55,45 @@ test("a synchronous deadline hands off the original turn without running another
   assert.equal(sends, 1);
 });
 
+test("cold-start failures survive polling without disclosing diagnostic data in lists", async () => {
+  const opts = { prompt: "offline", auto_launch: false, wait_seconds: 3 };
+  const task = await api.handleTaskStart(opts);
+  assert.equal(task.error, "EDGE_NOT_RUNNING");
+  assert.equal(task.phase, "failed");
+  assert.equal(task.failure?.stage, "browser_probe");
+  assert.equal(task.failure.submission, "not_attempted");
+  assert.ok(task.failure.stage_ms >= 0 && task.failure.elapsed_ms >= task.failure.stage_ms);
+  const polled = await api.handleTaskStatus({ task_id: task.task_id });
+  assert.deepEqual(polled.failure, task.failure);
+  assert.equal(store.listTaskSummaries().find(t => t.task_id === task.task_id).failure, undefined);
+  const sync = await api.handleAsk({ ...opts, mode: "sync" });
+  assert.equal(sync.failure.stage, task.failure.stage);
+});
+
+test("diagnostics isolate timeouts, uncertain sends and lost connections without replay", async () => {
+  for (const [stage, submission, cause] of [
+    ["model_selection", "not_attempted", "timeout"],
+    ["submitting", "uncertain", "timeout"],
+    ["waiting", "action_completed", "disconnected"],
+    ["reconnecting", "action_completed", "disconnected"],
+  ]) {
+    let runs = 0;
+    const result = await api.runGeminiRequest({ prompt: "offline" }, async ({ markStage }) => {
+      runs++;
+      if (submission === "action_completed") markStage("waiting");
+      markStage(stage);
+      const message = cause === "timeout" ? "locator.click: Timeout 2500ms exceeded" : "Connection closed";
+      throw new Error(message + " at https://example.invalid/private?token=DO_NOT_COPY");
+    });
+    assert.equal(runs, 1);
+    assert.equal(result.error, "TASK_EXCEPTION");
+    assert.equal(result.failure.stage, stage);
+    assert.equal(result.failure.submission, submission);
+    assert.equal(result.failure.cause, cause);
+    assert.doesNotMatch(JSON.stringify(result), /private|DO_NOT_COPY|example\.invalid/);
+  }
+});
+
 test("async attachment rejection gives the caller the reason without contacting Gemini", async () => {
   const result = await api.handleTaskStart({ prompt: "offline", attachments: [path.join(dir, ".env")] });
   assert.equal(result.error, "ATTACHMENTS_REJECTED");
