@@ -35,7 +35,8 @@ test("Windows install, upgrade, preserved configuration and rollback", { skip: p
   const version = json(path.join(root, "plugin.json")).version;
   assert.equal(json(manifest).version, version);
   const cfg = json(config);
-  assert.equal(cfg.mcpServers.edge.args[0], path.join(target, "server", "index.mjs"));
+  assert.equal(fs.realpathSync.native(cfg.mcpServers.edge.args[0]),
+    fs.realpathSync.native(path.join(target, "server", "index.mjs")));
   cfg.mcpServers.extra = { args: ["one"], nested: { a: { b: { c: { d: [1] } } } } };
   cfg.mcpServers.edge.env.EXTRA = "自定义";
   cfg.mcpServers.edge.disabled = true;

@@ -397,9 +397,6 @@ export async function packGitDiff(gitDiffOpts, projectRoot) {
     return { markdown: "", summary: null, redactions: 0 };
   }
   const cwd = path.resolve(String(gitDiffOpts.cwd || ""));
-  if (projectRoot && path.relative(projectRoot, cwd)) {
-    return { markdown: "", summary: { error: "git_diff.cwd must match project_root" }, redactions: 0 };
-  }
   const displayRoot = projectRoot ? "." : cwd;
   if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
     return {
@@ -408,7 +405,13 @@ export async function packGitDiff(gitDiffOpts, projectRoot) {
       redactions: 0,
     };
   }
-  if (BLOCKED_DIR_SEGMENT_RX.test(cwd) || BLOCKED_DIR_SEGMENT_RX.test(fs.realpathSync(cwd))) {
+  // Git may expand an 8.3 Windows path (e.g. the runner's TEMP). Compare
+  // canonical roots, but keep both spellings for supplied context file names.
+  const canonicalCwd = fs.realpathSync.native(cwd);
+  if (projectRoot && path.relative(fs.realpathSync.native(projectRoot), canonicalCwd)) {
+    return { markdown: "", summary: { error: "git_diff.cwd must match project_root" }, redactions: 0 };
+  }
+  if (BLOCKED_DIR_SEGMENT_RX.test(cwd) || BLOCKED_DIR_SEGMENT_RX.test(canonicalCwd)) {
     return {
       markdown: "",
       summary: { error: `Blocked sensitive directory for git_diff: ${cwd}` },
@@ -454,8 +457,8 @@ export async function packGitDiff(gitDiffOpts, projectRoot) {
     })).stdout;
 
   try {
-    const root = (await runGit(["rev-parse", "--show-toplevel"])).trimEnd();
-    if (projectRoot && path.relative(projectRoot, fs.realpathSync.native(root))) throw new Error("PROJECT_CHANGED");
+    const root = fs.realpathSync.native((await runGit(["rev-parse", "--show-toplevel"])).trimEnd());
+    if (projectRoot && path.relative(canonicalCwd, root)) throw new Error("PROJECT_CHANGED");
     const base = ["--literal-pathspecs", ...diffArgs, "--no-ext-diff", "--no-textconv",
       "--no-relative", "--ignore-submodules=all"];
     // NUL boundaries preserve whitespace and newlines. Treat both sides of a
@@ -517,10 +520,14 @@ export async function packGitDiff(gitDiffOpts, projectRoot) {
       .filter(Boolean)
       .join("\n\n");
 
+    const changed = new Set(allowed.map(name => path.resolve(root, name)));
+    if (cwd !== canonicalCwd && !path.relative(root, canonicalCwd)) {
+      for (const name of allowed) changed.add(path.resolve(cwd, name));
+    }
     return {
       markdown,
       locations: truncated ? [] : diffLocations(body, allowed),
-      changed: new Set(allowed.map(name => path.resolve(root, name))),
+      changed,
       summary: {
         cwd,
         mode,

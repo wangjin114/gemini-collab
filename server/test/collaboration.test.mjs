@@ -75,6 +75,20 @@ test("a diff-only review verifies just the new-side lines of supplied hunks", as
   assert.deepEqual(partial.locations, []);
 });
 
+test("Git root aliases preserve change ranking and still reject a different checkout", async t => {
+  const repo = fixture(t), other = fixture(t);
+  repo.git("init", "-q");
+  repo.write("edit.js", "changed");
+  repo.git("add", "edit.js");
+  const alias = path.join(other.root, "alias");
+  fs.symlinkSync(repo.root, alias, "junction");
+  const options = { cwd: alias, mode: "staged" };
+  const diff = await pack.packGitDiff(options, repo.root);
+  assert.ok(diff.changed.has(path.join(alias, "edit.js")));
+  assert.ok(diff.changed.has(path.join(fs.realpathSync.native(repo.root), "edit.js")));
+  assert.match((await pack.packGitDiff(options, other.root)).summary.error, /project_root/);
+});
+
 test("concurrent project scope lookups resolve in submission order", async t => {
   const { root, git } = fixture(t);
   git("init", "-q");

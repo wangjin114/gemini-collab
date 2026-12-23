@@ -6,7 +6,7 @@ All notable changes to **Gemini Collab** are documented in this file.
 
 - Report the failure stage, cause, elapsed time and submission state for individual requests.
 - Recheck task mode after a cold-start selection timeout. Stop on cancellation or conversation changes. Never replay a send.
-
+- Resolve Windows short paths when checking Git roots and ranking changed files.
 - Skip invalid and empty line slices before creating incremental fingerprints.
 - Check structured findings against submitted ranges and diff hunks. Keep unverified findings with a warning.
 - Run bounded Git commands asynchronously, preserve project request order and report context_pack_ms separately.
