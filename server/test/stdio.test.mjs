@@ -29,7 +29,7 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     input: messages.map((m) => JSON.stringify(m)).join("\n") + "\n",
     encoding: "utf8", timeout: 15000, windowsHide: true,
     env: {
-      ...process.env, GEMINI_BROWSER_PORT: "0",
+      ...process.env, HOME: dir, USERPROFILE: dir, GEMINI_BROWSER_PORT: "0",
       GEMINI_EDGE_SESSIONS_FILE: join(dir, "sessions.json"),
     },
   });

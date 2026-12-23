@@ -10,12 +10,14 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { requireGemini, geminiPath, isChat } from "./browser-safety.mjs";
 import { chooseThinking, normalizeModelAlias, RequestMetrics } from "./performance.mjs";
+import { TabLocks } from "./tab-locks.mjs";
 import { TaskQueue } from "./task-queue.mjs";
 import { checkProject, previousContext, rememberContext, scopeRequest } from "./collaboration.mjs";
 
 import {
   BROWSER_PREFERENCE,
   CDP_BASE,
+  EDGE_PORT,
   DEFAULT_MODEL,
   DEFAULT_THINKING,
   DEFAULT_UI_MODE,
@@ -33,7 +35,6 @@ import {
   inspectPageState,
   launchDedicatedEdge,
   listSidebarChats,
-  navigateToNewChat,
   resolveBrowserAndProfile,
   runDoctorDiagnostics,
   sleep,
@@ -74,6 +75,8 @@ const REQUEST_ERRORS = new Set([
   "UI_MODE_SELECTION_UNCONFIRMED", "INVALID_UI_MODE", "INVALID_CALL_MODE",
   "QUEUE_FULL", "QUEUE_TIMEOUT", "TASK_RECOVERY_WRITE_FAILED", "CANCELLED",
   "UNTRUSTED_GEMINI_URL", "CONVERSATION_MISMATCH", "CONVERSATION_BUSY",
+  "GENERATION_IN_PROGRESS", "EDITOR_NOT_FOUND",
+  "TAB_BUSY", "NO_SAFE_TAB", "TAB_ID_UNAVAILABLE", "TAB_LOCK_FAILED", "DRAFT_PRESENT",
   "NEW_CHAT_FAILED", "BROWSER_BRAND_MISMATCH", "BROWSER_PROFILE_MISMATCH",
   "SESSION_READ_FAILED", "SESSION_WRITE_FAILED", "SESSION_BUSY", "SESSION_CHANGED", "PROMPT_INPUT_MISMATCH",
   "BROWSER_PROFILE_UNVERIFIED", "INVALID_BROWSER_ENDPOINT", "UNSUPPORTED_BROWSER",
@@ -128,7 +131,15 @@ const tabQueue = new TaskQueue(MAX_PARALLEL_TABS);
 let shuttingDown = false;
 
 export function withSession(key, work, options = {}) {
-  return tabQueue.run(work, {
+  // Serialize even the first turn of an unbound session before reading its
+  // binding. Local FIFO admission comes first, so waiters hold no disk locks.
+  const guarded = async () => {
+    const locks = new TabLocks(EDGE_PORT);
+    await locks.reserveSession(key);
+    try { return await work(); }
+    finally { await locks.release(); }
+  };
+  return tabQueue.run(key ? guarded : work, {
     ...options,
     keys: () => {
       const keys = key ? ["session:" + key] : [];
@@ -296,7 +307,7 @@ async function runSessionRequest({
     };
   }
 
-  let lease;
+  let lease, confirmedUrl;
   try {
     if (shuttingDown || taskRef?.cancelRequested) return { ok: false, error: "CANCELLED" };
     markStage("tab_acquisition");
@@ -343,6 +354,7 @@ async function runSessionRequest({
     let composed;
     const result = await executePromptOnPage({
       page,
+      reserveChat: lease.reserveChat,
       requestStarted, admittedAt, browserStarted,
       onStage: markStage,
       preparePrompt: async before => {
@@ -380,6 +392,7 @@ async function runSessionRequest({
     });
 
     if (taskRef?.cancelRequested) return { ok: false, error: "CANCELLED" };
+    if (result.ok) confirmedUrl = result.conversation_url;
     if (!composed) return result;
     if (result.ok) markStage("finalizing");
     if ((result.ok || (result.error === "TIMEOUT" && isChat(result.conversation_url))) && session_key) {
@@ -442,7 +455,7 @@ async function runSessionRequest({
           : undefined,
     };
   } finally {
-    if (lease) lease.release();
+    if (lease) await lease.release(confirmedUrl);
   }
 }
 
@@ -567,7 +580,7 @@ async function handleLaunch({ url, browser: requestedBrowser } = {}) {
       ...stripInternalFields(pageState),
     };
   } finally {
-    if (lease) lease.release();
+    if (lease) await lease.release();
   }
 }
 
@@ -696,6 +709,7 @@ function trackResult(task, work) {
             : "failed";
         updateTask(task.task_id, {
           status: mappedStatus,
+          wait_reason: res.wait_reason ?? task.wait_reason,
           details,
           conversation_url: res.conversation_url || task.conversation_url,
           error: res.error || "FAILED",
@@ -846,7 +860,7 @@ async function handleListChats({ keyword = "", limit = 20 } = {}) {
       saved_session_keys: listSessions(),
     };
   } finally {
-    if (lease) lease.release();
+    if (lease) await lease.release();
   }
 }
 
@@ -897,7 +911,7 @@ export async function handleReadChat({
       turns: clampedTurns > 1 ? data.turns : undefined,
     };
   } finally {
-    if (lease) lease.release();
+    if (lease) await lease.release();
   }
 }
 
@@ -906,8 +920,8 @@ async function handleNewChat({ session_key } = {}) {
   const { browser } = await ensureEdgeConnected(true, GEMINI_HOME_URL);
   let lease;
   try {
-    lease = await acquireGeminiTab(browser);
-    await navigateToNewChat(lease.page);
+    lease = await acquireGeminiTab(browser, { dedicatedTab: true });
+    await waitForEditorReady(lease.page, 8000);
     const pageState = await inspectPageState(lease.page);
     if (pageState.ready && isChat(lease.page.url())) throw new Error("NEW_CHAT_FAILED");
     if (pageState.ready && session_key) await clearSession(session_key, expectedUrl);
@@ -917,7 +931,7 @@ async function handleNewChat({ session_key } = {}) {
       ...stripInternalFields(pageState),
     };
   } finally {
-    if (lease) lease.release();
+    if (lease) await lease.release();
   }
 }
 
@@ -1039,7 +1053,7 @@ const COMMON_TASK_PROPERTIES = {
     minimum: 25,
     maximum: 300,
     description:
-      "Seconds without output before reporting slow_response. Does not stop or resend.",
+      "Seconds without output before slow_response. wait_reason describes observed page signals. Does not stop or resend.",
   },
   auto_launch: {
     type: "boolean",
@@ -1056,7 +1070,7 @@ const COMMON_TASK_PROPERTIES = {
 };
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.6.0" },
+  { name: "gemini-edge-mcp", version: "3.6.1" },
   { capabilities: { tools: {} } }
 );
 

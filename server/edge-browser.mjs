@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { TabLocks } from "./tab-locks.mjs";
 import { chromium } from "playwright-core";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -40,9 +42,8 @@ export const MAX_PARALLEL_TABS = Math.min(
 const IDLE_TAB_TTL_MS = 10 * 60 * 1000;
 
 const activeTabLocks = new Set();
-const tabLastUsed = new Map();
+const ownedPages = new WeakMap();
 const pageTargetIds = new WeakMap();
-const trackedPages = new WeakSet();
 // A cancelled/failed upload can leave an unsent draft. Never hand that
 // composer to another request, even if it still points at the right chat.
 const abandonedDrafts = new WeakSet();
@@ -367,37 +368,26 @@ async function getPageTargetId(page) {
   if (pageTargetIds.has(page)) {
     return pageTargetIds.get(page);
   }
-  let tid;
+  let client;
   try {
-    const client = await page.context().newCDPSession(page);
+    client = await page.context().newCDPSession(page);
     const info = await client.send("Target.getTargetInfo");
-    await client.detach().catch(() => {});
-    tid = info?.targetInfo?.targetId || `page_${Date.now()}_${Math.random()}`;
+    const tid = info?.targetInfo?.targetId;
+    if (typeof tid !== "string" || !tid) return null;
+    pageTargetIds.set(page, tid);
+    return tid;
   } catch {
-    tid = `page_${Date.now()}_${Math.random()}`;
+    return null;
+  } finally {
+    await client?.detach().catch(() => {});
   }
-  pageTargetIds.set(page, tid);
-  if (!trackedPages.has(page)) {
-    trackedPages.add(page);
-    const cleanup = () => {
-      // The lease owner releases in finally. CDP disconnect also closes local
-      // Page handles, but its target can still be generating in the browser.
-      tabLastUsed.delete(tid);
-    };
-    page.once("close", cleanup);
-    page.once("crash", () => {
-      cleanup();
-      page.close().catch(() => {});
-    });
-  }
-  return tid;
 }
 
 // Reattach only to the original, still-reserved CDP target. Never open a tab,
 // navigate to a lookalike chat, or submit a second request during recovery.
 async function reconnectOriginalTab(previous) {
   const tid = pageTargetIds.get(previous);
-  if (!tid || !activeTabLocks.has(tid) || tid.startsWith("page_")) return null;
+  if (!tid || !activeTabLocks.has(tid)) return null;
   const browser = await connectEdge();
   for (const candidate of browser?.contexts()[0]?.pages() || []) {
     if (!candidate.isClosed() && await getPageTargetId(candidate) === tid) return candidate;
@@ -405,127 +395,158 @@ async function reconnectOriginalTab(previous) {
   return null;
 }
 
-export async function reclaimIdleTabs(browser) {
-  const context = browser?.contexts?.()[0];
-  if (!context) return 0;
-  const pages = context.pages();
-  const idleGemini = [];
-  for (const p of pages) {
-    if (p.isClosed()) continue;
-    const u = p.url() || "";
-    if (!geminiPath(u)) continue;
-    const tid = await getPageTargetId(p);
-    if (!activeTabLocks.has(tid)) {
-      idleGemini.push({
-        page: p,
-        tid,
-        lastUsed: tabLastUsed.get(tid) || Date.now(),
-      });
-    }
+// Only pages created here are eligible for destructive reuse. A different
+// document, human interaction or another client's use invalidates the marker.
+async function isHeadlessBrowser(page) {
+  // Headless Chromium reports every tab as visible and focused. Use the
+  // browser CDP session, not a user agent supplied by the page.
+  let session;
+  try {
+    session = await page.context().browser().newBrowserCDPSession();
+    const version = await session.send("Browser.getVersion");
+    return /HeadlessChrome\//.test(version.userAgent);
+  } catch {
+    return false;
+  } finally {
+    await session?.detach().catch(() => {});
   }
-  if (idleGemini.length <= 1) return 0;
+}
 
-  // Keep the most recently used warm tab, close excess tabs idle > IDLE_TAB_TTL_MS
-  idleGemini.sort((a, b) => b.lastUsed - a.lastUsed);
-  const now = Date.now();
+async function idleGuard(page, mode, token) {
+  const headless = mode === "check" && await isHeadlessBrowser(page);
+  return page.evaluate(({ mode, token, selectors, headless }) => {
+    const key = Symbol.for("gemini-collab.idle");
+    if (mode === "check") {
+      if (window[key]?.token !== token || (!headless && (!document.hidden || document.hasFocus()))) return false;
+      const visible = sel => [...document.querySelectorAll(sel)].filter(el =>
+        el.getClientRects().length && getComputedStyle(el).visibility !== "hidden");
+      const editors = visible(selectors.editors.join(","));
+      const last = document.querySelectorAll(selectors.responses);
+      return editors.length === 1 && !editors[0].textContent &&
+        !editors[0].querySelector("img, [contenteditable=false]") &&
+        !visible(selectors.attachments).length && !visible(selectors.stop).length &&
+        !last[last.length - 1]?.querySelector(selectors.thinking);
+    }
+    window[key]?.controller.abort();
+    delete window[key];
+    if (mode === "arm") {
+      const controller = new AbortController();
+      window[key] = { token, controller };
+      const invalidate = () => { controller.abort(); delete window[key]; };
+      for (const event of ["pointerdown", "keydown", "input", "paste", "drop", "pagehide"]) {
+        window.addEventListener(event, invalidate, { capture: true, signal: controller.signal });
+      }
+    }
+    return true;
+  }, { mode, token, selectors: domSelectors, headless });
+}
+
+async function safeToRecycle(page) {
+  const record = ownedPages.get(page);
+  if (!record?.token || page.url() !== record.url || abandonedDrafts.has(page)) return false;
+  return await idleGuard(page, "check", record.token).catch(() => false) === true &&
+    !page.isClosed() && page.url() === record.url;
+}
+
+export async function reclaimIdleTabs(browser) {
+  const pages = browser?.contexts?.()[0]?.pages() || [];
+  const idle = pages.filter(p => !p.isClosed() && ownedPages.get(p)?.token &&
+    !activeTabLocks.has(pageTargetIds.get(p)));
+  idle.sort((a, b) => ownedPages.get(b).at - ownedPages.get(a).at);
   let closed = 0;
-  for (let i = 1; i < idleGemini.length; i++) {
-    if (now - idleGemini[i].lastUsed >= IDLE_TAB_TTL_MS) {
-      await idleGemini[i].page.close().catch(() => {});
-      tabLastUsed.delete(idleGemini[i].tid);
+  for (const page of idle.slice(1)) {
+    const record = ownedPages.get(page);
+    if (Date.now() - record.at < IDLE_TAB_TTL_MS) continue;
+    const locks = new TabLocks(EDGE_PORT);
+    try {
+      await locks.reserveTab(pageTargetIds.get(page));
+      await locks.reserveChat(record.url);
+      if (ownedPages.get(page) !== record || !await safeToRecycle(page)) continue;
+      await page.close();
       closed++;
+    } catch {
+      // Busy, detached or uninspectable pages are never force-closed.
+    } finally {
+      await locks.release();
     }
   }
   return closed;
 }
 
-export async function acquireGeminiTab(
-  browser,
-  { targetUrl, dedicatedTab = false } = {}
-) {
-  return await withTabAllocLock(async () => {
+export async function acquireGeminiTab(browser, { targetUrl, dedicatedTab = false } = {}) {
+  return withTabAllocLock(async () => {
     if (targetUrl) requireGemini(targetUrl);
-    if (activeTabLocks.size >= MAX_PARALLEL_TABS) {
-      throw new Error(`Parallel Gemini tab limit reached (${MAX_PARALLEL_TABS}). Retry later.`);
-    }
+    if (activeTabLocks.size >= MAX_PARALLEL_TABS) throw new Error("TAB_BUSY");
     const context = browser.contexts()[0];
-    if (!context) {
-      throw new Error("No default browser context found in dedicated Edge.");
-    }
+    if (!context) throw new Error("No default browser context found in dedicated Edge.");
+    await reclaimIdleTabs(browser);
 
-    await reclaimIdleTabs(browser).catch(() => {});
-
-    const pages = context.pages().filter((p) => !p.isClosed() &&
-      (!abandonedDrafts.has(p) || activeTabLocks.has(pageTargetIds.get(p))));
-    const geminiPages = [];
-    for (const p of pages) {
-      const u = p.url() || "";
-      if (geminiPath(u)) {
-        const tid = await getPageTargetId(p);
-        geminiPages.push({ page: p, tid, url: u });
-      }
-    }
-
-    const makeLease = (page, tid) => ({
-      page,
-      tid,
-      release: () => {
-        activeTabLocks.delete(tid);
-        tabLastUsed.set(tid, Date.now());
-      },
-    });
-
-    // 1. Exact URL match on an idle tab -> reuse directly
-    if (targetUrl) {
-      const matches = geminiPages.filter((g) => geminiPath(g.url) === geminiPath(targetUrl));
-      if (isChat(targetUrl) && matches.some((g) => activeTabLocks.has(g.tid))) {
-        throw new Error("CONVERSATION_BUSY");
-      }
-      const exact = matches.find((g) => !activeTabLocks.has(g.tid));
-      if (exact) {
-        activeTabLocks.add(exact.tid);
-        return makeLease(exact.page, exact.tid);
-      }
-    }
-
-    // 2. Reuse an idle Gemini tab if dedicatedTab not requested (or already at max tab count)
-    const idle = geminiPages.find((g) => !activeTabLocks.has(g.tid));
-    if (idle && (!dedicatedTab || geminiPages.length >= MAX_PARALLEL_TABS)) {
-      activeTabLocks.add(idle.tid);
+    const pages = context.pages().filter(p => !p.isClosed() && geminiPath(p.url()));
+    const owned = pages.filter(p => ownedPages.has(p));
+    const matches = targetUrl
+      ? pages.filter(p => geminiPath(p.url()) === geminiPath(targetUrl))
+      : dedicatedTab ? [] : pages.filter(p => !abandonedDrafts.has(p));
+    const recycle = !matches.length && owned.length >= MAX_PARALLEL_TABS;
+    const candidates = matches.length ? matches : recycle ? owned : [null];
+    let failure = "NO_SAFE_TAB";
+    for (const candidate of candidates) {
+      const locks = new TabLocks(EDGE_PORT);
+      let granted = false;
       try {
-        if (targetUrl && idle.url !== targetUrl) {
-          await idle.page.goto(targetUrl, {
-            waitUntil: "domcontentloaded",
-            timeout: 25000,
-          });
-        } else if (dedicatedTab && !targetUrl) {
-          await navigateToNewChat(idle.page);
+        await locks.reserveChat(targetUrl);
+        await locks.reserveSlot(MAX_PARALLEL_TABS);
+        const page = candidate || await context.newPage();
+        const url = page.url();
+        const tid = await getPageTargetId(page);
+        await locks.reserveTab(tid);
+        await locks.reserveChat(url);
+        if (page.isClosed() || page.url() !== url) throw new Error("CONVERSATION_MISMATCH");
+        if (candidate && !recycle) {
+          requireGemini(url, targetUrl);
+          if (abandonedDrafts.has(page)) throw new Error("DRAFT_PRESENT");
+          await idleGuard(page, "disarm");
+        } else {
+          if (recycle && !await safeToRecycle(page)) continue;
+          if (!candidate && url !== "about:blank") throw new Error("CONVERSATION_MISMATCH");
+          ownedPages.set(page, {});
+          await page.goto(targetUrl || GEMINI_HOME_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
         }
-        return makeLease(idle.page, idle.tid);
+        const originalUrl = page.url();
+        activeTabLocks.add(tid);
+        granted = true;
+        let released = false;
+        return {
+          page, tid,
+          reserveChat: next => locks.reserveChat(next),
+          async release(confirmedUrl = originalUrl) {
+            if (released) return;
+            released = true;
+            try {
+              if (ownedPages.has(page) && !page.isClosed() && !abandonedDrafts.has(page)) {
+                const url = page.url(), token = randomUUID();
+                // A user may have changed conversations while the lease was
+                // active. Only a confirmed reply may transfer ownership.
+                ownedPages.set(page, {});
+                if (url === confirmedUrl && geminiPath(url) &&
+                    await idleGuard(page, "arm", token).catch(() => false)) {
+                  ownedPages.set(page, { url, token, at: Date.now() });
+                }
+              }
+            } finally {
+              activeTabLocks.delete(tid);
+              await locks.release();
+            }
+          },
+        };
       } catch (err) {
-        activeTabLocks.delete(idle.tid);
-        throw err;
+        if (!["TAB_BUSY", "CONVERSATION_BUSY"].includes(err.message)) throw err;
+        failure = err.message;
+        if (targetUrl && !recycle) throw err;
+      } finally {
+        if (!granted) await locks.release();
       }
     }
-
-    const blankPage = pages.find((p) => {
-      const u = p.url() || "";
-      return !activeTabLocks.has(pageTargetIds.get(p)) &&
-        (u === "about:blank" || u.startsWith("edge://newtab"));
-    });
-    const page = blankPage || (await context.newPage());
-    const tid = await getPageTargetId(page);
-    activeTabLocks.add(tid);
-    try {
-      await page.goto(targetUrl || GEMINI_HOME_URL, {
-        waitUntil: "domcontentloaded",
-        timeout: 30000,
-      });
-      return makeLease(page, tid);
-    } catch (err) {
-      activeTabLocks.delete(tid);
-      throw err;
-    }
+    throw new Error(failure);
   });
 }
 
@@ -547,6 +568,8 @@ const domSelectors = {
     'button[aria-label*="Send" i]', 'button[aria-label*="发送"]', 'button[aria-label*="提交"]',
     'button[mattooltip*="Send" i]', 'button[mattooltip*="发送"]',
   ],
+  attachments: '[data-test-id="file-preview"], [data-testid="file-preview"], .attachment-chip, file-preview, button[aria-label*="Remove file" i], button[aria-label*="移除文件"], button[aria-label*="删除附件"]',
+  thinking: '[data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], mat-progress-spinner, .thinking-indicator, .loading-indicator, [aria-busy="true"]',
   stop: 'button[data-test-id="stop-button"], button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop',
   responses: outermost('[data-test-id="model-response"], [data-testid="model-response"], model-response'),
   users: outermost('[data-test-id="user-query"], [data-testid="user-query"], user-query'),
@@ -1072,13 +1095,6 @@ export async function switchModelAndThinking(
   throw new Error("MODEL_SELECTION_UNCONFIRMED");
 }
 
-export async function navigateToNewChat(page) {
-  requireGemini(page.url());
-  await page.goto(GEMINI_HOME_URL, { waitUntil: "domcontentloaded", timeout: 25000 });
-  await waitForEditorReady(page, 8000);
-  if (isChat(page.url())) throw new Error("NEW_CHAT_FAILED");
-}
-
 export async function attachFilesToPage(page, filePaths = [], check = () => requireGemini(page.url())) {
   check();
   if (!filePaths || filePaths.length === 0) return { attached: 0 };
@@ -1323,11 +1339,7 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
       isVisible(actions.querySelector('button[data-testid="response-copy-button"]')) &&
       isVisible(actions.querySelector('button[data-testid="response-thumbs-up-button"]')) &&
       !last.querySelector("img, video, canvas, [aria-busy=true], .math-block:empty, .math-inline:empty"));
-    const thinkingActive = Boolean(
-      last.querySelector(
-        '[data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], mat-progress-spinner, .thinking-indicator, .loading-indicator, [aria-busy="true"]'
-      )
-    );
+    const thinkingActive = Boolean(last.querySelector(selectors.thinking));
 
     const slice = list.slice(Math.max(0, count - limit));
     const userQueries = document.querySelectorAll(selectors.users);
@@ -1356,6 +1368,7 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
       completionReady,
       turns,
       text: turns[turns.length - 1]?.assistant || "",
+      thinkingActive,
       isGenerating: Boolean(stopBtn) || thinkingActive,
     };
   }, { limit: maxTurns, selectors: domSelectors });
@@ -1412,58 +1425,76 @@ async function locateVisibleEditor(page) {
   return null;
 }
 
-async function clickSendButton(page, editor, check) {
+async function clickSendButton(page, editor, check, verify) {
   for (const sel of domSelectors.send) {
     const btn = page.locator(sel + ':not([disabled]):not([aria-disabled="true"]):visible').first();
     if (await btn.isVisible().catch(() => false)) {
+      await verify();
       check();
       await btn.click({ timeout: 5000 });
-      return true;
+      return;
     }
   }
-  await editor.focus();
+  await verify();
   check();
   await page.keyboard.press("Enter");
-  return true;
 }
 
-// Read Quill paragraphs separately: innerText can double paragraph boundaries.
-// Preserve indentation, empty lines and trailing spaces when comparing code.
-async function draftText(editor) {
-  return editor.evaluate(el => {
-    if (!el.isContentEditable || !el.contains(document.activeElement)) return null;
-    const blocks = Array.from(el.childNodes);
-    if (blocks.length && blocks.every(n => n.nodeName === "P" || n.nodeName === "DIV")) {
-      return blocks.map(n => n.innerHTML === "<br>" ? "" : n.innerText).join("\n");
+// Keep foreign drafts inside the page. Only compare exact strings, including
+// indentation and blank paragraphs. Quill's empty editor contains <p><br></p>.
+async function inspectDraft(editor, options = {}) {
+  return editor.evaluate((el, opts) => {
+    if (!el.isContentEditable || (opts.focus && !el.contains(document.activeElement))) return null;
+    if (!opts.allowFiles && Array.from(document.querySelectorAll(opts.attachments))
+      .some(node => node.getClientRects().length && getComputedStyle(node).visibility !== "hidden")) {
+      return "occupied";
     }
-    return el.innerText;
-  }, undefined, { timeout: 3000 });
+    if (el.querySelector("img, [contenteditable=false]")) return "occupied";
+    const blocks = Array.from(el.childNodes);
+    const text = blocks.length && blocks.every(n => n.nodeName === "P" || n.nodeName === "DIV")
+      ? blocks.map(n => n.innerHTML === "<br>" ? "" : n.innerText).join("\n")
+      : el.innerText;
+    if (opts.clear !== undefined) {
+      // Only retry a known newline-collapse, and only while that exact value
+      // is still focused. Never use a page-wide Select All or Backspace.
+      if (!text || text !== opts.clear) return false;
+      window.getSelection().selectAllChildren(el);
+      return document.execCommand("delete");
+    }
+    if (opts.expected === undefined) return text ? "occupied" : "";
+    if (text === opts.expected) return "match";
+    return text && text === opts.expected.replace(/\n/g, "") ? "collapsed" : "mismatch";
+  }, { attachments: domSelectors.attachments, ...options }, { timeout: 3000 });
 }
 
-async function typePrompt(page, editor, prompt, check, sleepFn) {
-  const normalized = String(prompt).replace(/\r\n/g, "\n");
+async function ensureEmpty(editor, options) {
+  if (!editor) throw new Error("EDITOR_NOT_FOUND");
+  const state = await inspectDraft(editor, options);
+  if (state === null) throw new Error("PROMPT_INPUT_MISMATCH");
+  if (state !== "") throw new Error("DRAFT_PRESENT");
+}
+
+async function typePrompt(page, editor, normalized, check, sleepFn, allowFiles) {
   const lines = normalized.split("\n");
-  const clear = async () => {
-    check();
-    await editor.click({ timeout: 5000 });
-    check();
-    await page.keyboard.press("Control+A");
-    check();
-    await page.keyboard.press("Backspace");
-    check();
-  };
-  await clear();
+  const options = { focus: true, allowFiles };
+  check();
+  await editor.click({ timeout: 5000 });
+  await ensureEmpty(editor, options);
+  check();
   const bulk = lines.length >= 4;
   if (bulk) {
     await page.keyboard.insertText(normalized);
     check();
     await sleepFn(250);
     check();
-    const text = await draftText(editor);
+    const state = await inspectDraft(editor, { ...options, expected: normalized });
     check();
-    if (text === normalized) return "bulk";
-    if (text === null) throw new Error("PROMPT_INPUT_MISMATCH");
-    await clear();
+    if (state === "match") return "bulk";
+    if (state !== "collapsed" ||
+        !await inspectDraft(editor, { ...options, clear: normalized.replace(/\n/g, "") })) {
+      throw new Error("PROMPT_INPUT_MISMATCH");
+    }
+    await ensureEmpty(editor, options);
   }
   for (let i = 0; i < lines.length; i++) {
     if (i) {
@@ -1477,7 +1508,9 @@ async function typePrompt(page, editor, prompt, check, sleepFn) {
   }
   await sleepFn(250);
   check();
-  if (bulk && await draftText(editor) !== normalized) throw new Error("PROMPT_INPUT_MISMATCH");
+  if (await inspectDraft(editor, { ...options, expected: normalized }) !== "match") {
+    throw new Error("PROMPT_INPUT_MISMATCH");
+  }
   return bulk ? "line_fallback" : "line";
 }
 
@@ -1529,6 +1562,7 @@ export async function executePromptOnPage({
   onProgress = () => {},
   sleepFn = sleep,
   observeChanges = true,
+  reserveChat = async () => {},
   reconnectPage = reconnectOriginalTab,
   requestStarted,
   admittedAt,
@@ -1566,6 +1600,8 @@ export async function executePromptOnPage({
 
   try {
     check();
+    await ensureEmpty(await locateVisibleEditor(page));
+    check();
     onStage("ui_mode");
     const uiModeInfo = await selectGeminiUiMode(page, uiMode, isCancelled);
     check();
@@ -1587,12 +1623,15 @@ export async function executePromptOnPage({
     onStage("turn_snapshot");
     const before = await extractTurns(page, { maxTurns: 1 });
     check();
+    if (before.isGenerating) throw new Error("GENERATION_IN_PROGRESS");
     const modelReady = Date.now();
     if (preparePrompt) {
       onStage("context_pack");
       prompt = await preparePrompt(before);
       check();
     }
+    await ensureEmpty(await locateVisibleEditor(page));
+    check();
     abandonedDrafts.add(page);
 
     const contextReady = Date.now();
@@ -1614,11 +1653,18 @@ export async function executePromptOnPage({
       };
     }
 
-    const inputMethod = await typePrompt(page, editor, prompt, check, sleepFn);
+    const normalized = String(prompt).replace(/\r\n/g, "\n");
+    const allowFiles = attachments.length > 0;
+    const inputMethod = await typePrompt(page, editor, normalized, check, sleepFn, allowFiles);
     check();
     const submitStarted = Date.now();
-    onPhase("submitting");
-    await clickSendButton(page, editor, check);
+    await clickSendButton(page, editor, check, async () => {
+      check();
+      const state = await inspectDraft(editor, { focus: true, allowFiles, expected: normalized });
+      check();
+      if (state !== "match") throw new Error("PROMPT_INPUT_MISMATCH");
+      onPhase("submitting");
+    });
     const submitted = Date.now();
     sent = true;
     onPhase("waiting");
@@ -1678,14 +1724,19 @@ export async function executePromptOnPage({
       if (fresh && route !== initialPath && !route.startsWith(initialPath + "/")) {
         throw new Error("CONVERSATION_MISMATCH");
       }
+      if (fresh && isChat(url)) await reserveChat(url);
       let snap;
       try {
         snap = await extractTurns(page, { maxTurns: 1 });
       } catch (err) {
         const browser = page.context?.().browser?.();
         if (!page.isClosed?.() && browser?.isConnected?.() !== false &&
-            !/target page, context or browser has been closed|connection closed/i.test(err.message)) throw err;
+            !/target page, context or browser has been closed|connection closed/i.test(err.message)) {
+          return { ok: false, error: "RESPONSE_READ_FAILED", wait_reason: "extraction_failed",
+            conversation_url: verifiedUrl, message: "Cannot read the submitted turn. Check the original chat before retrying." };
+        }
         if (isCancelled()) throw new Error("CANCELLED");
+        onProgress({ wait_reason: "connection_lost", waiting_ms: Date.now() - submitted });
         let restored;
         if (isChat(verifiedUrl)) {
           onPhase("reconnecting");
@@ -1703,7 +1754,7 @@ export async function executePromptOnPage({
         }
         if (!restored) {
           return {
-            ok: false, error: "RECONNECT_FAILED", conversation_url: verifiedUrl,
+            ok: false, error: "RECONNECT_FAILED", wait_reason: "connection_lost", conversation_url: verifiedUrl,
             message: "The submitted turn could not be verified. Check Gemini history before retrying.",
           };
         }
@@ -1780,12 +1831,18 @@ export async function executePromptOnPage({
         finalize_ms: stableSince ? now - stableSince : 0,
         total_ms: now - requestStarted,
       };
+      const slow = !text && elapsed >= Math.max(1, Number(stallSeconds) || 75) * 1000;
+      const reason = text ? null
+        : newTurn && snap.thinkingActive ? "thinking"
+        : generating ? "generating"
+        : newTurn && snap.completionReady ? "empty_response"
+        : slow ? "page_stalled" : "awaiting_response";
       onProgress({
         ...settings, timing, reconnect_count: reconnectCount,
         waiting_ms: elapsed, is_generating: generating, response_chars: text.length,
         timeout_reached: timeoutReached, conversation_url: verifiedUrl,
         effective_model: modelInfo.applied_model, fallback_used: fallbackUsed,
-        slow_response: !text && elapsed >= Math.max(1, Number(stallSeconds) || 75) * 1000,
+        slow_response: slow, wait_reason: reason,
       });
 
       const verified = readySince && now - readySince >= 800;
@@ -1804,7 +1861,7 @@ export async function executePromptOnPage({
       // A soft deadline never stops a live generation or discards settling output.
       if (timeoutReached && !generating && now - lastActive >= 10000) {
         return {
-          ok: false, error: "TIMEOUT", conversation_url: verifiedUrl,
+          ok: false, error: "TIMEOUT", wait_reason: reason, conversation_url: verifiedUrl,
           active_model: modelInfo.applied_model, ...settings, timing,
           is_generating: false, partial_response: text,
           message: "No active generation or confirmed answer. Check the original chat before retrying.",

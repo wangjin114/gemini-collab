@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.0"><img src="https://img.shields.io/badge/v3.6.0-111827?style=flat-square&labelColor=090D16" alt="v3.6.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.1"><img src="https://img.shields.io/badge/v3.6.1-111827?style=flat-square&labelColor=090D16" alt="v3.6.1" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/12%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="12 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.6.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.0)** 缩短了已核实回复的确认时间，新增 Neon 对话自动思考等级和本地性能统计。默认仍使用任务模式。[查看完整更新](./CHANGELOG.md)
+> **[v3.6.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.1)** 支持多个客户端安全共用专属浏览器，保护未发送的草稿，并在等待正文时显示网页状态。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -232,7 +232,10 @@ flowchart TB
 - 查看 `failure.submission`。值为 `not_attempted` 时尚未尝试发送，可先运行 `gemini_web_doctor`。值为 `uncertain` 或 `action_completed` 时请先回读原会话。点击完成也不能证明网页已接收。
 - `timing.context_pack_ms` 单独记录发送前的项目复核和上下文组装耗时。提取 Git 差异的耗时计入 `prepare_ms`。
 - `generation_ms` 从首次观察到正文算到最终文本开始稳定，`finalize_ms` 是确认稳定的时间。`total_ms` 从进入队列算到本次网页采样，包含上述阶段。
-- 四行及以上的提示词会批量输入并核对（`input_method: "bulk"`）。内容有差异时先清空草稿，再逐行重试（`line_fallback`）。若仍不匹配，返回 `PROMPT_INPUT_MISMATCH` 并停止提交。短提示词沿用 `line`。
+- v3.6.1 会在输入后和实际发送前核对所有提示词。已有文字或可识别的附件时返回 `DRAFT_PRESENT`，保留草稿。短提示词逐行输入（`line`），四行及以上优先批量输入（`bulk`）。只有确认换行丢失且内容未再变化时才逐行重试一次（`line_fallback`）。其他不一致返回 `PROMPT_INPUT_MISMATCH`，不会发送。
+- 同一用户、同一浏览器端口的 v3.6.1 进程共享会话、对话、标签和并发名额锁。请为各客户端设置相同的 `GEMINI_MAX_TABS`，升级后重启旧 MCP 进程。跨进程冲突会返回 `SESSION_BUSY`、`CONVERSATION_BUSY` 或 `TAB_BUSY`。锁在任务结束时释放，进程异常退出后下次使用时回收。无法确认标签身份时返回 `TAB_ID_UNAVAILABLE`。
+- 只有本进程创建、无人操作、无草稿且未在生成的后台页才可被改用或自动关闭。无头浏览器单独识别。自动回收保留最近使用的标签，其他标签至少空闲 10 分钟。达到管理上限且无法安全复用时返回 `NO_SAFE_TAB`，请先查看专属浏览器。
+- 任务状态的 `wait_reason` 根据页面信号区分等待回复（`awaiting_response`）、思考（`thinking`）、生成中（`generating`）、长时间无活动（`page_stalled`）和已显示完成控件但未读到正文（`empty_response`）。断开连接时为 `connection_lost`，读取出错时为 `extraction_failed`。收到正文后清空。这些信号不能确定服务端原因。继续轮询原任务，读取失败后先核对原对话。
 
 **排队和超时**
 

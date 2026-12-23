@@ -6,6 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import * as pack from "../context-packer.mjs";
 
+const lockHome = fs.mkdtempSync(path.join(os.tmpdir(), "collab-lock-"));
+process.env.USERPROFILE = process.env.HOME = lockHome;
+test.after(() => fs.rmSync(lockHome, { recursive: true, force: true }));
 process.env.GEMINI_MAX_TABS = "1";
 const edge = await import("../edge-browser.mjs");
 const home = "https://gemini.google.com/app";
@@ -127,22 +130,26 @@ test("foreign pages cannot become ready even with a matching editor", async () =
   }
 });
 
-function fakeTab(url) {
-  return {
-    url: () => url, isClosed: () => false, once() {},
-    goto: async (next) => { url = next; },
-    locator: () => ({ first() { return this; }, waitFor: async () => {} }),
-  };
-}
-
 test("recycling a dedicated tab starts fresh and all leases respect capacity", async () => {
-  const pages = [fakeTab(home + "/a"), fakeTab(home + "/b")];
-  const browser = { contexts: () => [{ pages: () => pages }] };
+  let url = "about:blank";
+  const page = {
+    url: () => url, context: () => context, isClosed: () => false,
+    goto: async next => { url = next; }, evaluate: async () => true,
+  };
+  const context = {
+    pages: () => [page], newPage: async () => page,
+    newCDPSession: async () => ({ send: async () => ({ targetInfo: { targetId: "one" } }), detach: async () => {} }),
+  };
+  const browser = { contexts: () => [context] };
+  const first = await edge.acquireGeminiTab(browser, { dedicatedTab: true });
+  await page.goto(home + "/a");
+  await first.reserveChat(page.url());
+  await first.release(page.url());
   const lease = await edge.acquireGeminiTab(browser, { dedicatedTab: true });
   try {
     assert.equal(lease.page.url(), home);
-    await assert.rejects(edge.acquireGeminiTab(browser, { targetUrl: home + "/b" }), /limit/);
-  } finally { lease.release(); }
+    await assert.rejects(edge.acquireGeminiTab(browser, { targetUrl: home + "/b" }), /TAB_BUSY/);
+  } finally { await lease.release(); }
 });
 
 test("pre-cancelled tasks do not interact with the page", async () => {

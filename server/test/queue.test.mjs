@@ -10,6 +10,7 @@ process.env.GEMINI_MAX_TABS = "2";
 process.env.GEMINI_BROWSER_PORT = "0";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collab-queue-"));
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+process.env.USERPROFILE = process.env.HOME = dir;
 process.env.GEMINI_EDGE_SESSIONS_FILE = path.join(dir, "sessions.json");
 const api = await import("../index.mjs");
 const store = await import("../session-store.mjs");
@@ -20,6 +21,22 @@ function gate() {
   const ready = new Promise((resolve) => { release = resolve; });
   return { ready, release };
 }
+
+test("independent servers cannot simultaneously start the same unbound session", async () => {
+  const client = await import("../index.mjs?other");
+  const hold = gate();
+  const ready = gate();
+  const pending = api.withSession("new-key", () => { ready.release(); return hold.ready; });
+  try {
+    await ready.ready;
+    await assert.rejects(client.withSession("new-key", () => "ran"), /SESSION_BUSY/);
+    assert.equal(await client.withSession("independent", () => "ok"), "ok");
+  } finally {
+    hold.release();
+    await pending;
+  }
+  assert.equal(await client.withSession("new-key", () => "ok"), "ok");
+});
 
 test("a synchronous deadline hands off the original turn without running another worker", async () => {
   const hold = gate();
@@ -36,17 +53,19 @@ test("a synchronous deadline hands off the original turn without running another
   let sends = 0;
   const result = await api.handleAsk({ prompt: "offline" }, async ({ handoff }) => {
     sends++;
-    handoff({ waiting_ms: 1800100, is_generating: true, timeout_reached: true, response_chars: 3 });
+    handoff({ wait_reason: "generating", waiting_ms: 1800100, is_generating: true, timeout_reached: true, response_chars: 3 });
     await hold.ready;
     return { ok: true, response: "done", response_chars: 4, ...details };
   });
   assert.equal(result.status, "running");
   assert.equal(result.queued_ms, 0);
+  assert.equal(result.wait_reason, "generating");
   assert.equal(result.response_chars, 3);
   hold.release();
   const done = await api.handleTaskStatus({ task_id: result.task_id, wait_seconds: 1 });
   assert.equal(done.status, "completed");
   assert.equal(done.is_generating, false);
+  assert.equal(done.wait_reason, null);
   assert.equal(done.response, "done");
   for (const [key, value] of Object.entries(details)) assert.deepEqual(done[key], value, key);
   const summary = store.listTaskSummaries().find(t => t.task_id === result.task_id);

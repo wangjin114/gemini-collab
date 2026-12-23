@@ -15,7 +15,7 @@ test("a new stdio server reports abandoned tasks without replaying or storing pa
   const file = path.join(dir, "sessions.json");
   const options = {
     cwd, windowsHide: true, encoding: "utf8", timeout: 15000,
-    env: { ...process.env, GEMINI_EDGE_SESSIONS_FILE: file, GEMINI_BROWSER_PORT: "0", GEMINI_MAX_TABS: "1" },
+    env: { ...process.env, HOME: dir, USERPROFILE: dir, GEMINI_EDGE_SESSIONS_FILE: file, GEMINI_BROWSER_PORT: "0", GEMINI_MAX_TABS: "1" },
   };
   const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
     'import { handleTaskStart, withSession } from "./index.mjs";',

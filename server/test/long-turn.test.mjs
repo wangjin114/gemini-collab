@@ -3,6 +3,11 @@ import assert from "node:assert/strict";
 import { executePromptOnPage, selectGeminiUiMode, switchModelAndThinking } from "../edge-browser.mjs";
 
 const home = "https://gemini.google.com/app";
+function compareDraft(draft, { expected }) {
+  if (expected === undefined) return draft;
+  if (draft === expected) return "match";
+  return draft === expected.replace(/\n/g, "") ? "collapsed" : "mismatch";
+}
 const prompt = "test code 42";
 function fixture(t, { initial = home, answerAt = 5, route, user = prompt, clockStep = 100000 } = {}) {
   let now = 0;
@@ -10,9 +15,10 @@ function fixture(t, { initial = home, answerAt = 5, route, user = prompt, clockS
   const state = { samples: 0, sends: 0, stops: 0, url: initial, progress: [] };
   const page = {
     url: () => state.url,
-    keyboard: { async press() {}, async insertText() {} },
+    keyboard: { async press() {}, async insertText(value) { state.draft = value; } },
     locator: selector => ({
       first() { return this; },
+      async evaluate(fn, opts) { return compareDraft(state.draft ?? "", opts); },
       async isVisible() { return !selector.includes("bard-mode"); },
       async click() {
         if (selector.includes("send-button")) state.sends++;
@@ -170,6 +176,44 @@ test("queuing and browser startup add to the total without changing page duratio
   assert.equal(stages.reduce((sum, [, ms]) => sum + ms, 0), timing.total_ms);
 });
 
+test("protect an unsent draft before changing modes or typing", async t => {
+  const { run, state, page } = fixture(t);
+  state.draft = "  unfinished note";
+  const keys = [];
+  page.keyboard.press = async key => keys.push(key);
+  await assert.rejects(run(), /DRAFT_PRESENT/);
+  assert.deepEqual(keys, []);
+  assert.equal(state.draft, "  unfinished note");
+  assert.equal(state.sends, 0);
+});
+
+test("a truncated short prompt cannot be sent", async t => {
+  const { run, state, page } = fixture(t);
+  page.keyboard.insertText = async value => { state.draft = value.slice(1); };
+  await assert.rejects(run(), /PROMPT_INPUT_MISMATCH/);
+  assert.equal(state.sends, 0);
+});
+
+test("a late draft edit during button lookup blocks submission", async t => {
+  const { run, state, page } = fixture(t);
+  const locate = page.locator;
+  page.locator = selector => selector.includes("send-button")
+    ? { ...locate(selector), async isVisible() { state.draft += "!"; return true; } }
+    : locate(selector);
+  await assert.rejects(run(), /PROMPT_INPUT_MISMATCH/);
+  assert.equal(state.sends, 0);
+});
+
+test("no-text diagnostics distinguish page evidence and clear when text arrives", async t => {
+  const f = withActions(t, n => ({ thinkingActive: n === 1, completionReady: n === 2,
+    isGenerating: n === 1, text: n < 4 ? "" : "answer" }));
+  const result = await f.run({ stallSeconds: 1, isCancelled: () => f.state.samples > 30 });
+  assert.equal(result.ok, true);
+  assert.deepEqual(f.state.progress.slice(0, 4).map(p => p.wait_reason),
+    ["thinking", "empty_response", "awaiting_response", null]);
+  assert.equal(f.state.sends, 1);
+});
+
 const multi = "count:\n  1\n\n  2\n  3\nend";
 function multilineFixture(t, corruptAttempts) {
   const f = fixture(t, { initial: home + "/abc", user: multi });
@@ -180,11 +224,18 @@ function multilineFixture(t, corruptAttempts) {
       if (key === "Backspace") draft = "";
       if (key === "Shift+Enter") draft += "\n";
     },
-    async insertText(value) { inserts.push(value); draft += value; },
+    async insertText(value) { inserts.push(value); draft += ++reads <= corruptAttempts && (value === multi || corruptAttempts === Infinity) ? value.replace(/\n/g, "") + (value === multi ? "" : "!") : value; },
   };
   const locate = f.page.locator;
   f.page.locator = selector => Object.assign(locate(selector), {
-    async evaluate() { return ++reads <= corruptAttempts ? draft.replace(/\n/g, "") : draft; },
+    async evaluate(fn, options) {
+      if (options?.clear !== undefined) {
+        if (draft !== options.clear) return false;
+        draft = "";
+        return true;
+      }
+      return compareDraft(draft, options);
+    },
   });
   return { ...f, inserts, draft: () => draft };
 }
@@ -214,7 +265,7 @@ test("a second input mismatch never sends a damaged draft", async t => {
 test("losing editor focus stops bulk input without clearing another target", async t => {
   const f = multilineFixture(t, 0);
   const locate = f.page.locator;
-  f.page.locator = selector => Object.assign(locate(selector), { async evaluate() { return null; } });
+  f.page.locator = selector => Object.assign(locate(selector), { async evaluate() { return f.inserts.length ? null : ""; } });
   await assert.rejects(f.run({ prompt: multi }), /PROMPT_INPUT_MISMATCH/);
   assert.deepEqual(f.inserts, [multi]);
   assert.equal(f.state.sends, 0);
@@ -226,6 +277,29 @@ test("cancel after bulk input prevents fallback and submission", async t => {
   assert.equal(result.error, "CANCELLED");
   assert.deepEqual(f.inserts, [multi]);
   assert.equal(f.state.sends, 0);
+});
+
+test("an inactive page is distinguished from a thinking turn and never replayed", async t => {
+  const f = withActions(t, () => ({ text: "", isGenerating: false, completionReady: false }));
+  const result = await f.run({ timeoutSeconds: 2, stallSeconds: 1, isCancelled: () => f.state.samples > 60 });
+  assert.equal(result.error, "TIMEOUT");
+  assert.equal(result.wait_reason, "page_stalled");
+  assert.equal(f.state.sends, 1);
+  assert.equal(f.state.stops, 0);
+});
+
+test("a read failure is sanitized and never retried as a new turn", async t => {
+  const f = fixture(t, { initial: home + "/abc" });
+  const evaluate = f.page.evaluate;
+  f.page.evaluate = async () => {
+    if (f.state.sends) throw new Error("markup failure PRIVATE_CONTENT");
+    return evaluate();
+  };
+  const result = await f.run();
+  assert.equal(result.error, "RESPONSE_READ_FAILED");
+  assert.equal(result.wait_reason, "extraction_failed");
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_CONTENT/);
+  assert.equal(f.state.sends, 1);
 });
 
 test("soft deadline never stops or replays a thinking turn", async t => {
@@ -268,7 +342,9 @@ test("a second replacement ID cannot claim even an identical prompt", async t =>
 
 test("new chat can replace a provisional ID with matching turn evidence", async t => {
   const { run } = fixture(t, { route: n => [home, home + "/first", home][n] ?? home + "/final" });
-  const result = await run();
+  const reserved = new Set();
+  const result = await run({ reserveChat: url => reserved.add(url) });
+  assert.deepEqual([...reserved], [home + "/first", home + "/final"]);
   assert.equal(result.conversation_url, home + "/final");
   assert.equal(result.response, "finished");
 });
@@ -334,6 +410,7 @@ test("reconnect retries are bounded, preserve the URL and never resubmit", async
   let tries = 0;
   const result = await f.run({ reconnectPage: async () => { tries++; return null; } });
   assert.equal(tries, 3);
+  assert.equal(result.wait_reason, "connection_lost");
   assert.equal(result.error, "RECONNECT_FAILED");
   assert.equal(result.conversation_url, home + "/abc");
   assert.equal(f.state.sends, 1);

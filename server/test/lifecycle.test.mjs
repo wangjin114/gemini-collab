@@ -2,11 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import os from "node:os";
-import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { geminiPath, profileMatches, requireGemini } from "../browser-safety.mjs";
 import { executePromptOnPage, attachFilesToPage } from "../edge-browser.mjs";
 
-process.env.GEMINI_EDGE_SESSIONS_FILE = path.join(os.tmpdir(), randomUUID(), "none.json");
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), "collab-life-"));
+test.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+process.env.HOME = process.env.USERPROFILE = temp;
+process.env.GEMINI_EDGE_SESSIONS_FILE = path.join(temp, "none.json");
 const { handleReadChat, handleTaskCancel, withSession } = await import("../index.mjs");
 const { createTask, updateTask } = await import("../session-store.mjs");
 const home = "https://gemini.google.com/app";
@@ -78,6 +81,7 @@ function mockPage() {
     keyboard: { async press() {}, async insertText() { state.typed = true; } },
     locator: (selector) => ({
       first() { return this; },
+      async evaluate(fn, opts) { return state.typed && opts.expected === "test" ? "match" : ""; },
       async isVisible() { return !selector.includes("bard-mode"); },
       async click() {
         if (selector.includes("send-button")) state.sent++;

@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { TaskRecovery, ownerExited } from "./task-recovery.mjs";
+import { TaskRecovery } from "./task-recovery.mjs";
+import { acquireDirectoryLock } from "./directory-lock.mjs";
 
 const SESSIONS_FILE =
   process.env.GEMINI_EDGE_SESSIONS_FILE ||
@@ -65,82 +66,18 @@ function saveSessionsRaw(data) {
   }
 }
 
-// Publish a nonempty directory atomically. A contender can only remove the
-// exact dead owner's marker, never a successor's lock or arbitrary contents.
-const lockDir = SESSIONS_FILE + ".lock";
-const transientLockErrors = new Set(["EPERM", "EACCES", "EBUSY"]);
-function removeOwner(dir, owner) {
-  fs.unlinkSync(path.join(dir, owner));
-  fs.rmdirSync(dir);
-}
-
-async function releaseWriter(dir, owner) {
-  // A sharing violation can happen after the marker has already gone.
-  // Retry cleanup only, never the mutation or a successor's marker.
-  let released = false;
-  for (let attempt = 0; ; attempt++) {
-    try {
-      if (!released) {
-        fs.unlinkSync(path.join(dir, owner));
-        released = true;
-      }
-      fs.rmdirSync(dir);
-      return;
-    } catch (err) {
-      if (released && ["ENOENT", "ENOTEMPTY", "EEXIST"].includes(err.code)) return;
-      if (!transientLockErrors.has(err.code)) throw new Error("SESSION_WRITE_FAILED");
-      if (attempt === 4) {
-        if (released) return; // Empty directories are reclaimable by the next writer.
-        throw new Error("SESSION_WRITE_FAILED");
-      }
-      await new Promise(resolve => setTimeout(resolve, 10 * 2 ** attempt));
-    }
-  }
-}
-
-function reapDeadWriter() {
-  const stat = fs.lstatSync(lockDir, { throwIfNoEntry: false });
-  if (!stat) return;
-  if (!stat.isDirectory()) throw new Error("SESSION_WRITE_FAILED");
-  const entries = fs.readdirSync(lockDir);
-  if (!entries.length) return fs.rmdirSync(lockDir);
-  const match = /^([1-9]\d*)-[0-9a-f]{16}$/.exec(entries[0]);
-  if (!match || entries.length !== 1) throw new Error("SESSION_WRITE_FAILED");
-  if (ownerExited(Number(match[1]))) removeOwner(lockDir, entries[0]);
-}
-
 async function mutateSessions(change) {
-  const owner = process.pid + "-" + crypto.randomBytes(8).toString("hex");
-  const staged = lockDir + "." + owner;
-  let held = false;
-  let stagedCreated = false;
   try {
-    fs.mkdirSync(path.dirname(SESSIONS_FILE), { recursive: true });
-    fs.mkdirSync(staged, { mode: 0o700 });
-    stagedCreated = true;
-    fs.writeFileSync(path.join(staged, owner), "", { flag: "wx", mode: 0o600 });
-    const deadline = Date.now() + 3000;
-    for (;;) {
-      try {
-        fs.renameSync(staged, lockDir);
-        held = true;
-        break;
-      } catch (err) {
-        if (!["EEXIST", "ENOTEMPTY"].includes(err.code) && !transientLockErrors.has(err.code)) throw err;
-        try { reapDeadWriter(); }
-        catch (race) {
-          if (!["ENOENT", "ENOTEMPTY"].includes(race.code) && !transientLockErrors.has(race.code)) throw race;
-        }
-        if (Date.now() >= deadline) throw new Error("SESSION_BUSY");
-        await new Promise(resolve => setTimeout(resolve, 10 + Math.random() * 20));
-      }
+    const release = await acquireDirectoryLock(SESSIONS_FILE + ".lock", 3000);
+    if (!release) throw new Error("SESSION_BUSY");
+    try {
+      return change(loadSessionsRaw());
+    } finally {
+      await release();
     }
-    return change(loadSessionsRaw());
   } catch (err) {
     if (["SESSION_CHANGED", "SESSION_READ_FAILED", "SESSION_BUSY"].includes(err.message)) throw err;
     throw new Error("SESSION_WRITE_FAILED");
-  } finally {
-    if (stagedCreated) await releaseWriter(held ? lockDir : staged, owner);
   }
 }
 
@@ -235,6 +172,10 @@ export function updateTask(taskId, patch) {
   Object.assign(t, patch, { updated_at: new Date().toISOString() });
   if (t.status !== "queued" && t.status !== "running") {
     t.is_generating = false;
+    if (t.status === "completed" || t.status === "cancelled") {
+      t.wait_reason = null;
+      t.slow_response = false;
+    }
     t.finished_ms = Date.now();
     t.queue_position = null;
     t.phase = t.status;
@@ -287,6 +228,7 @@ export function serializeTask(t, { includeResponse = true, includeDetails = true
     is_generating: Boolean(t.is_generating),
     timeout_reached: Boolean(t.timeout_reached),
     slow_response: Boolean(t.slow_response),
+    wait_reason: t.wait_reason ?? null,
     error: t.error,
     message: t.message,
   };

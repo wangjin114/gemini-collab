@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.0"><img src="https://img.shields.io/badge/v3.6.0-111827?style=flat-square&labelColor=090D16" alt="v3.6.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.1"><img src="https://img.shields.io/badge/v3.6.1-111827?style=flat-square&labelColor=090D16" alt="v3.6.1" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
   <a href="#reference"><img src="https://img.shields.io/badge/12%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="12 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.6.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.0)** adds faster confirmation for verified replies, optional automatic thinking levels in Neon Chat and local performance metrics. Task mode remains the default. [See all changes](./CHANGELOG.md).
+> **[v3.6.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.1)** coordinates clients sharing one browser, protects unsent drafts and reports why a task is still waiting for text. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -232,7 +232,10 @@ Use `wait_seconds: 0` to get a task ID immediately. Poll `gemini_web_task_status
 - Inspect `failure.submission`. For `not_attempted`, run `gemini_web_doctor` first. For `uncertain` or `action_completed`, read the original chat before retrying. Completing the click does not prove the page accepted the message.
 - `timing.context_pack_ms` measures the final project check and prompt assembly separately from model selection. Git diff extraction remains in `prepare_ms`.
 - `generation_ms` spans the first visible text through the start of the final stable answer. `finalize_ms` measures stability confirmation. `total_ms` covers all stages from queue entry to the latest page sample.
-- Prompts of four or more lines use one verified insert (`input_method: "bulk"`). A mismatch clears the draft and triggers one line-by-line retry (`line_fallback`). A second mismatch returns `PROMPT_INPUT_MISMATCH` before submission. Shorter prompts still use `line`.
+- v3.6.1 verifies every prompt after typing and again before submission. Existing text or a recognized attachment preview returns `DRAFT_PRESENT` and leaves the draft intact. Short prompts use `line`. Four or more lines use `bulk` with one `line_fallback` attempt only if line breaks were lost and the draft is still unchanged. Other mismatches stop with `PROMPT_INPUT_MISMATCH`.
+- v3.6.1 processes under the same user and browser port share locks for session keys, chat IDs, tabs and concurrency slots. Use the same `GEMINI_MAX_TABS` in each client and restart older MCP processes after upgrading. Cross-process conflicts return `SESSION_BUSY`, `CONVERSATION_BUSY` or `TAB_BUSY`. Locks are released on completion or reclaimed on next use after process exit. Unknown CDP targets fail with `TAB_ID_UNAVAILABLE`.
+- Only untouched background tabs created by this process are eligible for navigation or cleanup. Active generations and drafts are protected. Headless browsers are detected separately. Cleanup keeps the most recent tab and requires at least ten idle minutes for the others. If the managed pool is full and no tab is safe to reuse, inspect the dedicated browser after `NO_SAFE_TAB`.
+- Task status includes a page-based `wait_reason`. Before text appears it distinguishes `awaiting_response`, `thinking`, `generating`, `page_stalled` and `empty_response` (completion controls without readable text). Other signals include `connection_lost` and `extraction_failed`. The field clears when text appears. These observations cannot identify the server-side cause. Poll the same task and check the original conversation after a read failure.
 
 **Queueing and timeouts**
 

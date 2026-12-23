@@ -2,6 +2,13 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.6.1] - 2026-12-23
+
+- Coordinate session keys, conversation IDs, CDP targets and tab slots between local MCP processes on one browser port. Recover locks only after the owning process exits.
+- Restrict automatic navigation and idle cleanup to untouched plugin-created tabs. Preserve foreground tabs, ongoing generations, drafts and recognized attachment previews.
+- Verify every prompt after typing and just before sending. Limit line-by-line fallback to a verified loss of line breaks.
+- Report page-based `wait_reason` values while waiting for text, including connection and extraction failures. Preserve soft deadlines and never automatically resend.
+
 ## [3.6.0] - 2026-12-23
 
 - Observe response changes with bounded polling as a fallback. Confirm stable text after 800 ms when the current turn, generation and completion controls agree. Keep the 2400 ms check for uncertain signals, attachments and reconnects.
