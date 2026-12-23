@@ -93,7 +93,7 @@ try {
       Write-Host "Recovered previous installation after an interrupted upgrade."
     }
   }
-  Write-Host "Installing Gemini Collab (v3.5.1) to $target (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
+  Write-Host "Installing Gemini Collab (v3.6.0) to $target (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
   [void][IO.Directory]::CreateDirectory($stage)
   $snapshot = Get-UpgradeSnapshot $target
   $InstallDir = $stage

@@ -29,6 +29,7 @@ function fixture(t, { initial = home, answerAt = 5, route, user = prompt, clockS
   };
   const run = (extra = {}) => executePromptOnPage({
     page, prompt, onProgress: p => state.progress.push(p),
+    observeChanges: false,
     sleepFn: async () => {
       if (!state.sends) return;
       now += clockStep;
@@ -39,6 +40,80 @@ function fixture(t, { initial = home, answerAt = 5, route, user = prompt, clockS
   });
   return { run, state, page, advance: ms => { now += ms; } };
 }
+
+function withActions(t, change = () => ({})) {
+  const f = fixture(t, { initial: home + "/abc", clockStep: 200 });
+  const evaluate = f.page.evaluate;
+  f.page.evaluate = async () => {
+    const snap = await evaluate();
+    return { ...snap, userCount: snap.count, completionReady: !snap.isGenerating && !!snap.count,
+      ...change(f.state.samples) };
+  };
+  return f;
+}
+
+test("verified current-turn controls shorten the final wait only after observed generation", async t => {
+  const f = withActions(t);
+  const result = await f.run();
+  assert.equal(result.timing.finalize_ms, 800);
+  assert.equal(result.completion_method, "verified_actions");
+  assert.equal(f.state.sends, 1);
+});
+
+test("observation failure falls back to polling without losing a turn or resending", async t => {
+  const f = fixture(t, { initial: home + "/abc", clockStep: 600 });
+  const evaluate = f.page.evaluate;
+  let attempts = 0;
+  f.page.evaluate = async (fn, options) => {
+    if (options?.beforeCount === 0) {
+      attempts++;
+      throw new Error("observer unavailable");
+    }
+    return evaluate();
+  };
+  const result = await f.run({ observeChanges: true });
+  assert.equal(result.response, "finished");
+  assert.equal(attempts, 1);
+  assert.equal(f.state.sends, 1);
+});
+
+test("disappearing controls and a late formula reset fast confirmation", async t => {
+  const f = withActions(t, n => n < 11
+    ? { completionReady: n === 5, text: n >= 5 ? "partial" : "" }
+    : { text: "answer with formula" });
+  const result = await f.run({ isCancelled: () => f.state.samples > 30 });
+  assert.equal(result.response, "answer with formula");
+  assert.equal(result.timing.finalize_ms, 800);
+});
+
+test("an instant answer with no observed generation still needs full stability", async t => {
+  const f = withActions(t, () => ({ isGenerating: false, completionReady: true }));
+  const result = await f.run({ isCancelled: () => f.state.samples > 30 });
+  assert.equal(result.timing.finalize_ms, 2400);
+  assert.equal(result.completion_method, "stable_text");
+});
+
+test("a pause during generation cannot finish even with visible controls", async t => {
+  const f = withActions(t, n => n >= 5 && n < 25
+    ? { isGenerating: true, completionReady: true, text: "incomplete" } : {});
+  const result = await f.run({ isCancelled: () => f.state.samples > 40 });
+  assert.equal(result.response, "finished");
+  assert.equal(result.timing.finalize_ms, 800);
+  assert.equal(f.state.samples, 29);
+});
+
+test("editing the final answer with controls present restarts confirmation", async t => {
+  const f = withActions(t, n => n >= 5 && n < 8 ? { text: "first paragraph" } : {});
+  const result = await f.run();
+  assert.equal(result.response, "finished");
+  assert.equal(f.state.samples, 12);
+  assert.equal(result.timing.finalize_ms, 800);
+});
+
+test("a second user turn in the same chat cannot complete our request", async t => {
+  const f = withActions(t, n => n < 6 ? {} : { count: 2, userCount: 2, turns: [{ user: "other" }] });
+  await assert.rejects(f.run({ isCancelled: () => f.state.samples > 30 }), /CONVERSATION_MISMATCH/);
+});
 
 test("a cold snapshot failure records the exact stage before any submission", async t => {
   const f = fixture(t, { initial: home + "/abc" });
@@ -241,6 +316,7 @@ test("disconnected poll recovers on the same turn without another submission", a
   const result = await f.run({ reconnectPage: async () => f.recovered, onPhase: phase => phases.push(phase) });
   assert.equal(result.response, "recovered");
   assert.equal(result.reconnect_count, 1);
+  assert.equal(result.completion_method, "stable_text");
   assert.deepEqual(phases.slice(-2), ["reconnecting", "waiting"]);
   assert.equal(f.state.sends, 1);
 });
@@ -305,7 +381,7 @@ test("an already confirmed Neon high selection does not require opening the menu
   assert.equal(clicks, 0);
 });
 
-test("an expanded submenu is not toggled shut and a detached option is retried", async () => {
+test("keyboard expansion tolerates blocked hover and a detached option is retried", async () => {
   let open = false, expanded = false, selected = false, attempts = 0;
   const menu = {
     first() { return this; },
@@ -320,8 +396,10 @@ test("an expanded submenu is not toggled shut and a detached option is retried",
     filter({ hasText }) {
       if (hasText.test("思考等级")) return {
         first() { return this; },
-        async hover() { expanded = true; },
-        async click() { assert.fail("hover already expanded the submenu"); },
+        async getAttribute() { return String(expanded); },
+        async press(key) { assert.equal(key, "ArrowRight"); expanded = true; },
+        async hover() { throw new Error("pointer intercepted"); },
+        async click() { assert.fail("already expanded the submenu"); },
       };
       assert.ok(!hasText.test("低\n快速、高效"));
       assert.ok(hasText.test("高\n超级详尽"));
@@ -346,8 +424,8 @@ test("an expanded submenu is not toggled shut and a detached option is retried",
   assert.equal(open, false);
 });
 
-test("default low thinking can be confirmed from the parent menu", async () => {
-  let open = false;
+test("default low is confirmed from the parent menu and waits out its closing animation", async () => {
+  let open = false, closing = false;
   const menu = {
     first() { return this; },
     async isVisible() { return true; },
@@ -357,13 +435,16 @@ test("default low thinking can be confirmed from the parent menu", async () => {
   const options = {
     first() { return this; },
     async isVisible() { return open; },
-    async waitFor() { assert.ok(open); },
+    async waitFor({ state }) {
+      if (state === "hidden" && closing) open = false;
+      else assert.ok(open);
+    },
     filter() { return this; },
     async innerText() { return "思考等级\n低\nkeyboard_arrow_right"; },
   };
   const page = {
     url: () => home,
-    keyboard: { async press() { open = false; } },
+    keyboard: { async press() { closing = true; } },
     locator: selector => selector.includes("bard-mode") ? menu : options,
   };
   const result = await switchModelAndThinking(page, "neon", "low");

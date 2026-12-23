@@ -12,10 +12,10 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.1"><img src="https://img.shields.io/badge/v3.5.1-111827?style=flat-square&labelColor=090D16" alt="v3.5.1" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.0"><img src="https://img.shields.io/badge/v3.6.0-111827?style=flat-square&labelColor=090D16" alt="v3.6.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
-  <a href="#reference"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
-  <a href="./server/test"><img src="https://img.shields.io/badge/74%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="74 Tests Passing" /></a>
+  <a href="#reference"><img src="https://img.shields.io/badge/12%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="12 MCP Tools" /></a>
+  <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
 
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.5.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.1)** adds startup diagnostics, review location checks and Windows upgrade recovery. A slow task tab is rechecked before another selection attempt. Prompts are never automatically resent. [See all changes](./CHANGELOG.md).
+> **[v3.6.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.0)** adds faster confirmation for verified replies, optional automatic thinking levels in Neon Chat and local performance metrics. Task mode remains the default. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -133,7 +133,7 @@ flowchart TB
     subgraph LOCAL["Local Control Plane"]
         direction LR
         AGY["Antigravity<br/>Local Writer · Shell · Tests · Git"]
-        MCP["gemini-collab_edge MCP<br/>11 Tools · Singleton CDP"]
+        MCP["gemini-collab_edge MCP<br/>12 Tools · Singleton CDP"]
         PACK["context-packer.mjs<br/>git_diff · Line Slicing · Secret Redactor"]
         STORE["session-store.mjs · task-queue.mjs<br/>Session bindings · Scheduling"]
         AGY <--> MCP
@@ -154,13 +154,14 @@ flowchart TB
 </details>
 
 <details>
-<summary><strong>All 11 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
+<summary><strong>All 12 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
 
 <br />
 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
 | `gemini_web_doctor` | Environment self-check & live DOM selector canary | — |
+| `gemini_web_metrics` | Local timing percentiles, success, reconnect recovery and incremental file reuse for the last 100 requests | — |
 | `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
 | `gemini_web_launch` | Launch or reuse an isolated Chrome or Edge window | `url`, `browser` (`auto`/`edge`/`chrome`) |
 | `gemini_web_task_start` | **Default entry point**: queue a background task and return `task_id` (or `response` immediately if completed within `wait_seconds`) | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
@@ -173,6 +174,19 @@ flowchart TB
 | `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key`, `project_root` |
 
 Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`.
+
+#### Response timing and thinking levels in v3.6.0
+
+Task UI remains the default. To choose a level per prompt in Neon Chat, pass these arguments.
+
+```json
+{ "prompt": "Use inclusion-exclusion to solve this math problem. How many integers from 1 to 100 are divisible by 3 or 5?", "ui_mode": "chat", "model": "neon", "thinking_level": "auto" }
+```
+
+- Local rules favor low for short questions and translation, medium for routine coding and high for math, architecture or reviews. Explicit levels take precedence. An auto choice does not become a fixed session preference. Task UI manages thinking internally and reports task.
+- `completion_method` is `verified_actions` after observed generation, a matching prompt and at least 800 ms of stable text and completion controls. Missing signals, attachments and reconnects use `stable_text` with at least 2400 ms of stability. Page changes trigger a fresh check and never resend a prompt.
+- Call `gemini_web_metrics` without arguments. Each finished worker counts once regardless of polling. Success and reconnect recovery rates exclude cancellations. Reuse is reused files divided by reused plus included files on successful incremental requests. Empty rates and percentiles are null.
+- P50 and P95 use nearest ranks on successful requests. `overhead_ms` subtracts page-observed first text and generation from total time, leaving queueing, setup, submission and completion checks. The in-memory window holds only numbers and fixed categories and clears on restart.
 
 #### Project reviews in v3.5.0
 
@@ -249,7 +263,7 @@ Use `wait_seconds: 0` to get a task ID immediately. Poll `gemini_web_task_status
 | `GEMINI_EDGE_PROFILE` | `~/.gemini/<brand>-gemini-profile` | Optional explicit profile path (auto-isolated per browser brand) |
 | `GEMINI_DEFAULT_UI_MODE` | `task` | Default Gemini Web composer tab on new chats (`task` selects the "任务" tab / `chat` selects "对话") |
 | `GEMINI_DEFAULT_MODEL` | `neon` | Default model (`neon` / `auto` / `helium`) |
-| `GEMINI_DEFAULT_THINKING` | `high` | Default Neon thinking (`high` / `medium` / `low`) |
+| `GEMINI_DEFAULT_THINKING` | `high` | Default Neon thinking (`high` / `medium` / `low` / `auto`) |
 | `GEMINI_DEFAULT_CALL_MODE` | `task` | Default mode for `gemini_web_ask` (`task` non-blocking background task / `sync` single-call wait) |
 | `GEMINI_MAX_TABS` | `3` | Concurrent tab cap (1–4) |
 

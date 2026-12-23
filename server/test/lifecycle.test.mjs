@@ -84,7 +84,8 @@ function mockPage() {
         if (selector.includes("stop-button")) state.stops++;
       },
     }),
-    async evaluate() {
+    async evaluate(fn, options) {
+      if (options?.beforeCount !== undefined) return true;
       state.samples++;
       const current = state.samples > 7;
       return { count: current ? 2 : 1, text: current ? "new" : "old", isGenerating: state.samples === 2 };

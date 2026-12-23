@@ -75,6 +75,20 @@ test("all-blocked paths fail closed in history and unstaged changes", async (t) 
   }
 });
 
+test("doctor can skip loading tabs but never bypasses a login prompt", async () => {
+  const page = (url, data) => ({
+    url: () => url, title: async () => "", isClosed: () => false,
+    evaluate: async () => data,
+  });
+  const loading = page(home, {});
+  const ready = page(home + "/test", { hasEditor: true });
+  assert.equal(await edge.inspectDoctorPages([page("https://example.invalid", {})]), null);
+  assert.equal((await edge.inspectDoctorPages([loading, ready])).ready, true);
+  assert.equal((await edge.inspectDoctorPages([loading])).state, "loading_or_unrecognized");
+  const login = page(home, { isLoggedOut: true });
+  assert.equal((await edge.inspectDoctorPages([login, ready])).logged_in, false);
+});
+
 test("readiness and diagnostics agree when a hidden editor precedes the live composer", async t => {
   const hidden = { getBoundingClientRect: () => ({ width: 0, height: 0 }) };
   const shown = { getBoundingClientRect: () => ({ width: 100, height: 80 }) };
@@ -241,6 +255,17 @@ test("extractTurns deduplicates KaTeX formulas and ignores stray thought-only tu
   };
 
   const doneSnap = await runWithList(completedTurn);
+  assert.equal(doneSnap.completionReady, false);
+  const controls = elem("div", { query: sel => sel.includes("button") ? elem("button") : null });
+  const withControls = { ...completedTurn,
+    querySelector: sel => sel.includes("chat-response-action-bar") ? controls : null };
+  assert.equal((await runWithList(withControls)).completionReady, true);
+  assert.equal((await runWithList({ ...withControls, querySelector: sel =>
+    sel.includes(".math-block:empty") ? elem("div") : withControls.querySelector(sel) })).completionReady, false);
+  assert.equal((await runWithList({ ...withControls, querySelector: sel =>
+    sel.includes("img") ? elem("img") : withControls.querySelector(sel) })).completionReady, false);
+  controls.querySelector = sel => sel.includes("copy-button") ? elem("button") : null;
+  assert.equal((await runWithList(withControls)).completionReady, false);
   assert.deepEqual(await runWithList(completedTurn, "data-testid"), doneSnap);
   assert.equal(doneSnap.isGenerating, false);
   assert.equal(doneSnap.turns[0].user, "math q\nnext line\n\n  1\n  2");

@@ -12,10 +12,10 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.1"><img src="https://img.shields.io/badge/v3.5.1-111827?style=flat-square&labelColor=090D16" alt="v3.5.1" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.0"><img src="https://img.shields.io/badge/v3.6.0-111827?style=flat-square&labelColor=090D16" alt="v3.6.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
-  <a href="#技术参考"><img src="https://img.shields.io/badge/11%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="11 MCP Tools" /></a>
-  <a href="./server/test"><img src="https://img.shields.io/badge/74%20Tests%20Passing-111827?style=flat-square&labelColor=090D16" alt="74 Tests Passing" /></a>
+  <a href="#技术参考"><img src="https://img.shields.io/badge/12%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="12 MCP Tools" /></a>
+  <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
 
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.5.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.5.1)** 新增冷启动失败诊断、审查位置校验和 Windows 升级回滚。任务模式切换超时后会先核对选中状态，插件不会自动重发问题。[查看完整更新](./CHANGELOG.md)
+> **[v3.6.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.0)** 缩短了已核实回复的确认时间，新增 Neon 对话自动思考等级和本地性能统计。默认仍使用任务模式。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -133,7 +133,7 @@ flowchart TB
     subgraph LOCAL["本地主控层（Antigravity + MCP）"]
         direction LR
         AGY["Antigravity<br/>本地唯一写手 · 终端 · 测试 · Git"]
-        MCP["gemini-collab_edge MCP<br/>11 个工具 · 单例 CDP 复用"]
+        MCP["gemini-collab_edge MCP<br/>12 个工具 · 单例 CDP 复用"]
         PACK["context-packer.mjs<br/>git_diff · 行切片 · 密钥脱敏"]
         STORE["session-store.mjs · task-queue.mjs<br/>会话绑定 · 任务调度"]
         AGY <--> MCP
@@ -154,13 +154,14 @@ flowchart TB
 </details>
 
 <details>
-<summary><strong>全部 11 个 MCP 工具（<code>gemini-collab_edge</code>）</strong></summary>
+<summary><strong>全部 12 个 MCP 工具（<code>gemini-collab_edge</code>）</strong></summary>
 
 <br />
 
 | 工具名 | 核心用途 | 关键参数 |
 | :--- | :--- | :--- |
 | `gemini_web_doctor` | 一键环境自检与实时 DOM 选择器金丝雀检测 | — |
+| `gemini_web_metrics` | 本进程最近 100 次请求的耗时分位数、成功率、重连恢复率和增量文件复用率 | — |
 | `gemini_web_status` | 检查 Edge 状态、登录态、当前模型、标签数、任务数与可选截图 | `screenshot_path` |
 | `gemini_web_launch` | 拉起或复用专属隔离 Chrome 或 Edge 窗口 | `url`, `browser`（`auto`/`edge`/`chrome`） |
 | `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
@@ -173,6 +174,19 @@ flowchart TB
 | `gemini_web_new_chat` | 开启新对话并可选清空指定 `session_key` 绑定 | `session_key`, `project_root` |
 
 内置 `preset` 模板包括 `draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`review_structured`、`arch_critique`、`bug_diagnosis`、`multimodal_ui` 和 `generate_image`。
+
+#### v3.6.0 的响应时间与思考等级
+
+默认仍使用任务模式。要让 Neon 对话按本次问题选择思考等级，可以传入以下参数。
+
+```json
+{ "prompt": "用容斥原理求解这道数学题，从 1 到 100 有多少个整数能被 3 或 5 整除？", "ui_mode": "chat", "model": "neon", "thinking_level": "auto" }
+```
+
+- 插件在本机按提示词和任务类型估算难度。短问答和翻译倾向 low，常规编程倾向 medium，数学、架构和审查倾向 high。显式指定的等级优先。auto 不会把本次估算写成会话的固定等级。任务模式由网页控制思考过程，实际等级显示为 task。
+- `completion_method` 为 `verified_actions` 时，插件已观察到本轮生成，核对了提问和完成按钮，并等待正文和按钮稳定至少 800 毫秒。信号不足、含附件或重连后使用 `stable_text`，至少等待 2400 毫秒。网页变化只触发复查，不会重发。
+- 无参数调用 `gemini_web_metrics`。每个结束的请求只计一次，轮询不重复计数。成功率和重连恢复率排除取消项。复用率按成功增量请求中复用文件数除以复用和发送文件总数计算。没有样本时比率和分位数为 null。
+- 成功请求按最近秩法统计 P50、P95。`overhead_ms` 从总耗时中扣除页面观测的首字等待和生成时间，包含排队、浏览器准备、提交和完成确认。统计窗口只在内存中保存数值和固定类别，重启清空。
 
 #### v3.5.0 项目审查
 
@@ -249,7 +263,7 @@ flowchart TB
 | `GEMINI_EDGE_PROFILE` | `~/.gemini/<brand>-gemini-profile` | 可选自定义配置目录（默认按 Chrome/Edge 自动隔离） |
 | `GEMINI_DEFAULT_UI_MODE` | `task` | Gemini 网页新建会话默认标签模式（`task` 自动选中网页「任务」模式 / `chat`「对话」模式） |
 | `GEMINI_DEFAULT_MODEL` | `neon` | 默认模型（`neon` / `auto` / `helium`） |
-| `GEMINI_DEFAULT_THINKING` | `high` | Neon 默认思考等级（`high` / `medium` / `low`） |
+| `GEMINI_DEFAULT_THINKING` | `high` | Neon 默认思考等级（`high` / `medium` / `low` / `auto`） |
 | `GEMINI_DEFAULT_CALL_MODE` | `task` | `gemini_web_ask` 默认执行模式（`task` 非阻塞后台任务 / `sync` 单次同步等待） |
 | `GEMINI_MAX_TABS` | `3` | 最大并发标签上限（1–4） |
 

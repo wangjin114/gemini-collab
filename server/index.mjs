@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { requireGemini, geminiPath, isChat } from "./browser-safety.mjs";
+import { chooseThinking, normalizeModelAlias, RequestMetrics } from "./performance.mjs";
 import { TaskQueue } from "./task-queue.mjs";
 import { checkProject, previousContext, rememberContext, scopeRequest } from "./collaboration.mjs";
 
@@ -69,7 +70,7 @@ const DEFAULT_CALL_MODE =
 const REQUEST_ERRORS = new Set([
   "INVALID_PROJECT_ROOT", "PROJECT_CHANGED", "PROJECT_URL_CONFLICT", "RESERVED_SESSION_KEY",
   "INVALID_CONTEXT_OPTIONS", "DIFF_FAILED",
-  "INVALID_TIMEOUT", "MODEL_UNAVAILABLE", "MODEL_SELECTION_UNCONFIRMED",
+  "INVALID_THINKING_LEVEL", "INVALID_TIMEOUT", "MODEL_UNAVAILABLE", "MODEL_SELECTION_UNCONFIRMED",
   "UI_MODE_SELECTION_UNCONFIRMED", "INVALID_UI_MODE", "INVALID_CALL_MODE",
   "QUEUE_FULL", "QUEUE_TIMEOUT", "TASK_RECOVERY_WRITE_FAILED", "CANCELLED",
   "UNTRUSTED_GEMINI_URL", "CONVERSATION_MISMATCH", "CONVERSATION_BUSY",
@@ -121,14 +122,7 @@ async function ensureEdgeConnected(autoLaunch = true, url = GEMINI_HOME_URL, mar
   return { browser, ver };
 }
 
-function normalizeModelAlias(raw) {
-  if (!raw) return null;
-  const s = String(raw).trim().toLowerCase();
-  if (/自动|auto/.test(s)) return "auto";
-  if (/氦|helium|fast|快速/.test(s)) return "helium";
-  if (/neon|pro/.test(s)) return "neon";
-  return null;
-}
+const metrics = new RequestMetrics();
 
 const tabQueue = new TaskQueue(MAX_PARALLEL_TABS);
 let shuttingDown = false;
@@ -150,7 +144,13 @@ export async function runGeminiRequest(args, run = runSessionRequest) {
   const requestStarted = task?.started_ms ?? Date.now();
   let admittedAt;
   let stage = "queued", since = requestStarted, submission = "not_attempted";
+  let reconnecting = false;
+  const finish = result => {
+    metrics.record(result, reconnecting);
+    return result;
+  };
   const markStage = next => {
+    if (next === "reconnecting") reconnecting = true;
     stage = next;
     since = Date.now();
     if (next === "submitting") submission = "uncertain";
@@ -180,15 +180,15 @@ export async function runGeminiRequest(args, run = runSessionRequest) {
   try {
     const result = await withSession(args.storageKey, () =>
       run({ ...args, requestStarted, admittedAt, markStage }), options);
-    if (result.ok || result.error === "CANCELLED") return result;
-    return { ...result, failure: failure("reported_error") };
+    return finish(result.ok || result.error === "CANCELLED"
+      ? result : { ...result, failure: failure("reported_error") });
   } catch (err) {
     const error = requestError(err, "TASK_EXCEPTION");
     const info = failure(error === "TASK_EXCEPTION" ? failureCause(err) : "reported_error");
     const advice = submission === "not_attempted"
       ? "No send attempted. Check gemini_web_doctor."
       : "Check the original chat before retrying.";
-    return { ok: false, error, failure: info, message: `${error} during ${stage} (${info.cause}). ${advice}` };
+    return finish({ ok: false, error, failure: info, message: `${error} during ${stage} (${info.cause}). ${advice}` });
   }
 }
 
@@ -264,14 +264,18 @@ async function runSessionRequest({
     resolvedUrl ||= bound?.conversation_url;
     effectiveUiMode ||= bound?.ui_mode;
     effectiveModel ||= normalizeModelAlias(bound?.model) || bound?.model;
-    effectiveThinking ||= bound?.thinking_level;
+    if (bound?.thinking_level !== "task") effectiveThinking ||= bound?.thinking_level;
   }
 
   if (resolvedUrl) requireGemini(resolvedUrl);
   const fresh = new_chat || (!resolvedUrl && Boolean(session_key || dedicated_tab));
   effectiveUiMode = effectiveUiMode || DEFAULT_UI_MODE;
   effectiveModel = effectiveModel || DEFAULT_MODEL;
-  effectiveThinking = effectiveThinking || DEFAULT_THINKING;
+  effectiveThinking ||= DEFAULT_THINKING;
+  const selectedThinking = chooseThinking({
+    requested: effectiveThinking, model: effectiveModel, uiMode: effectiveUiMode,
+    prompt, preset, context_files, git_diff, attachments,
+  });
 
   if (taskRef) updateTask(taskRef.task_id, {
     phase: "connecting", requested_model: effectiveModel,
@@ -358,7 +362,7 @@ async function runSessionRequest({
       attachments: attCheck.valid,
       uiMode: effectiveUiMode,
       model: effectiveModel,
-      thinkingLevel: effectiveThinking,
+      thinkingLevel: selectedThinking,
       fallbackModel: fallback_model,
       stallSeconds: stall_seconds,
       timeoutSeconds: timeout_seconds,
@@ -387,7 +391,10 @@ async function runSessionRequest({
           conversation_url: result.conversation_url,
           ui_mode: result.ui_mode || effectiveUiMode || DEFAULT_UI_MODE,
           model: normalizeModelAlias(result.active_model) || effectiveModel || DEFAULT_MODEL,
-          thinking_level: result.thinking_level || effectiveThinking,
+          // A one-off auto choice must not become a fixed preference for later turns.
+          thinking_level: effectiveThinking === "auto"
+            ? (!new_chat && bound?.thinking_level !== "task" && bound?.thinking_level) || DEFAULT_THINKING
+            : effectiveThinking,
           last_prompt_preview: redactSecrets(prompt).text.slice(0, 120),
         }, { expectedUrl: bound?.conversation_url ?? null, increment: true });
       } catch (err) {
@@ -406,6 +413,8 @@ async function runSessionRequest({
     }
     return {
       ...result,
+      requested_thinking: effectiveThinking,
+      ...(effectiveThinking === "auto" ? { selected_thinking: selectedThinking } : {}),
       session_key: session_key || null,
       preset: preset || null,
       context_packing:
@@ -563,6 +572,9 @@ async function handleLaunch({ url, browser: requestedBrowser } = {}) {
 }
 
 async function prepareRequest(args) {
+  if (args.thinking_level !== undefined && !["low", "medium", "high", "auto"].includes(args.thinking_level)) {
+    throw new Error("INVALID_THINKING_LEVEL");
+  }
   const scoped = await scopeRequest(args);
   if (!["full", "smart", "incremental"].includes(args.context_mode ?? "full") ||
       (args.context_mode === "incremental" && (!scoped.storageKey || args.conversation_url)) ||
@@ -640,6 +652,9 @@ function trackResult(task, work) {
       // Keep file paths in memory, out of task lists and recovery markers.
       const details = {
         failure: res.failure,
+        completion_method: res.completion_method,
+        selected_thinking: res.selected_thinking,
+        requested_thinking: res.requested_thinking ?? task.requested_thinking,
         review: res.review,
         review_warning: res.review_warning,
         context_packing: res.context_packing,
@@ -1008,9 +1023,9 @@ const COMMON_TASK_PROPERTIES = {
   },
   thinking_level: {
     type: "string",
-    enum: ["low", "medium", "high"],
+    enum: ["low", "medium", "high", "auto"],
     description:
-      "Optional thinking level override when using `neon` (`high` default when not resuming a bound session).",
+      "Neon Chat thinking override (default high). auto selects locally per prompt. Task UI uses native thinking.",
   },
   fallback_model: {
     type: "string",
@@ -1041,7 +1056,7 @@ const COMMON_TASK_PROPERTIES = {
 };
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.5.1" },
+  { name: "gemini-edge-mcp", version: "3.6.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -1062,6 +1077,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
         },
       },
+    },
+    {
+      name: "gemini_web_metrics",
+      description:
+        "Read in-memory statistics for the last 100 finished requests in this process. Timing percentiles include successful requests only. Rates exclude cancellations. No browser access.",
+      inputSchema: { type: "object", additionalProperties: false, properties: {} },
     },
     {
       name: "gemini_web_doctor",
@@ -1254,6 +1275,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     let result;
     if (name === "gemini_web_status") {
       result = await handleStatus(args);
+    } else if (name === "gemini_web_metrics") {
+      result = metrics.snapshot();
     } else if (name === "gemini_web_doctor") {
       result = { ...await runDoctorDiagnostics(), ...taskMetrics() };
     } else if (name === "gemini_web_launch") {

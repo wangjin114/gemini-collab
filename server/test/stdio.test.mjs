@@ -16,6 +16,9 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     }),
     request(undefined, "notifications/initialized", {}),
     request(2, "tools/list", {}),
+    request(4, "tools/call", { name: "gemini_web_metrics", arguments: {} }),
+    request(5, "tools/call", { name: "gemini_web_ask",
+      arguments: { prompt: "test", mode: "sync", thinking_level: "other", auto_launch: false } }),
     request(3, "tools/call", {
       name: "gemini_web_ask",
       arguments: { prompt: "test", conversation_url: "https://example.invalid/app", auto_launch: false },
@@ -40,7 +43,10 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     assert.equal(JSON.parse(readFileSync(new URL(file, import.meta.url), "utf8")).version, version);
   }
   const tools = replies.get(2).tools;
-  assert.equal(new Set(tools.map((tool) => tool.name)).size, 11);
+  assert.equal(new Set(tools.map((tool) => tool.name)).size, 12);
+  assert.ok(tools.some(tool => tool.name === "gemini_web_metrics"));
+  assert.equal(JSON.parse(replies.get(4).content[0].text).requests, 0);
+  assert.equal(JSON.parse(replies.get(5).content[0].text).error, "INVALID_THINKING_LEVEL");
   const schema = tools.find((tool) => tool.name === "gemini_web_task_start").inputSchema;
   assert.deepEqual(schema.properties.priority.enum, ["low", "normal", "high"]);
   assert.equal(schema.properties.queue_timeout_seconds.default, 0);
@@ -54,6 +60,7 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
   );
   for (const name of ["gemini_web_task_start", "gemini_web_ask"]) {
     const props = tools.find(t => t.name === name).inputSchema.properties;
+    assert.deepEqual(props.thinking_level.enum, ["low", "medium", "high", "auto"]);
     assert.deepEqual(props.context_mode.enum, ["full", "smart", "incremental"]);
     assert.equal(props.context_mode.default, "full");
     assert.ok(props.preset.enum.includes("review_structured"));

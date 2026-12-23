@@ -2,6 +2,13 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.6.0] - 2026-12-23
+
+- Observe response changes with bounded polling as a fallback. Confirm stable text after 800 ms when the current turn, generation and completion controls agree. Keep the 2400 ms check for uncertain signals, attachments and reconnects.
+- Reject a newer turn in the same conversation. Let the doctor check another Gemini tab when the first is still loading.
+- Add opt-in local thinking selection with `thinking_level: "auto"` for Neon Chat. Task UI remains the default and manages its own thinking.
+- Add `gemini_web_metrics` with page-observed timing percentiles, outcomes, reconnect recovery, incremental file reuse and applied settings for the last 100 finished requests. Statistics live in memory only.
+
 ## [3.5.1] - 2026-12-22
 
 - Report the failure stage, cause, elapsed time and submission state for individual requests.

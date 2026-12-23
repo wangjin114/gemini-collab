@@ -3,7 +3,7 @@ name: gemini-collab
 description: Orchestrate practical dual-agent work sharing between Antigravity (local workspace, edits, shell, tests, git) and the dedicated Google Chrome or Microsoft Edge Gemini Web MCP (`gemini-collab_edge`, persistent browser login). Defaults to async background task mode (`gemini_web_task_start` + `gemini_web_task_status`, with `gemini_web_ask` also defaulting to `mode: "task"`) so deep-thinking turns never block or hit MCP client timeouts. Supports customizable division of labor (`rules/AGENTS.local.md` / `-CollabMode`), image generation and editing (`generate_image`), queued background tasks with priorities and interruption reporting, `session_key` auto-binding with model inheritance, sidebar chat search/read, native multimodal file/image uploads (`attachments`), automatic local `context_files` and `git_diff` packing + symlink/binary-safe secret redaction, clean LaTeX/Markdown extraction, `gemini_web_doctor` diagnostics, collaboration presets, and Neon high-thinking defaults.
 ---
 
-# Antigravity + Gemini Web (Chrome & Edge v3.5.0) Runbook
+# Antigravity + Gemini Web (Chrome & Edge v3.6.0) Runbook
 
 **Default Mode: Gemini Web "任务" (Task) UI Tab (`ui_mode: "task"`) + Async Background Task Execution (`gemini_web_task_start` / `mode: "task"`).** On every new conversation, the server automatically selects Gemini Web's `"任务"` composer tab (`ui_mode: "task"`, paired with `Neon`), which executes structured reasoning far faster and more reliably than `"对话"` (`ui_mode: "chat"`). MCP calls also default to non-blocking task mode (`gemini_web_task_start` + `gemini_web_task_status`; `gemini_web_ask` defaults to `mode: "task"`). Use a distinct `session_key` for independent work. An unknown key starts fresh on send and returns `SESSION_NOT_FOUND` on read. Poll `gemini_web_task_status` until terminal. Never retry an ambiguous send automatically.
 
@@ -21,7 +21,7 @@ On task failure, inspect `failure.stage` and `failure.submission`. If the send w
 
 Use `preset: "review_structured"` for `review.summary` and `review.findings`. Check `location_verified` for each finding. On `UNVERIFIED_REVIEW_LOCATION`, confirm the path and line against the supplied code before acting. On any `review_warning` inspect the original response. Never interpret a format error as a clean review.
 
-## Full Toolset (11 Tools on `gemini-collab_edge`)
+## Full Toolset (12 Tools on `gemini-collab_edge`)
 
 1. `gemini_web_doctor`: One-call health check and live DOM selector canary (Node >=20, Chrome/Edge binary detection, CDP browser ownership, login state, editor/model-picker/file-input selectors).
 2. `gemini_web_status`: Check Chrome/Edge CDP, login state, active model, open tab count, saved `session_key` count, running tasks; optional `screenshot_path` diagnostic capture.
@@ -34,6 +34,7 @@ Use `preset: "review_structured"` for `review.summary` and `review.findings`. Ch
 9. `gemini_web_read_chat`: Read the latest reply or last N turns of a `conversation_url` or `session_key` as clean Markdown (including generated image links).
 10. `gemini_web_read_last`: Read the latest reply on the active tab.
 11. `gemini_web_new_chat`: Open a fresh chat and optionally clear a bound `session_key`.
+12. `gemini_web_metrics` returns process-local P50/P95 timings and outcome rates for up to 100 finished requests. Polling does not add samples.
 
 ## High-Leverage Patterns
 
@@ -57,6 +58,7 @@ Pass `attachments: ["C:/path/to/screenshot.png"]` with `preset: "multimodal_ui"`
 
 ### Pattern 6: Deep Thinking with Optional Stall Fallback
 - Defaults to `model: "neon"` + `thinking_level: "high"` on new chats; resumes the bound model when continuing an existing `session_key`.
+- With `ui_mode: "chat"` and Neon, opt into `thinking_level: "auto"` per request. Check `selected_thinking` for the local estimate and `thinking_level` for the actual setting. Task UI controls its own thinking.
 - Default response wait is 1800 seconds. Set `timeout_seconds: 0` for unlimited waiting. If a synchronous call returns a running task, keep polling its ID. A slow response never triggers resubmission. Optional fallback only applies before submission.
 
 ## Customizing Division of Labor

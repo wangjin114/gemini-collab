@@ -24,6 +24,7 @@ function gate() {
 test("a synchronous deadline hands off the original turn without running another worker", async () => {
   const hold = gate();
   const details = {
+    completion_method: "verified_actions", requested_thinking: "auto", selected_thinking: null,
     review: { summary: "clean", findings: [] },
     ui_mode: "task", thinking_level: "task", input_method: "bulk",
     timing: { queue_ms: 0, first_text_ms: 100, total_ms: 1800200 },

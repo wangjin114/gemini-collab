@@ -1,6 +1,6 @@
 {
   "name": "gemini-edge-mcp",
-  "version": "3.5.1",
+  "version": "3.6.0",
   "scripts": {
     "test": "node --test"
   },

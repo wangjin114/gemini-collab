@@ -550,6 +550,7 @@ const domSelectors = {
   stop: 'button[data-test-id="stop-button"], button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop',
   responses: outermost('[data-test-id="model-response"], [data-testid="model-response"], model-response'),
   users: outermost('[data-test-id="user-query"], [data-testid="user-query"], user-query'),
+  actions: '[data-testid="chat-response-action-bar"]',
   fallback: "message-content",
 };
 
@@ -769,6 +770,17 @@ export async function inspectPageState(page) {
   };
 }
 
+export async function inspectDoctorPages(pages) {
+  let loading = null;
+  for (const page of pages) {
+    if (page.isClosed() || !geminiPath(page.url())) continue;
+    const state = await inspectPageState(page);
+    if (state.state !== "loading_or_unrecognized") return state;
+    loading ??= state;
+  }
+  return loading;
+}
+
 export async function runDoctorDiagnostics() {
   const nodeMajor = Number(process.versions.node.split(".")[0]);
   const browsers = findAllBrowsers();
@@ -845,10 +857,8 @@ export async function runDoctorDiagnostics() {
     return report;
   }
   const pages = browser.contexts()[0]?.pages() || [];
-  const geminiPage = pages.find(
-    (p) => !p.isClosed() && geminiPath(p.url())
-  );
-  if (!geminiPage) {
+  const state = await inspectDoctorPages(pages);
+  if (!state) {
     report.checks.gemini_page = { ok: false, state: "no_gemini_tab" };
     report.recommendations.push(
       "Open https://gemini.google.com/app via gemini_web_launch or gemini_web_new_chat."
@@ -857,7 +867,6 @@ export async function runDoctorDiagnostics() {
     return report;
   }
 
-  const state = await inspectPageState(geminiPage);
   report.checks.gemini_page = {
     ok: state.ready,
     state: state.state,
@@ -993,7 +1002,9 @@ export async function switchModelAndThinking(
   const closeMenu = async () => {
     for (let i = 0; i < 2 && await items.first().isVisible().catch(() => false); i++) {
       await page.keyboard.press("Escape").catch(() => {});
-      await sleep(120);
+      // A closing menu remains visible during its exit animation. Do not
+      // reuse its detached options when the next turn changes levels.
+      await items.first().waitFor({ state: "hidden", timeout: 650 }).catch(() => {});
     }
   };
   const openMenu = async () => {
@@ -1028,13 +1039,21 @@ export async function switchModelAndThinking(
         if (summary && labelRx.test(summary) && modelRx.test(await label())) {
           return applied(await label());
         }
-        await trigger.hover({ timeout: 2000 });
+        // Overlapping exit animations can intercept hover in a background tab.
+        if (await trigger.getAttribute("aria-expanded") !== "true") {
+          await trigger.press("ArrowRight", { timeout: 1500 });
+        }
         // "低 快速、高效" also contains 高. Match a complete option title.
         const choice = items.filter({
           hasText: new RegExp("^(?:\\s*check_small)?\\s*(?:" + level + ")(?=\\s|$|超级详尽|深度适中|快速)", "i"),
         }).first();
         if (!(await choice.waitFor({ state: "visible", timeout: 800 }).then(() => true, () => false))) {
-          if (await trigger.getAttribute("aria-expanded") !== "true") await trigger.click({ timeout: 1500 });
+          if (await trigger.getAttribute("aria-expanded") !== "true") {
+            await trigger.hover({ timeout: 1500 });
+            if (await trigger.getAttribute("aria-expanded") !== "true" && !(await choice.isVisible())) {
+              await trigger.click({ timeout: 1500 });
+            }
+          }
         }
         await choice.click({ timeout: 2500 });
       }
@@ -1299,6 +1318,11 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
     }
 
     const last = list[count - 1];
+    const actions = containers.length && last.querySelector(selectors.actions);
+    const completionReady = Boolean(actions &&
+      isVisible(actions.querySelector('button[data-testid="response-copy-button"]')) &&
+      isVisible(actions.querySelector('button[data-testid="response-thumbs-up-button"]')) &&
+      !last.querySelector("img, video, canvas, [aria-busy=true], .math-block:empty, .math-inline:empty"));
     const thinkingActive = Boolean(
       last.querySelector(
         '[data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], mat-progress-spinner, .thinking-indicator, .loading-indicator, [aria-busy="true"]'
@@ -1329,6 +1353,7 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
     return {
       count,
       userCount: userQueries.length,
+      completionReady,
       turns,
       text: turns[turns.length - 1]?.assistant || "",
       isGenerating: Boolean(stopBtn) || thinkingActive,
@@ -1456,6 +1481,37 @@ async function typePrompt(page, editor, prompt, check, sleepFn) {
   return bulk ? "line_fallback" : "line";
 }
 
+// A mutation only wakes the normal, URL-checked read. Keep a host deadline in
+// case Chromium throttles background timers or the document is replaced.
+async function waitForTurnChange(page, beforeCount, ms) {
+  let timer;
+  try {
+    return await Promise.race([
+      page.evaluate(({ selector, beforeCount, ms }) => new Promise(resolve => {
+        const turns = document.querySelectorAll(selector);
+        const current = turns.length > beforeCount ? turns[turns.length - 1] : null;
+        const observer = new MutationObserver(() => {
+          if (current || document.querySelectorAll(selector).length > beforeCount) finish();
+        });
+        const timeout = setTimeout(finish, ms);
+        function finish() {
+          observer.disconnect();
+          clearTimeout(timeout);
+          resolve(true);
+        }
+        observer.observe(current || document.body, {
+          subtree: true, childList: true, characterData: Boolean(current),
+        });
+      }), { selector: domSelectors.responses, beforeCount, ms }),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), ms + 100); }),
+    ]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function executePromptOnPage({
   page,
   prompt,
@@ -1472,6 +1528,7 @@ export async function executePromptOnPage({
   onPhase = () => {},
   onProgress = () => {},
   sleepFn = sleep,
+  observeChanges = true,
   reconnectPage = reconnectOriginalTab,
   requestStarted,
   admittedAt,
@@ -1587,6 +1644,10 @@ export async function executePromptOnPage({
     const normalize = (text) => String(text || "").replace(/\s+/g, " ").trim();
     const submittedText = normalize(prompt);
     let stableSince = 0;
+    let readySince = 0;
+    let sawGeneration = false;
+    let observe = observeChanges;
+    let lastUrl = expected;
     let lastText = "";
     let lastActive = submitted;
     let provisional;
@@ -1595,7 +1656,18 @@ export async function executePromptOnPage({
 
     while (true) {
       if (isCancelled()) throw new Error("CANCELLED");
-      await sleepFn(Date.now() - submitted > 60000 && !lastText ? 2000 : 600);
+      const interval = Date.now() - submitted > 60000 && !lastText ? 2000 : 600;
+      if (readySince) {
+        await sleepFn(Math.min(400, Math.max(0, 800 - (Date.now() - readySince))));
+      } else if (observe && !stableSince) {
+        const start = Date.now();
+        observe = await waitForTurnChange(page, before.count, interval) === true;
+        // Bound extraction work during a stream of tiny mutations.
+        const remaining = (observe ? 150 : interval) - (Date.now() - start);
+        if (remaining > 0) await sleepFn(remaining);
+      } else {
+        await sleepFn(interval);
+      }
       if (isCancelled()) throw new Error("CANCELLED");
       const url = page.url();
       if (/^https:\/\/(?:accounts|sorry)\.google\.com\//.test(url) || url.includes("/challenge/")) {
@@ -1638,14 +1710,23 @@ export async function executePromptOnPage({
         requireGemini(restored.url(), verifiedUrl);
         page = restored;
         reconnectCount++;
-        stableSince = 0;
+        readySince = stableSince = 0;
+        observe = false;
         onPhase("waiting");
         continue;
       }
       if (isCancelled()) throw new Error("CANCELLED");
-      if (page.url() !== url) continue; // Never combine two different page snapshots.
+      if (page.url() !== url || url !== lastUrl) {
+        readySince = stableSince = 0;
+        sawGeneration = false;
+        lastUrl = url;
+        if (page.url() !== url) continue;
+      }
       const newTurn = snap.count > before.count;
       const latestUser = normalize(snap.turns?.at(-1)?.user);
+      if (snap.count > before.count + 1 || (newTurn && snap.userCount > snap.count)) {
+        throw new Error("CONVERSATION_MISMATCH");
+      }
       if (reconnectCount && (snap.count !== before.count + 1 ||
           (snap.userCount != null && snap.userCount !== snap.count) ||
           !submittedText || latestUser !== submittedText)) {
@@ -1675,6 +1756,9 @@ export async function executePromptOnPage({
       const now = Date.now();
       const text = newTurn ? snap.text || "" : "";
       const generating = Boolean(snap.isGenerating);
+      const matched = newTurn && snap.userCount === snap.count && submittedText &&
+        latestUser === submittedText && isChat(url);
+      if (matched && generating && !snap.completionReady) sawGeneration = true;
       if (generating || text !== lastText) lastActive = now;
       const elapsed = now - submitted;
       const timeoutReached = now >= deadline;
@@ -1685,6 +1769,9 @@ export async function executePromptOnPage({
         if (text !== lastText) stableSince = 0;
         stableSince ||= now;
       }
+      const canConfirm = stableSince && matched && sawGeneration && snap.completionReady &&
+        !reconnectCount && !attachments.length;
+      readySince = canConfirm ? Math.max(stableSince, readySince || now) : 0;
       // These are observations of the page, not server-side token timestamps.
       const timing = {
         ...preparation,
@@ -1701,8 +1788,11 @@ export async function executePromptOnPage({
         slow_response: !text && elapsed >= Math.max(1, Number(stallSeconds) || 75) * 1000,
       });
 
-      if (stableSince && now - stableSince >= 2400) {
+      const verified = readySince && now - readySince >= 800;
+      if (verified || (stableSince && now - stableSince >= 2400)) {
+        if (latestUser && latestUser !== submittedText) throw new Error("CONVERSATION_MISMATCH");
         return {
+          completion_method: verified ? "verified_actions" : "stable_text",
           ok: true, conversation_url: url, ...settings, timing, reconnect_count: reconnectCount,
           active_model: modelInfo.applied_model,
           fallback_used: fallbackUsed, response_count: snap.count, response_chars: text.length,
