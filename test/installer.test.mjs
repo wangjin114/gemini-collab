@@ -21,9 +21,13 @@ test("Windows install, upgrade, preserved configuration and rollback", { skip: p
   const manifest = path.join(target, "plugin.json");
   const rules = path.join(target, "rules", "AGENTS.local.md");
   function run(dest, args = [], env = {}) {
+    // Windows treats names case-insensitively. Avoid competing NPM_CONFIG_CACHE
+    // entries when the negative test deliberately supplies an empty cache.
+    const overrides = new Set(Object.keys(env).map(key => key.toLowerCase()));
+    const inherited = Object.entries(process.env).filter(([key]) => !overrides.has(key.toLowerCase()));
     const r = spawnSync(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
       path.join(root, "install.ps1"), "-InstallDir", dest, ...args],
-      { ...options, env: { ...process.env, ...env } });
+      { ...options, env: { ...Object.fromEntries(inherited), ...env } });
     assert.ifError(r.error);
     return r;
   }
@@ -47,6 +51,7 @@ test("Windows install, upgrade, preserved configuration and rollback", { skip: p
   fs.writeFileSync(manifest, old);
   const broken = run(target, [], { npm_config_offline: "true", npm_config_cache: path.join(dir, "empty-cache") });
   assert.notEqual(broken.status, 0);
+  assert.match(broken.stdout + broken.stderr, /ENOTCACHED/);
   assert.equal(read(manifest), old);
   assert.deepEqual(json(config), cfg);
   ok(["-EdgePort", "9334"]);
