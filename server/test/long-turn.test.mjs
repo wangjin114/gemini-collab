@@ -615,3 +615,62 @@ test("selectGeminiUiMode clicks 任务 tab by default and switchModelAndThinking
   assert.equal(modelRes.applied_thinking, "task");
   assert.equal(menuClicks, 0);
 });
+
+test("combined locators avoid serial fallback probes and warm Neon low skips redundant menu open", async (t) => {
+  let editorVisibilityChecks = 0;
+  let sendVisibilityChecks = 0;
+  let sleepsBeforeSend = 0;
+  const f = fixture(t, { initial: home + "/abc", user: "line 1\nline 2" });
+  const baseLocator = f.page.locator;
+  f.page.locator = (selector) => {
+    const loc = baseLocator(selector);
+    return {
+      ...loc,
+      first() { return this; },
+      async isVisible() {
+        if (selector.includes("contenteditable")) editorVisibilityChecks++;
+        if (selector.includes("send-button")) sendVisibilityChecks++;
+        return !selector.includes("bard-mode");
+      },
+    };
+  };
+  const result = await f.run({
+    prompt: "line 1\nline 2",
+    sleepFn: async (ms) => {
+      if (!f.state.sends) { sleepsBeforeSend++; return; }
+      f.advance(ms);
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.input_method, "bulk");
+  assert.ok(editorVisibilityChecks <= 2, `expected <=2 editor visibility checks, got ${editorVisibilityChecks}`);
+  assert.equal(sendVisibilityChecks, 1);
+  assert.equal(sleepsBeforeSend, 0);
+
+  // Warm Neon low turn on same chat skips opening menu a second time when collapsed label is unchanged
+  let openCount = 0;
+  let open = false;
+  const menu = {
+    first() { return this; },
+    async isVisible() { return true; },
+    async innerText() { return "Neon"; },
+    async click() { openCount++; open = true; },
+  };
+  const options = {
+    first() { return this; },
+    async isVisible() { return open; },
+    async waitFor() { open = false; },
+    filter() { return this; },
+    async innerText() { return "思考等级\n低\nkeyboard_arrow_right"; },
+  };
+  const lowPage = {
+    url: () => home + "/warmlow",
+    keyboard: { async press() { open = false; } },
+    locator: (sel) => (sel.includes("bard-mode") ? menu : options),
+  };
+  const firstLow = await switchModelAndThinking(lowPage, "neon", "low", { uiMode: "chat" });
+  const secondLow = await switchModelAndThinking(lowPage, "neon", "low", { uiMode: "chat" });
+  assert.equal(firstLow.applied_thinking, "low");
+  assert.equal(secondLow.applied_thinking, "low");
+  assert.equal(openCount, 1);
+});

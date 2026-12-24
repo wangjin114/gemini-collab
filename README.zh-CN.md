@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.1"><img src="https://img.shields.io/badge/v3.6.1-111827?style=flat-square&labelColor=090D16" alt="v3.6.1" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.7.0"><img src="https://img.shields.io/badge/v3.7.0-111827?style=flat-square&labelColor=090D16" alt="v3.7.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/12%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="12 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.6.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.1)** 支持多个客户端安全共用专属浏览器，保护未发送的草稿，并在等待正文时显示网页状态。[查看完整更新](./CHANGELOG.md)
+> **[v3.7.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.7.0)** 大幅压缩热启动输入与提交耗时，新增按需开启的 `routing_mode: "auto"` 智能模型与界面路由，并扩展 `gemini_web_metrics` 支持冷热启动、任务类型分维度统计、失败阶段分布与可选匿名持久化。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -161,10 +161,10 @@ flowchart TB
 | 工具名 | 核心用途 | 关键参数 |
 | :--- | :--- | :--- |
 | `gemini_web_doctor` | 一键环境自检与实时 DOM 选择器金丝雀检测 | — |
-| `gemini_web_metrics` | 本进程最近 100 次请求的耗时分位数、成功率、重连恢复率和增量文件复用率 | — |
+| `gemini_web_metrics` | 最近 100 次请求的匿名耗时分位数、冷热启动对比、模型与任务类型分布、慢响应/首字超时率、失败阶段分布与可选持久化状态 | — |
 | `gemini_web_status` | 检查 Edge 状态、登录态、当前模型、标签数、任务数与可选截图 | `screenshot_path` |
 | `gemini_web_launch` | 拉起或复用专属隔离 Chrome 或 Edge 窗口 | `url`, `browser`（`auto`/`edge`/`chrome`） |
-| `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
+| `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
 | `gemini_web_task_status` | 查询指定 `task_id` 进度与结果（支持最长 25 秒长轮询），或列出近期任务 | `task_id`, `wait_seconds` |
 | `gemini_web_task_cancel` | 移除排队任务或请求停止执行中的任务 | `task_id` |
 | `gemini_web_ask` | 提问入口（默认 `mode: "task"` 走非阻塞后台任务模式；仅显式传 `mode: "sync"` 时单次阻塞等待） | 同上 + `mode`（`task` 默认 / `sync`） |
@@ -175,18 +175,18 @@ flowchart TB
 
 内置 `preset` 模板包括 `draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`review_structured`、`arch_critique`、`bug_diagnosis`、`multimodal_ui` 和 `generate_image`。
 
-#### v3.6.0 的响应时间与思考等级
+#### v3.7.0 智能路由、响应时间与增强性能统计
 
-默认仍使用任务模式。要让 Neon 对话按本次问题选择思考等级，可以传入以下参数。
+默认保持网页「任务」模式配合 Neon 模型（`routing_mode: "manual"`）。传入 `routing_mode: "auto"` 可按需启用本机智能路由（翻译与简短问答选 Chat + Helium；代码起草、数学证明、架构审查、Git 差异审计与生图默认选稳定快速的 Task + Neon，若显式指定 `ui_mode: "chat"` 则自动选 Neon Medium 或 High），也可在 Neon 对话模式下单独使用 `thinking_level: "auto"`：
 
 ```json
-{ "prompt": "用容斥原理求解这道数学题，从 1 到 100 有多少个整数能被 3 或 5 整除？", "ui_mode": "chat", "model": "neon", "thinking_level": "auto" }
+{ "prompt": "用容斥原理求解这道数学题，从 1 到 100 有多少个整数能被 3 或 5 整除？", "routing_mode": "auto" }
 ```
 
-- 插件在本机按提示词和任务类型估算难度。短问答和翻译倾向 low，常规编程倾向 medium，数学、架构和审查倾向 high。显式指定的等级优先。auto 不会把本次估算写成会话的固定等级。任务模式由网页控制思考过程，实际等级显示为 task。
+- 显式传入的 `ui_mode`、`model` 与固定 `thinking_level` 始终优先于 `routing_mode: "auto"`。已绑定会话保持原有 `ui_mode` 不变（未加 `new_chat: true` 却传入冲突 `ui_mode` 时返回 `UI_MODE_LOCKED_BY_SESSION`），且单次自动路由选中的模型不会污染后续手动轮次的默认偏好。
 - `completion_method` 为 `verified_actions` 时，插件已观察到本轮生成，核对了提问和完成按钮，并等待正文和按钮稳定至少 800 毫秒。信号不足、含附件或重连后使用 `stable_text`，至少等待 2400 毫秒。网页变化只触发复查，不会重发。
-- 无参数调用 `gemini_web_metrics`。每个结束的请求只计一次，轮询不重复计数。成功率和重连恢复率排除取消项。复用率按成功增量请求中复用文件数除以复用和发送文件总数计算。没有样本时比率和分位数为 null。
-- 成功请求按最近秩法统计 P50、P95。`overhead_ms` 从总耗时中扣除页面观测的首字等待和生成时间，包含排队、浏览器准备、提交和完成确认。统计窗口只在内存中保存数值和固定类别，重启清空。
+- 无参数调用 `gemini_web_metrics`。每个结束的请求只计一次，轮询不重复计数。除总体阶段 P50/P95 与 `overhead_ms` 外，v3.7.0 新增 `rates`（慢响应率 `slow_response_rate`、首字超时率 `first_text_timeout_rate`）、`startup`（冷启动 `cold` 与热启动 `warm` 分组）、`breakdowns`（按模型、思考等级、界面模式、任务类型聚合）以及 `failures`（失败阶段、原因与错误码分布）。
+- 统计数据默认仅保存在内存中。配置 `GEMINI_METRICS_FILE` 后，可通过跨进程锁将最近 100 条纯数值与白名单枚举记录匿名持久化到磁盘，绝不写入提示词、路径、链接或回复内容。
 
 #### v3.5.0 项目审查
 
@@ -232,7 +232,7 @@ flowchart TB
 - 查看 `failure.submission`。值为 `not_attempted` 时尚未尝试发送，可先运行 `gemini_web_doctor`。值为 `uncertain` 或 `action_completed` 时请先回读原会话。点击完成也不能证明网页已接收。
 - `timing.context_pack_ms` 单独记录发送前的项目复核和上下文组装耗时。提取 Git 差异的耗时计入 `prepare_ms`。
 - `generation_ms` 从首次观察到正文算到最终文本开始稳定，`finalize_ms` 是确认稳定的时间。`total_ms` 从进入队列算到本次网页采样，包含上述阶段。
-- v3.6.1 会在输入后和实际发送前核对所有提示词。已有文字或可识别的附件时返回 `DRAFT_PRESENT`，保留草稿。短提示词逐行输入（`line`），四行及以上优先批量输入（`bulk`）。只有确认换行丢失且内容未再变化时才逐行重试一次（`line_fallback`）。其他不一致返回 `PROMPT_INPUT_MISMATCH`，不会发送。
+- v3.7.0 通过页面内草稿与发送按钮就绪联动检查，在输入后和实际发送前两次核对所有提示词。已有文字或可识别的附件时返回 `DRAFT_PRESENT`，保留草稿。单行提示词使用 `line`，两行及以上优先单次批量输入（`bulk`）；只有确认换行丢失且内容未再变化时才逐行重试一次（`line_fallback`）。其他不一致返回 `PROMPT_INPUT_MISMATCH`，不会发送。
 - 同一用户、同一浏览器端口的 v3.6.1 进程共享会话、对话、标签和并发名额锁。请为各客户端设置相同的 `GEMINI_MAX_TABS`，升级后重启旧 MCP 进程。跨进程冲突会返回 `SESSION_BUSY`、`CONVERSATION_BUSY` 或 `TAB_BUSY`。锁在任务结束时释放，进程异常退出后下次使用时回收。无法确认标签身份时返回 `TAB_ID_UNAVAILABLE`。
 - 只有本进程创建、无人操作、无草稿且未在生成的后台页才可被改用或自动关闭。无头浏览器单独识别。自动回收保留最近使用的标签，其他标签至少空闲 10 分钟。达到管理上限且无法安全复用时返回 `NO_SAFE_TAB`，请先查看专属浏览器。
 - 任务状态的 `wait_reason` 根据页面信号区分等待回复（`awaiting_response`）、思考（`thinking`）、生成中（`generating`）、长时间无活动（`page_stalled`）和已显示完成控件但未读到正文（`empty_response`）。断开连接时为 `connection_lost`，读取出错时为 `extraction_failed`。收到正文后清空。这些信号不能确定服务端原因。继续轮询原任务，读取失败后先核对原对话。
@@ -265,10 +265,12 @@ flowchart TB
 | `GEMINI_EDGE_PORT` | `9333` | 本机回环调试端口（严格绑定 `127.0.0.1`，也支持 `GEMINI_BROWSER_PORT`） |
 | `GEMINI_EDGE_PROFILE` | `~/.gemini/<brand>-gemini-profile` | 可选自定义配置目录（默认按 Chrome/Edge 自动隔离） |
 | `GEMINI_DEFAULT_UI_MODE` | `task` | Gemini 网页新建会话默认标签模式（`task` 自动选中网页「任务」模式 / `chat`「对话」模式） |
+| `GEMINI_DEFAULT_ROUTING_MODE` | `manual` | 默认路由策略（`manual` 固定使用 Task + Neon / `auto` 按任务类型启用本机智能路由） |
 | `GEMINI_DEFAULT_MODEL` | `neon` | 默认模型（`neon` / `auto` / `helium`） |
 | `GEMINI_DEFAULT_THINKING` | `high` | Neon 默认思考等级（`high` / `medium` / `low` / `auto`） |
 | `GEMINI_DEFAULT_CALL_MODE` | `task` | `gemini_web_ask` 默认执行模式（`task` 非阻塞后台任务 / `sync` 单次同步等待） |
 | `GEMINI_MAX_TABS` | `3` | 最大并发标签上限（1–4） |
+| `GEMINI_METRICS_FILE` | *（未设置）* | 可选匿名性能统计持久化文件路径（跨重启保留最近 100 条纯数值与枚举记录） |
 
 </details>
 

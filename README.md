@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.1"><img src="https://img.shields.io/badge/v3.6.1-111827?style=flat-square&labelColor=090D16" alt="v3.6.1" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.7.0"><img src="https://img.shields.io/badge/v3.7.0-111827?style=flat-square&labelColor=090D16" alt="v3.7.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
   <a href="#reference"><img src="https://img.shields.io/badge/12%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="12 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.6.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.6.1)** coordinates clients sharing one browser, protects unsent drafts and reports why a task is still waiting for text. [See all changes](./CHANGELOG.md).
+> **[v3.7.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.7.0)** accelerates warm input and submission, adds opt-in `routing_mode: "auto"` smart model/mode routing, and expands `gemini_web_metrics` with cold/warm, task-type, failure-stage and optional anonymous persistence support. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -161,10 +161,10 @@ flowchart TB
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
 | `gemini_web_doctor` | Environment self-check & live DOM selector canary | — |
-| `gemini_web_metrics` | Local timing percentiles, success, reconnect recovery and incremental file reuse for the last 100 requests | — |
+| `gemini_web_metrics` | Anonymous P50/P95 timings, cold vs warm startup, model/task-type breakdowns, slow/timeout rates, failure stages and optional persistence for the last 100 requests | — |
 | `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
 | `gemini_web_launch` | Launch or reuse an isolated Chrome or Edge window | `url`, `browser` (`auto`/`edge`/`chrome`) |
-| `gemini_web_task_start` | **Default entry point**: queue a background task and return `task_id` (or `response` immediately if completed within `wait_seconds`) | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
+| `gemini_web_task_start` | **Default entry point**: queue a background task and return `task_id` (or `response` immediately if completed within `wait_seconds`) | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
 | `gemini_web_task_status` | Poll `task_id` (up to 25s) until terminal or list recent tasks | `task_id`, `wait_seconds` |
 | `gemini_web_task_cancel` | Remove queued work or ask the running worker to stop | `task_id` |
 | `gemini_web_ask` | Prompt helper (defaults to `mode: "task"` background task mode; pass `mode: "sync"` only for single-call blocking) | Same as above + `mode` (`task` default / `sync`) |
@@ -175,18 +175,18 @@ flowchart TB
 
 Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`.
 
-#### Response timing and thinking levels in v3.6.0
+#### Smart routing, response timing and metrics in v3.7.0
 
-Task UI remains the default. To choose a level per prompt in Neon Chat, pass these arguments.
+Task UI + Neon remains the default (`routing_mode: "manual"`). Pass `routing_mode: "auto"` to let the plugin route fresh requests locally across Helium/Neon and Chat/Task by task envelope (`simple_qa` -> Chat + Helium; `coding`, `math_or_algo`, `review_or_arch` and `image` -> Task + Neon, or Chat + Neon Medium/High when `ui_mode: "chat"` is explicitly passed), or pass `thinking_level: "auto"` in Neon Chat:
 
 ```json
-{ "prompt": "Use inclusion-exclusion to solve this math problem. How many integers from 1 to 100 are divisible by 3 or 5?", "ui_mode": "chat", "model": "neon", "thinking_level": "auto" }
+{ "prompt": "Use inclusion-exclusion to solve this math problem. How many integers from 1 to 100 are divisible by 3 or 5?", "routing_mode": "auto" }
 ```
 
-- Local rules favor low for short questions and translation, medium for routine coding and high for math, architecture or reviews. Explicit levels take precedence. An auto choice does not become a fixed session preference. Task UI manages thinking internally and reports task.
+- Explicit `ui_mode`, `model` and fixed `thinking_level` arguments always override `routing_mode: "auto"`. Bound sessions lock their existing `ui_mode` (passing a conflicting `ui_mode` without `new_chat: true` returns `UI_MODE_LOCKED_BY_SESSION`) and never persist one-off auto-routed models onto future manual turns.
 - `completion_method` is `verified_actions` after observed generation, a matching prompt and at least 800 ms of stable text and completion controls. Missing signals, attachments and reconnects use `stable_text` with at least 2400 ms of stability. Page changes trigger a fresh check and never resend a prompt.
-- Call `gemini_web_metrics` without arguments. Each finished worker counts once regardless of polling. Success and reconnect recovery rates exclude cancellations. Reuse is reused files divided by reused plus included files on successful incremental requests. Empty rates and percentiles are null.
-- P50 and P95 use nearest ranks on successful requests. `overhead_ms` subtracts page-observed first text and generation from total time, leaving queueing, setup, submission and completion checks. The in-memory window holds only numbers and fixed categories and clears on restart.
+- Call `gemini_web_metrics` without arguments. Each finished worker counts once regardless of polling. Beyond overall P50/P95 stage timings and `overhead_ms`, v3.7.0 reports `rates` (`slow_response_rate`, `first_text_timeout_rate`), `startup` (`cold` vs `warm`), `breakdowns` (`by_model`, `by_thinking`, `by_ui_mode`, `by_task_type`) and `failures` (`by_stage`, `by_cause`, `by_error`).
+- Statistics stay in memory by default. Set `GEMINI_METRICS_FILE` to persist the bounded 100-record anonymous ring buffer across restarts and concurrent MCP processes (only numbers and fixed allowlisted enum codes are ever written).
 
 #### Project reviews in v3.5.0
 
@@ -232,7 +232,7 @@ Use `wait_seconds: 0` to get a task ID immediately. Poll `gemini_web_task_status
 - Inspect `failure.submission`. For `not_attempted`, run `gemini_web_doctor` first. For `uncertain` or `action_completed`, read the original chat before retrying. Completing the click does not prove the page accepted the message.
 - `timing.context_pack_ms` measures the final project check and prompt assembly separately from model selection. Git diff extraction remains in `prepare_ms`.
 - `generation_ms` spans the first visible text through the start of the final stable answer. `finalize_ms` measures stability confirmation. `total_ms` covers all stages from queue entry to the latest page sample.
-- v3.6.1 verifies every prompt after typing and again before submission. Existing text or a recognized attachment preview returns `DRAFT_PRESENT` and leaves the draft intact. Short prompts use `line`. Four or more lines use `bulk` with one `line_fallback` attempt only if line breaks were lost and the draft is still unchanged. Other mismatches stop with `PROMPT_INPUT_MISMATCH`.
+- v3.7.0 verifies every prompt after typing and again before submission using an in-page draft and send-button readiness check. Existing text or a recognized attachment preview returns `DRAFT_PRESENT` and leaves the draft intact. Single-line prompts use `line`. Two or more lines use `bulk` with one `line_fallback` attempt only if line breaks were lost and the draft is still unchanged. Other mismatches stop with `PROMPT_INPUT_MISMATCH`.
 - v3.6.1 processes under the same user and browser port share locks for session keys, chat IDs, tabs and concurrency slots. Use the same `GEMINI_MAX_TABS` in each client and restart older MCP processes after upgrading. Cross-process conflicts return `SESSION_BUSY`, `CONVERSATION_BUSY` or `TAB_BUSY`. Locks are released on completion or reclaimed on next use after process exit. Unknown CDP targets fail with `TAB_ID_UNAVAILABLE`.
 - Only untouched background tabs created by this process are eligible for navigation or cleanup. Active generations and drafts are protected. Headless browsers are detected separately. Cleanup keeps the most recent tab and requires at least ten idle minutes for the others. If the managed pool is full and no tab is safe to reuse, inspect the dedicated browser after `NO_SAFE_TAB`.
 - Task status includes a page-based `wait_reason`. Before text appears it distinguishes `awaiting_response`, `thinking`, `generating`, `page_stalled` and `empty_response` (completion controls without readable text). Other signals include `connection_lost` and `extraction_failed`. The field clears when text appears. These observations cannot identify the server-side cause. Poll the same task and check the original conversation after a read failure.
@@ -265,10 +265,12 @@ Use `wait_seconds: 0` to get a task ID immediately. Poll `gemini_web_task_status
 | `GEMINI_EDGE_PORT` | `9333` | Loopback CDP port (`127.0.0.1` only; also `GEMINI_BROWSER_PORT`) |
 | `GEMINI_EDGE_PROFILE` | `~/.gemini/<brand>-gemini-profile` | Optional explicit profile path (auto-isolated per browser brand) |
 | `GEMINI_DEFAULT_UI_MODE` | `task` | Default Gemini Web composer tab on new chats (`task` selects the "任务" tab / `chat` selects "对话") |
+| `GEMINI_DEFAULT_ROUTING_MODE` | `manual` | Default routing policy (`manual` keeps Task + Neon / `auto` enables local task-type smart routing) |
 | `GEMINI_DEFAULT_MODEL` | `neon` | Default model (`neon` / `auto` / `helium`) |
 | `GEMINI_DEFAULT_THINKING` | `high` | Default Neon thinking (`high` / `medium` / `low` / `auto`) |
 | `GEMINI_DEFAULT_CALL_MODE` | `task` | Default mode for `gemini_web_ask` (`task` non-blocking background task / `sync` single-call wait) |
 | `GEMINI_MAX_TABS` | `3` | Concurrent tab cap (1–4) |
+| `GEMINI_METRICS_FILE` | *(unset)* | Optional path to persist up to 100 strictly anonymous request metric records across restarts |
 
 </details>
 

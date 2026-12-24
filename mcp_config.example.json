@@ -9,6 +9,7 @@
         "GEMINI_BROWSER": "auto",
         "GEMINI_EDGE_PORT": "9333",
         "GEMINI_DEFAULT_UI_MODE": "task",
+        "GEMINI_DEFAULT_ROUTING_MODE": "manual",
         "GEMINI_DEFAULT_MODEL": "neon",
         "GEMINI_DEFAULT_THINKING": "high",
         "GEMINI_DEFAULT_CALL_MODE": "task"

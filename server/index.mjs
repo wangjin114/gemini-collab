@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { requireGemini, geminiPath, isChat } from "./browser-safety.mjs";
-import { chooseThinking, normalizeModelAlias, RequestMetrics } from "./performance.mjs";
+import { chooseRoute, classifyTaskType, normalizeModelAlias, RequestMetrics } from "./performance.mjs";
 import { TabLocks } from "./tab-locks.mjs";
 import { TaskQueue } from "./task-queue.mjs";
 import { checkProject, previousContext, rememberContext, scopeRequest } from "./collaboration.mjs";
@@ -19,6 +19,7 @@ import {
   CDP_BASE,
   EDGE_PORT,
   DEFAULT_MODEL,
+  DEFAULT_ROUTING_MODE,
   DEFAULT_THINKING,
   DEFAULT_UI_MODE,
   GEMINI_HOME_URL,
@@ -33,6 +34,7 @@ import {
   findAllBrowsers,
   findEdgeExecutable,
   inspectPageState,
+  isEdgeConnected,
   launchDedicatedEdge,
   listSidebarChats,
   resolveBrowserAndProfile,
@@ -71,6 +73,7 @@ const DEFAULT_CALL_MODE =
 const REQUEST_ERRORS = new Set([
   "INVALID_PROJECT_ROOT", "PROJECT_CHANGED", "PROJECT_URL_CONFLICT", "RESERVED_SESSION_KEY",
   "INVALID_CONTEXT_OPTIONS", "DIFF_FAILED",
+  "INVALID_ROUTING_MODE", "UI_MODE_LOCKED_BY_SESSION",
   "INVALID_THINKING_LEVEL", "INVALID_TIMEOUT", "MODEL_UNAVAILABLE", "MODEL_SELECTION_UNCONFIRMED",
   "UI_MODE_SELECTION_UNCONFIRMED", "INVALID_UI_MODE", "INVALID_CALL_MODE",
   "QUEUE_FULL", "QUEUE_TIMEOUT", "TASK_RECOVERY_WRITE_FAILED", "CANCELLED",
@@ -108,21 +111,24 @@ function stripInternalFields(state) {
 let startingBrowser;
 
 async function ensureEdgeConnected(autoLaunch = true, url = GEMINI_HOME_URL, markStage = () => {}) {
+  if (isEdgeConnected()) {
+    const browser = await connectEdge();
+    if (browser) return { browser, ver: null, cold_browser: false };
+  }
   markStage("browser_probe");
   let ver = await fetchCdpVersion();
   if (!ver) {
     if (!autoLaunch) {
-      return { browser: null, ver: null };
+      return { browser: null, ver: null, cold_browser: true };
     }
     startingBrowser ??= launchDedicatedEdge(url).finally(() => { startingBrowser = null; });
     markStage("browser_launch");
     const launched = await startingBrowser;
     ver = launched.version;
-    await sleep(1200);
   }
   markStage("browser_connect");
   const browser = await connectEdge();
-  return { browser, ver };
+  return { browser, ver, cold_browser: true };
 }
 
 const metrics = new RequestMetrics();
@@ -156,8 +162,14 @@ export async function runGeminiRequest(args, run = runSessionRequest) {
   let admittedAt;
   let stage = "queued", since = requestStarted, submission = "not_attempted";
   let reconnecting = false;
+  const fallbackTaskType = classifyTaskType(args);
   const finish = result => {
-    metrics.record(result, reconnecting);
+    metrics.record({
+      task_type: fallbackTaskType,
+      requested_model: args.model || DEFAULT_MODEL,
+      ui_mode: args.ui_mode || DEFAULT_UI_MODE,
+      ...result,
+    }, reconnecting);
     return result;
   };
   const markStage = next => {
@@ -220,6 +232,7 @@ async function runSessionRequest({
   session_key,
   conversation_url,
   new_chat = false,
+  routing_mode = undefined,
   ui_mode = undefined,
   model = undefined,
   thinking_level = undefined,
@@ -260,40 +273,50 @@ async function runSessionRequest({
   if (ui_mode !== undefined && !["task", "chat"].includes(ui_mode)) {
     return { ok: false, error: "INVALID_UI_MODE", message: "ui_mode must be 'task' or 'chat'." };
   }
+  const effectiveRoutingMode = routing_mode ?? DEFAULT_ROUTING_MODE;
+  if (!["manual", "auto"].includes(effectiveRoutingMode)) {
+    return { ok: false, error: "INVALID_ROUTING_MODE", message: "routing_mode must be 'manual' or 'auto'." };
+  }
 
-  // Priority: explicit arg > session_key bound value > global defaults
   let resolvedUrl = new_chat ? null : conversation_url || null;
-  let effectiveUiMode = ui_mode;
-  let effectiveModel = model;
-  let effectiveThinking = thinking_level;
-
   const bound = storageKey ? getSession(storageKey) : null;
   if (session_key && !new_chat) {
     if (bound && !resolvedUrl && !isChat(bound.conversation_url)) {
       return { ok: false, error: "SESSION_NOT_FOUND" };
     }
     resolvedUrl ||= bound?.conversation_url;
-    effectiveUiMode ||= bound?.ui_mode;
-    effectiveModel ||= normalizeModelAlias(bound?.model) || bound?.model;
-    if (bound?.thinking_level !== "task") effectiveThinking ||= bound?.thinking_level;
   }
 
   if (resolvedUrl) requireGemini(resolvedUrl);
   const fresh = new_chat || (!resolvedUrl && Boolean(session_key || dedicated_tab));
-  effectiveUiMode = effectiveUiMode || DEFAULT_UI_MODE;
-  effectiveModel = effectiveModel || DEFAULT_MODEL;
-  effectiveThinking ||= DEFAULT_THINKING;
-  const selectedThinking = chooseThinking({
-    requested: effectiveThinking, model: effectiveModel, uiMode: effectiveUiMode,
-    prompt, preset, context_files, git_diff, attachments,
+  const route = chooseRoute({
+    routingMode: effectiveRoutingMode,
+    requestedModel: model,
+    requestedUiMode: ui_mode,
+    requestedThinking: thinking_level,
+    boundSession: !new_chat ? bound : null,
+    fresh,
+    prompt,
+    preset,
+    context_files,
+    git_diff,
+    attachments,
+    custom_template,
+    defaultModel: DEFAULT_MODEL,
+    defaultUiMode: DEFAULT_UI_MODE,
+    defaultThinking: DEFAULT_THINKING,
   });
+  const effectiveUiMode = route.ui_mode;
+  const effectiveModel = route.model;
+  const effectiveThinking = route.requested_thinking;
+  const selectedThinking = route.thinking_level;
 
   if (taskRef) updateTask(taskRef.task_id, {
     phase: "connecting", requested_model: effectiveModel,
     requested_thinking: effectiveThinking, conversation_url: resolvedUrl || null,
   });
   const browserStarted = Date.now();
-  const { browser } = await ensureEdgeConnected(
+  const { browser, cold_browser } = await ensureEdgeConnected(
     auto_launch,
     resolvedUrl || GEMINI_HOME_URL,
     markStage
@@ -302,6 +325,10 @@ async function runSessionRequest({
     return {
       ok: false,
       error: "EDGE_NOT_RUNNING",
+      cold_start: true,
+      task_type: route.task_type,
+      ui_mode: effectiveUiMode,
+      requested_model: effectiveModel,
       message:
         "Dedicated Gemini Edge is not running. Call gemini_web_launch first.",
     };
@@ -316,9 +343,10 @@ async function runSessionRequest({
       dedicatedTab: dedicated_tab || fresh,
     });
     const { page } = lease;
+    const coldStart = Boolean(cold_browser || lease.navigated);
 
-    markStage("editor_ready");
-    if (resolvedUrl || fresh) {
+    if (coldStart) {
+      markStage("editor_ready");
       await waitForEditorReady(page, 6000);
     }
 
@@ -335,6 +363,10 @@ async function runSessionRequest({
       return {
         ok: false,
         error: state.state.toUpperCase(),
+        cold_start: coldStart,
+        task_type: route.task_type,
+        ui_mode: effectiveUiMode,
+        requested_model: effectiveModel,
         ...stripInternalFields(state),
       };
     }
@@ -392,6 +424,9 @@ async function runSessionRequest({
     });
 
     if (taskRef?.cancelRequested) return { ok: false, error: "CANCELLED" };
+    result.cold_start = coldStart;
+    result.task_type = route.task_type;
+    result.routing_mode = route.routing_mode;
     if (result.ok) confirmedUrl = result.conversation_url;
     if (!composed) return result;
     if (result.ok) markStage("finalizing");
@@ -400,12 +435,18 @@ async function runSessionRequest({
         return { ok: false, error: "SESSION_NOT_BOUND", message: "No stable Gemini chat URL after send." };
       }
       try {
+        const autoRoutedModel = effectiveRoutingMode === "auto" && !model;
+        const autoRoutedThinking =
+          (effectiveRoutingMode === "auto" && (!thinking_level || thinking_level === "auto")) ||
+          effectiveThinking === "auto";
         await upsertSession(storageKey, {
           conversation_url: result.conversation_url,
           ui_mode: result.ui_mode || effectiveUiMode || DEFAULT_UI_MODE,
-          model: normalizeModelAlias(result.active_model) || effectiveModel || DEFAULT_MODEL,
+          model: autoRoutedModel
+            ? (!new_chat && bound?.model) || DEFAULT_MODEL
+            : normalizeModelAlias(result.active_model) || effectiveModel || DEFAULT_MODEL,
           // A one-off auto choice must not become a fixed preference for later turns.
-          thinking_level: effectiveThinking === "auto"
+          thinking_level: autoRoutedThinking
             ? (!new_chat && bound?.thinking_level !== "task" && bound?.thinking_level) || DEFAULT_THINKING
             : effectiveThinking,
           last_prompt_preview: redactSecrets(prompt).text.slice(0, 120),
@@ -428,6 +469,17 @@ async function runSessionRequest({
       ...result,
       requested_thinking: effectiveThinking,
       ...(effectiveThinking === "auto" ? { selected_thinking: selectedThinking } : {}),
+      ...(route.routing_mode === "auto"
+        ? {
+            selected_route: {
+              ui_mode: effectiveUiMode,
+              model: effectiveModel,
+              thinking_level: selectedThinking,
+              reason: route.route_reason,
+              ...(route.constrained_by ? { constrained_by: route.constrained_by } : {}),
+            },
+          }
+        : {}),
       session_key: session_key || null,
       preset: preset || null,
       context_packing:
@@ -486,6 +538,7 @@ async function handleStatus({ screenshot_path } = {}) {
       cdp_endpoint: CDP_BASE,
       profile_dir: resolved.profileDir,
       defaults: {
+        routing_mode: DEFAULT_ROUTING_MODE,
         ui_mode: DEFAULT_UI_MODE,
         model: DEFAULT_MODEL,
         thinking_level: DEFAULT_THINKING,
@@ -573,6 +626,7 @@ async function handleLaunch({ url, browser: requestedBrowser } = {}) {
       cdp_endpoint: CDP_BASE,
       profile_dir: launchInfo.profile_dir || PROFILE_DIR,
       defaults: {
+        routing_mode: DEFAULT_ROUTING_MODE,
         ui_mode: DEFAULT_UI_MODE,
         model: DEFAULT_MODEL,
         thinking_level: DEFAULT_THINKING,
@@ -585,6 +639,9 @@ async function handleLaunch({ url, browser: requestedBrowser } = {}) {
 }
 
 async function prepareRequest(args) {
+  if (args.routing_mode !== undefined && !["manual", "auto"].includes(args.routing_mode)) {
+    throw new Error("INVALID_ROUTING_MODE");
+  }
   if (args.thinking_level !== undefined && !["low", "medium", "high", "auto"].includes(args.thinking_level)) {
     throw new Error("INVALID_THINKING_LEVEL");
   }
@@ -619,6 +676,9 @@ export async function handleTaskStart(args = {}) {
   }
   if (args.ui_mode !== undefined && !["task", "chat"].includes(args.ui_mode)) {
     return { ok: false, error: "INVALID_UI_MODE", message: "ui_mode must be 'task' or 'chat'." };
+  }
+  if (args.routing_mode !== undefined && !["manual", "auto"].includes(args.routing_mode)) {
+    return { ok: false, error: "INVALID_ROUTING_MODE", message: "routing_mode must be 'manual' or 'auto'." };
   }
   if (tabQueue.full) return { ok: false, error: "QUEUE_FULL" };
   if (!["low", "normal", "high"].includes(args.priority ?? "normal") ||
@@ -666,6 +726,10 @@ function trackResult(task, work) {
       const details = {
         failure: res.failure,
         completion_method: res.completion_method,
+        cold_start: res.cold_start,
+        task_type: res.task_type,
+        routing_mode: res.routing_mode,
+        selected_route: res.selected_route,
         selected_thinking: res.selected_thinking,
         requested_thinking: res.requested_thinking ?? task.requested_thinking,
         review: res.review,
@@ -1022,6 +1086,13 @@ const COMMON_TASK_PROPERTIES = {
     description:
       "When true, starts a fresh conversation (and resets any bound `session_key`).",
   },
+  routing_mode: {
+    type: "string",
+    enum: ["manual", "auto"],
+    default: "manual",
+    description:
+      "Opt-in local smart router (`manual` default keeps Task UI + Neon; `auto` selects Helium/Neon and Chat/Task locally by task type while preserving explicit overrides and locking existing bound session UI modes).",
+  },
   ui_mode: {
     type: "string",
     enum: ["task", "chat"],
@@ -1070,7 +1141,7 @@ const COMMON_TASK_PROPERTIES = {
 };
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.6.1" },
+  { name: "gemini-edge-mcp", version: "3.7.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -1095,7 +1166,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_metrics",
       description:
-        "Read in-memory statistics for the last 100 finished requests in this process. Timing percentiles include successful requests only. Rates exclude cancellations. No browser access.",
+        "Read anonymous statistics for the last 100 finished requests (timings, cold vs warm startup, model/thinking/task-type breakdowns, slow-response & first-text-timeout rates, failure stages, and optional GEMINI_METRICS_FILE persistence status). No browser access.",
       inputSchema: { type: "object", additionalProperties: false, properties: {} },
     },
     {
@@ -1353,6 +1424,7 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   tabQueue.stop();
+  await metrics.flush().catch(() => {});
   await disconnectSharedBrowser().catch(() => {});
   process.exit(0);
 }

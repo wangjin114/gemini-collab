@@ -93,7 +93,7 @@ try {
       Write-Host "Recovered previous installation after an interrupted upgrade."
     }
   }
-  Write-Host "Installing Gemini Collab (v3.6.1) to $target (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
+  Write-Host "Installing Gemini Collab (v3.7.0) to $target (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
   [void][IO.Directory]::CreateDirectory($stage)
   $snapshot = Get-UpgradeSnapshot $target
   $InstallDir = $stage
@@ -101,12 +101,13 @@ try {
   $serverEntry = Join-Path $target "server\index.mjs"
 
   $mergedEnv = [ordered]@{
-    GEMINI_BROWSER           = $Browser
-    GEMINI_EDGE_PORT         = "$EdgePort"
-    GEMINI_DEFAULT_UI_MODE   = "task"
-    GEMINI_DEFAULT_MODEL     = $DefaultModel
-    GEMINI_DEFAULT_THINKING  = $DefaultThinking
-    GEMINI_DEFAULT_CALL_MODE = "task"
+    GEMINI_BROWSER              = $Browser
+    GEMINI_EDGE_PORT            = "$EdgePort"
+    GEMINI_DEFAULT_UI_MODE      = "task"
+    GEMINI_DEFAULT_ROUTING_MODE = "manual"
+    GEMINI_DEFAULT_MODEL        = $DefaultModel
+    GEMINI_DEFAULT_THINKING     = $DefaultThinking
+    GEMINI_DEFAULT_CALL_MODE    = "task"
   }
 
   $explicitEnvKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)

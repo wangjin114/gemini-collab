@@ -81,6 +81,8 @@ $args = @(
   "--remote-debugging-address=127.0.0.1",
   "--no-first-run",
   "--no-default-browser-check",
+  "--disable-backgrounding-occluded-windows",
+  "--disable-renderer-backgrounding",
   $Url
 )
 

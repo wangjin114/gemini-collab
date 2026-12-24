@@ -2,6 +2,12 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.7.0] - 2026-12-24
+
+- Cut warm input and submission latency by combining editor and send-button selectors, replacing fixed post-typing sleeps with an in-page draft and send-button readiness check, using single-insert bulk typing for 2+ line prompts, skipping redundant warm-tab probes and repeated Neon Low menu opens, and disabling occluded-window background throttling on dedicated Chrome and Edge launches.
+- Add opt-in smart routing with `routing_mode: "auto"` (or `GEMINI_DEFAULT_ROUTING_MODE=auto`) to route simple Q&A and translation to Chat + Helium and coding, math proofs, architecture reviews, diff audits and image tasks to Task + Neon (or Neon Medium/High when `ui_mode: "chat"` is specified), while keeping Task + Neon as the default, respecting explicit overrides and locking `ui_mode` on existing bound sessions (`UI_MODE_LOCKED_BY_SESSION`).
+- Expand `gemini_web_metrics` with cold-start vs warm-start summaries, breakdowns by model, thinking level, UI mode and task type, slow-response and first-text-timeout rates, allowlisted failure stage/cause/error distributions, and optional cross-process anonymous persistence via `GEMINI_METRICS_FILE`.
+
 ## [3.6.1] - 2026-12-23
 
 - Coordinate session keys, conversation IDs, CDP targets and tab slots between local MCP processes on one browser port. Recover locks only after the owning process exits.

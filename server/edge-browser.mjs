@@ -35,6 +35,10 @@ export const DEFAULT_UI_MODE =
   String(process.env.GEMINI_DEFAULT_UI_MODE || "task").trim().toLowerCase() === "chat"
     ? "chat"
     : "task";
+export const DEFAULT_ROUTING_MODE =
+  String(process.env.GEMINI_DEFAULT_ROUTING_MODE || "manual").trim().toLowerCase() === "auto"
+    ? "auto"
+    : "manual";
 export const MAX_PARALLEL_TABS = Math.min(
   Math.max(Math.trunc(Number(process.env.GEMINI_MAX_TABS) || 3), 1),
   4
@@ -44,6 +48,8 @@ const IDLE_TAB_TTL_MS = 10 * 60 * 1000;
 const activeTabLocks = new Set();
 const ownedPages = new WeakMap();
 const pageTargetIds = new WeakMap();
+const confirmedPageModel = new WeakMap();
+const confirmedEditorSelector = new WeakMap();
 // A cancelled/failed upload can leave an unsent draft. Never hand that
 // composer to another request, even if it still points at the right chat.
 const abandonedDrafts = new WeakSet();
@@ -278,6 +284,8 @@ export async function launchDedicatedEdge(
     "--remote-debugging-address=127.0.0.1",
     "--no-first-run",
     "--no-default-browser-check",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
     url,
   ];
 
@@ -329,6 +337,10 @@ function verifiedEndpoint(ver, preferred = BROWSER_PREFERENCE) {
     throw new Error("BROWSER_BRAND_MISMATCH");
   }
   return verifyProfile(EDGE_PORT, ver._browserBrand, EXPLICIT_PROFILE_DIR);
+}
+
+export function isEdgeConnected() {
+  return Boolean(cachedBrowser?.isConnected());
 }
 
 export async function connectEdge() {
@@ -501,6 +513,7 @@ export async function acquireGeminiTab(browser, { targetUrl, dedicatedTab = fals
         await locks.reserveTab(tid);
         await locks.reserveChat(url);
         if (page.isClosed() || page.url() !== url) throw new Error("CONVERSATION_MISMATCH");
+        let navigated = false;
         if (candidate && !recycle) {
           requireGemini(url, targetUrl);
           if (abandonedDrafts.has(page)) throw new Error("DRAFT_PRESENT");
@@ -509,6 +522,9 @@ export async function acquireGeminiTab(browser, { targetUrl, dedicatedTab = fals
           if (recycle && !await safeToRecycle(page)) continue;
           if (!candidate && url !== "about:blank") throw new Error("CONVERSATION_MISMATCH");
           ownedPages.set(page, {});
+          confirmedPageModel.delete(page);
+          confirmedEditorSelector.delete(page);
+          navigated = true;
           await page.goto(targetUrl || GEMINI_HOME_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
         }
         const originalUrl = page.url();
@@ -516,7 +532,7 @@ export async function acquireGeminiTab(browser, { targetUrl, dedicatedTab = fals
         granted = true;
         let released = false;
         return {
-          page, tid,
+          page, tid, navigated,
           reserveChat: next => locks.reserveChat(next),
           async release(confirmedUrl = originalUrl) {
             if (released) return;
@@ -1020,6 +1036,19 @@ export async function switchModelAndThinking(
     applied_model: value,
     applied_thinking: inTaskUi ? "task" : level ? thinkingKey : null,
   });
+  const rememberConfirmed = (value) => {
+    const routePath = geminiPath(page.url());
+    // Only cache on bound chat paths (/app/<id>), never on /app which may be recycled for fresh turns.
+    if (routePath && isChat(page.url())) {
+      confirmedPageModel.set(page, {
+        path: routePath,
+        label: value,
+        modelKey,
+        thinkingKey: inTaskUi ? "task" : level ? thinkingKey : null,
+      });
+    }
+    return applied(value);
+  };
   const visible = '[role="menuitemradio"]:visible, [role="option"]:visible';
   const items = page.locator(visible);
   const closeMenu = async () => {
@@ -1041,7 +1070,19 @@ export async function switchModelAndThinking(
     requireGemini(page.url());
     try {
       const current = await label();
-      if (matches(current)) return applied(current);
+      if (matches(current)) return rememberConfirmed(current);
+      if (level && thinkingKey === "low" && modelRx.test(current) && isChat(page.url())) {
+        const cached = confirmedPageModel.get(page);
+        if (
+          cached &&
+          cached.path === geminiPath(page.url()) &&
+          cached.label === current &&
+          cached.modelKey === modelKey &&
+          cached.thinkingKey === "low"
+        ) {
+          return applied(current);
+        }
+      }
       if (!modelRx.test(current)) {
         await openMenu();
         const option = items.filter({ hasText: modelRx }).first();
@@ -1059,8 +1100,9 @@ export async function switchModelAndThinking(
         // Gemini may omit the default low setting from the collapsed button.
         // The expanded menu still shows the selected level on its own line.
         const summary = await trigger.innerText?.({ timeout: 1500 });
-        if (summary && labelRx.test(summary) && modelRx.test(await label())) {
-          return applied(await label());
+        if (summary && labelRx.test(summary)) {
+          const currentAfter = await label();
+          if (modelRx.test(currentAfter)) return rememberConfirmed(currentAfter);
         }
         // Overlapping exit animations can intercept hover in a background tab.
         if (await trigger.getAttribute("aria-expanded") !== "true") {
@@ -1083,7 +1125,7 @@ export async function switchModelAndThinking(
       for (let i = 0; i < 8; i++) {
         await sleep(200);
         const value = await label();
-        if (matches(value)) return applied(value);
+        if (matches(value)) return rememberConfirmed(value);
       }
     } catch (err) {
       if (err.message === "MODEL_UNAVAILABLE" || page.isClosed?.()) throw err;
@@ -1417,16 +1459,50 @@ export async function listSidebarChats(page, { keyword = "", limit = 20 } = {}) 
   );
 }
 
+const primaryEditorGroup = [
+  'rich-textarea div.ql-editor[contenteditable="true"]:visible',
+  'div.ql-editor[role="textbox"][contenteditable="true"]:visible',
+  'rich-textarea [role="textbox"][contenteditable="plaintext-only"]:visible',
+].join(", ");
+const fallbackEditorSelector = 'div[role="textbox"][contenteditable="true"]:not(.ql-clipboard):visible';
+
+const primarySendGroup = [
+  'button.send-button:not([disabled]):not([aria-disabled="true"]):visible',
+  'button[data-test-id="send-button"]:not([disabled]):not([aria-disabled="true"]):visible',
+  'button[data-testid="send-button"]:not([disabled]):not([aria-disabled="true"]):visible',
+].join(", ");
+const fallbackSendSelectors = [
+  'button[aria-label*="Send" i]',
+  'button[aria-label*="发送"]',
+  'button[aria-label*="提交"]',
+  'button[mattooltip*="Send" i]',
+  'button[mattooltip*="发送"]',
+];
+const rawSendSelector = domSelectors.send.join(", ");
+
 async function locateVisibleEditor(page) {
-  for (const sel of domSelectors.editors) {
-    const loc = page.locator(sel + ":visible").first();
-    if (await loc.isVisible().catch(() => false)) return loc;
+  const primary = page.locator(primaryEditorGroup).first();
+  if (await primary.isVisible().catch(() => false)) {
+    confirmedEditorSelector.set(page, primaryEditorGroup);
+    return primary;
+  }
+  const fallback = page.locator(fallbackEditorSelector).first();
+  if (await fallback.isVisible().catch(() => false)) {
+    confirmedEditorSelector.set(page, fallbackEditorSelector);
+    return fallback;
   }
   return null;
 }
 
 async function clickSendButton(page, editor, check, verify) {
-  for (const sel of domSelectors.send) {
+  const primary = page.locator(primarySendGroup).first();
+  if (await primary.isVisible().catch(() => false)) {
+    await verify();
+    check();
+    await primary.click({ timeout: 5000 });
+    return;
+  }
+  for (const sel of fallbackSendSelectors) {
     const btn = page.locator(sel + ':not([disabled]):not([aria-disabled="true"]):visible').first();
     if (await btn.isVisible().catch(() => false)) {
       await verify();
@@ -1443,27 +1519,55 @@ async function clickSendButton(page, editor, check, verify) {
 // Keep foreign drafts inside the page. Only compare exact strings, including
 // indentation and blank paragraphs. Quill's empty editor contains <p><br></p>.
 async function inspectDraft(editor, options = {}) {
-  return editor.evaluate((el, opts) => {
-    if (!el.isContentEditable || (opts.focus && !el.contains(document.activeElement))) return null;
-    if (!opts.allowFiles && Array.from(document.querySelectorAll(opts.attachments))
-      .some(node => node.getClientRects().length && getComputedStyle(node).visibility !== "hidden")) {
-      return "occupied";
-    }
-    if (el.querySelector("img, [contenteditable=false]")) return "occupied";
-    const blocks = Array.from(el.childNodes);
-    const text = blocks.length && blocks.every(n => n.nodeName === "P" || n.nodeName === "DIV")
-      ? blocks.map(n => n.innerHTML === "<br>" ? "" : n.innerText).join("\n")
-      : el.innerText;
+  return editor.evaluate(async (el, opts) => {
+    const hasProtectedMediaOrFiles = () => {
+      if (!opts.allowFiles && Array.from(document.querySelectorAll(opts.attachments))
+        .some(node => node.getClientRects().length && getComputedStyle(node).visibility !== "hidden")) {
+        return true;
+      }
+      return Boolean(el.querySelector("img, [contenteditable=false]"));
+    };
+    const readText = () => {
+      const blocks = Array.from(el.childNodes);
+      return blocks.length && blocks.every(n => n.nodeName === "P" || n.nodeName === "DIV")
+        ? blocks.map(n => n.innerHTML === "<br>" ? "" : n.innerText).join("\n")
+        : el.innerText;
+    };
+    const readDraft = () => {
+      if (!el.isContentEditable || (opts.focus && el !== document.activeElement && !el.contains(document.activeElement))) {
+        return null;
+      }
+      if (hasProtectedMediaOrFiles()) return "occupied";
+      const text = readText();
+      if (opts.expected === undefined) return text ? "occupied" : "";
+      if (text === opts.expected) return "match";
+      return text && text === opts.expected.replace(/\n/g, "") ? "collapsed" : "mismatch";
+    };
     if (opts.clear !== undefined) {
+      if (!el.isContentEditable || (opts.focus && el !== document.activeElement && !el.contains(document.activeElement))) {
+        return false;
+      }
+      if (hasProtectedMediaOrFiles()) return false;
       // Only retry a known newline-collapse, and only while that exact value
       // is still focused. Never use a page-wide Select All or Backspace.
+      const text = readText();
       if (!text || text !== opts.clear) return false;
       window.getSelection().selectAllChildren(el);
       return document.execCommand("delete");
     }
-    if (opts.expected === undefined) return text ? "occupied" : "";
-    if (text === opts.expected) return "match";
-    return text && text === opts.expected.replace(/\n/g, "") ? "collapsed" : "mismatch";
+    if (!opts.settleMs || opts.expected === undefined) return readDraft();
+    const sendReady = () => !opts.sendSelector || Array.from(document.querySelectorAll(opts.sendSelector))
+      .some(b => !b.disabled && b.getAttribute("aria-disabled") !== "true" &&
+        b.getClientRects().length > 0 && getComputedStyle(b).visibility !== "hidden");
+    const deadline = performance.now() + opts.settleMs;
+    await new Promise(r => setTimeout(r, 20));
+    let state = readDraft();
+    while (performance.now() < deadline) {
+      if (state === null || state === "collapsed" || (state === "match" && sendReady())) return state;
+      await new Promise(r => setTimeout(r, 20));
+      state = readDraft();
+    }
+    return state;
   }, { attachments: domSelectors.attachments, ...options }, { timeout: 3000 });
 }
 
@@ -1474,20 +1578,20 @@ async function ensureEmpty(editor, options) {
   if (state !== "") throw new Error("DRAFT_PRESENT");
 }
 
-async function typePrompt(page, editor, normalized, check, sleepFn, allowFiles) {
+async function typePrompt(page, editor, normalized, check, allowFiles) {
   const lines = normalized.split("\n");
   const options = { focus: true, allowFiles };
   check();
   await editor.click({ timeout: 5000 });
   await ensureEmpty(editor, options);
   check();
-  const bulk = lines.length >= 4;
+  const bulk = lines.length >= 2;
   if (bulk) {
     await page.keyboard.insertText(normalized);
     check();
-    await sleepFn(250);
-    check();
-    const state = await inspectDraft(editor, { ...options, expected: normalized });
+    const state = await inspectDraft(editor, {
+      ...options, expected: normalized, settleMs: 240, sendSelector: rawSendSelector,
+    });
     check();
     if (state === "match") return "bulk";
     if (state !== "collapsed" ||
@@ -1506,9 +1610,10 @@ async function typePrompt(page, editor, normalized, check, sleepFn, allowFiles) 
       await page.keyboard.insertText(lines[i]);
     }
   }
-  await sleepFn(250);
   check();
-  if (await inspectDraft(editor, { ...options, expected: normalized }) !== "match") {
+  if (await inspectDraft(editor, {
+    ...options, expected: normalized, settleMs: 240, sendSelector: rawSendSelector,
+  }) !== "match") {
     throw new Error("PROMPT_INPUT_MISMATCH");
   }
   return bulk ? "line_fallback" : "line";
@@ -1630,7 +1735,8 @@ export async function executePromptOnPage({
       prompt = await preparePrompt(before);
       check();
     }
-    await ensureEmpty(await locateVisibleEditor(page));
+    let editor = await locateVisibleEditor(page);
+    await ensureEmpty(editor);
     check();
     abandonedDrafts.add(page);
 
@@ -1638,12 +1744,13 @@ export async function executePromptOnPage({
     if (attachments.length > 0) {
       onPhase("uploading");
       await attachFilesToPage(page, attachments, check);
+      check();
+      editor = await locateVisibleEditor(page);
     }
 
     check();
     const inputStarted = Date.now();
     onPhase("typing");
-    const editor = await locateVisibleEditor(page);
     if (!editor) {
       return {
         ok: false,
@@ -1655,7 +1762,7 @@ export async function executePromptOnPage({
 
     const normalized = String(prompt).replace(/\r\n/g, "\n");
     const allowFiles = attachments.length > 0;
-    const inputMethod = await typePrompt(page, editor, normalized, check, sleepFn, allowFiles);
+    const inputMethod = await typePrompt(page, editor, normalized, check, allowFiles);
     check();
     const submitStarted = Date.now();
     await clickSendButton(page, editor, check, async () => {
@@ -1692,6 +1799,7 @@ export async function executePromptOnPage({
     let stableSince = 0;
     let readySince = 0;
     let sawGeneration = false;
+    let sawSlowResponse = false;
     let observe = observeChanges;
     let lastUrl = expected;
     let lastText = "";
@@ -1832,6 +1940,7 @@ export async function executePromptOnPage({
         total_ms: now - requestStarted,
       };
       const slow = !text && elapsed >= Math.max(1, Number(stallSeconds) || 75) * 1000;
+      if (slow) sawSlowResponse = true;
       const reason = text ? null
         : newTurn && snap.thinkingActive ? "thinking"
         : generating ? "generating"
@@ -1851,6 +1960,7 @@ export async function executePromptOnPage({
         return {
           completion_method: verified ? "verified_actions" : "stable_text",
           ok: true, conversation_url: url, ...settings, timing, reconnect_count: reconnectCount,
+          had_slow_response: sawSlowResponse,
           active_model: modelInfo.applied_model,
           fallback_used: fallbackUsed, response_count: snap.count, response_chars: text.length,
           duration_ms: now - startedAt, response: text,
@@ -1862,6 +1972,7 @@ export async function executePromptOnPage({
       if (timeoutReached && !generating && now - lastActive >= 10000) {
         return {
           ok: false, error: "TIMEOUT", wait_reason: reason, conversation_url: verifiedUrl,
+          slow_response: sawSlowResponse,
           active_model: modelInfo.applied_model, ...settings, timing,
           is_generating: false, partial_response: text,
           message: "No active generation or confirmed answer. Check the original chat before retrying.",
