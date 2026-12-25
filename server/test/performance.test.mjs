@@ -5,6 +5,23 @@ import os from "node:os";
 import path from "node:path";
 import { chooseRoute, chooseThinking, classifyTaskType, RequestMetrics } from "../performance.mjs";
 
+test("queue failures stay out of startup groups before and after a metrics reload", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collab-startup-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const persistFile = path.join(dir, "metrics.json");
+  const m = new RequestMetrics({ persistFile });
+  m.record({ ok: false, error: "QUEUE_TIMEOUT", failure: { stage: "queued", submission: "not_attempted" } });
+  m.record({ ok: false, error: "QUEUE_FULL", failure: { stage: "queued" } });
+  m.record({ ok: true, cold_start: false });
+  await m.flush();
+  for (const { startup, failed, failures } of [m.snapshot(), new RequestMetrics({ persistFile }).snapshot()]) {
+    assert.equal(startup.warm.requests, 1);
+    assert.equal(startup.cold.requests, 0);
+    assert.equal(failed, 2);
+    assert.equal(failures.by_stage.queued, 2);
+  }
+});
+
 test("auto selects locally only for Neon chat and leaves explicit choices alone", () => {
   const select = (prompt, extra) => chooseThinking({ prompt, model: "neon", uiMode: "chat",
     requested: "auto", ...extra });

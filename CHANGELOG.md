@@ -2,6 +2,12 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.8.1] - 2026-12-25
+
+- Honor sync priority and queue deadlines. Exclude queue failures from both startup groups without changing historical request totals.
+- Retry a loading Gemini page during health checks with up to nine seconds of backoff. Do not retry login or verification prompts.
+- Give accepted cancellations precedence over late replies and result checks. Restore interrupted batch membership by opaque ID and position, without replaying sends or persisting user labels.
+
 ## [3.8.0] - 2026-12-25
 
 - Add `gemini_web_batch_start` for 2–10 tasks with ordered dependencies, shared queue limits and per-item priorities. Waiting for prerequisites uses no browser slot.

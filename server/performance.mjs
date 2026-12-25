@@ -765,6 +765,9 @@ export class RequestMetrics {
     const cancelled = rows.filter((r) => r.cancelled).length;
     const nonCancelled = rows.filter((r) => !r.cancelled);
     const failedRows = nonCancelled.filter((r) => !r.ok);
+    // Queue rejection/expiry happens before a browser is probed. Filter at
+    // aggregation time so historical rows keep their original failure counts.
+    const startupRows = nonCancelled.filter(r => r.failure_stage !== "queued");
     const attempts = rows.filter((r) => !r.cancelled && r.reconnect).length;
     const recovered = done.filter((r) => r.reconnect).length;
     const sum = (key) => done.reduce((total, r) => total + (r[key] || 0), 0);
@@ -802,8 +805,8 @@ export class RequestMetrics {
         first_text_timeout_rate: ratio(firstTextTimeoutRequests, nonCancelled.length),
       },
       startup: {
-        cold: summarizeStartupGroup(nonCancelled.filter((r) => r.cold_start)),
-        warm: summarizeStartupGroup(nonCancelled.filter((r) => !r.cold_start)),
+        cold: summarizeStartupGroup(startupRows.filter((r) => r.cold_start)),
+        warm: summarizeStartupGroup(startupRows.filter((r) => !r.cold_start)),
       },
       breakdowns: {
         by_model: summarizeByDimension(nonCancelled, "model"),

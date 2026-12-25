@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.0"><img src="https://img.shields.io/badge/v3.8.0-111827?style=flat-square&labelColor=090D16" alt="v3.8.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.1"><img src="https://img.shields.io/badge/v3.8.1-111827?style=flat-square&labelColor=090D16" alt="v3.8.1" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/13%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="13 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.8.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.0)** 支持一次提交 2–10 项任务，按依赖顺序执行，校验回复并整批取消。[查看完整更新](./CHANGELOG.md)
+> **[v3.8.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.1)** 同步请求支持排队超时和优先级，冷启动检查会短暂等待页面就绪。重启后可按批次查看中断项。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -91,7 +91,7 @@ v3.5.1 会在同卷临时目录中按锁文件安装依赖并验证 MCP。升级
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-browser.ps1"
 ```
 
-**3. 在 Antigravity 中 30 秒验证** *（首次安装需先重启 Antigravity 或在插件页开关一次；开发者也可随时运行 `npm --prefix server test` 执行 74 项离线回归测试）*
+**3. 在 Antigravity 中 30 秒验证** *（首次安装需先重启 Antigravity 或在插件页开关一次；开发者也可随时运行 `npm --prefix server test` 执行离线回归测试）*
 
 ```text
 运行 gemini_web_doctor 检查我的 Gemini Collab Chrome/Edge 连接、登录状态和页面选择器是否全部正常。
@@ -176,7 +176,7 @@ flowchart TB
 
 内置 `preset` 模板包括 `draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`review_structured`、`arch_critique`、`bug_diagnosis`、`multimodal_ui` 和 `generate_image`。
 
-#### v3.8.0 批量任务
+#### v3.8.1 批量任务
 
 调用 `gemini_web_batch_start` 可一次提交 2–10 项任务。下面的例子让第二项在原对话里验算第一项的结果，同时独立计算第三题。
 
@@ -194,7 +194,7 @@ flowchart TB
 - 批量任务沿用现有队列、优先级和并发上限。`waiting_dependencies` 不占浏览器名额，等待时间计入 `queue_timeout_seconds`。依赖只控制执行顺序。需要追问时复用同一个 `session_key`，独立对话则使用不同的键，指定 `project_root` 时尤其需要注意。
 - `json_object` 要求回复是单个 JSON 对象，不能带代码围栏。`verified_review` 需搭配 `preset: "review_structured"`，要求能解析审查结果，且所有报告的位置都通过核验。两项检查只验证格式或位置，结论仍需独立核实。
 - 调用 `gemini_web_task_status`，传 `batch_id` 按提交顺序查看摘要，传单个 `task_id` 获取完整回复。即使返回 `RESULT_CHECK_FAILED`，也可以查看原文。上游失败、被取消、被跳过或出现会话写入警告时，下游会跳过，独立任务继续执行。
-- 调用 `gemini_web_task_cancel` 时任选一种 ID。排队项会被移除，运行中的任务会收到取消请求。批次关系仅保存在内存中。重启后可查看单项中断记录，请先核对原对话，插件不会自动重发。
+- 调用 `gemini_web_task_cancel` 时任选一种 ID。排队项会被移除，运行中的任务会收到取消请求。重启后可用原 `batch_id` 查询中断项，按 `task_id` 和从 1 开始的 `batch_index` 识别。`partial: true` 表示找回的记录少于原 `batch_size`。已结束的任务和回复不会恢复。请核对原对话，插件不会自动重发。
 
 #### v3.7.0 智能路由、响应时间与增强性能统计
 
@@ -207,7 +207,7 @@ flowchart TB
 - 显式传入的 `ui_mode`、`model` 与固定 `thinking_level` 始终优先于 `routing_mode: "auto"`。已绑定会话保持原有 `ui_mode` 不变（未加 `new_chat: true` 却传入冲突 `ui_mode` 时返回 `UI_MODE_LOCKED_BY_SESSION`），且单次自动路由选中的模型不会污染后续手动轮次的默认偏好。
 - `completion_method` 为 `verified_actions` 时，插件已观察到本轮生成，核对了提问和完成按钮，并等待正文和按钮稳定至少 800 毫秒。信号不足、含附件或重连后使用 `stable_text`，至少等待 2400 毫秒。网页变化只触发复查，不会重发。
 - 无参数调用 `gemini_web_metrics`。每个结束的请求只计一次，轮询不重复计数。除总体阶段 P50/P95 与 `overhead_ms` 外，v3.7.0 新增 `rates`（慢响应率 `slow_response_rate`、首字超时率 `first_text_timeout_rate`）、`startup`（冷启动 `cold` 与热启动 `warm` 分组）、`breakdowns`（按模型、思考等级、界面模式、任务类型聚合）以及 `failures`（失败阶段、原因与错误码分布）。
-- 统计数据默认仅保存在内存中。配置 `GEMINI_METRICS_FILE` 后，可通过跨进程锁将最近 100 条纯数值与白名单枚举记录匿名持久化到磁盘，绝不写入提示词、路径、链接或回复内容。
+- 排队失败计入失败总数，冷热启动分组均排除这些请求。统计数据默认仅保存在内存中。配置 `GEMINI_METRICS_FILE` 后，可通过跨进程锁将最近 100 条纯数值与白名单枚举记录匿名持久化到磁盘，绝不写入提示词、路径、链接或回复内容。
 
 #### v3.5.0 项目审查
 
@@ -260,11 +260,11 @@ flowchart TB
 
 **排队和超时**
 
-- 每个服务进程内，标签操作共享 `GEMINI_MAX_TABS` 个名额，最多另有 100 个请求等待，超出返回 `QUEUE_FULL`。相同会话或已知对话按提交顺序执行。独立任务的优先级可以设为 `low`、`normal`（默认）或 `high`，每等待 30 秒提升一级。`queue_position` 按当前队列的到达顺序计数。
+- 每个服务进程内，标签操作共享 `GEMINI_MAX_TABS` 个名额，最多另有 100 个请求等待，超出返回 `QUEUE_FULL`。相同会话或已知对话按提交顺序执行。同步调用和后台任务均支持 `queue_timeout_seconds`。独立请求的优先级可以设为 `low`、`normal`（默认）或 `high`，每等待 30 秒提升一级。`queue_position` 按当前队列的到达顺序计数。
 - `queue_timeout_seconds` 可设为 1–3600 秒，默认 0 表示不限等待时间。`QUEUE_TIMEOUT` 表示尚未开始执行就已超时。回复超时单独计算。文件和 Git 改动在任务开始执行时读取。
 - 调用 Gemini 默认采用**异步任务模式**（`gemini_web_task_start`，`gemini_web_ask` 也默认 `mode: "task"`），避免 Neon 高思考长推理触发 MCP 客户端调用超时。`timeout_seconds` 从消息提交后计时，默认 1800 秒，设为 0 可无限等待。超过时限后，正在生成的任务保留标签页并继续运行；通过 `gemini_web_task_status` 轮询 `waiting_ms`、`is_generating`、`response_chars` 和 `timeout_reached` 直到完成。仅显式传入 `mode: "sync"` 时才在同一调用中阻塞等待。
 - `stall_seconds` 只控制慢回复提示。备用模型默认关闭，仅当发送前确认所选模型不可用时才尝试指定的 `fallback_model`。若网页已停止生成且没有可确认的答案，超过时限并经过短暂宽限后返回 `TIMEOUT`。可用已确认的对话链接回读，请勿直接重发。
-- 会话文件旁的 `.tasks` 目录只记录任务编号、进程号、时间和阶段。重启后最多列出 30 个 `interrupted` 任务。服务不会自动重发，重新提交前请核对 Gemini 历史。回复内容只保留在内存中。
+- 会话文件旁的 `.tasks` 目录只记录系统生成的任务及批次编号、批内序号与总数、进程号、时间和阶段。重启后最多列出 30 个 `interrupted` 任务。服务不会自动重发，重新提交前请核对 Gemini 历史。回复内容只保留在内存中。
 
 </details>
 

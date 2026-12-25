@@ -67,7 +67,10 @@ test("blocked work uses no slot, joins all parents and never injects their repli
       const saved = JSON.parse(raw);
       assert.equal(saved.task_id, current.task_id);
       assert.equal(saved.phase, index === 0 ? "preparing" : "waiting_dependencies");
-      assert.doesNotMatch(raw, /prompt-|reply-secret|batch_id|depends_on/);
+      assert.equal(saved.batch_id, batch.batch_id);
+      assert.equal(saved.batch_index, index + 1);
+      assert.equal(saved.batch_size, tasks.length);
+      assert.doesNotMatch(raw, /prompt-|reply-secret|item_id|depends_on/);
     }
   } finally { hold.release(); }
   const done = await poll(batch);
@@ -121,6 +124,33 @@ test("batch cancellation covers active, ready and dependency-waiting items witho
   assert.equal(final.counts.cancelled, 4);
   assert.deepEqual(visited, ["prompt-a", "prompt-b"]);
   assert.equal((await handleTaskStatus()).queued_count, 0);
+});
+
+test("cancellation wins over a late invalid reply and releases the session", async () => {
+  const started = gate(), hold = gate(), visits = [];
+  const key = "cancel-late";
+  const batch = await handleBatchStart({ tasks: [
+    task("parent", [], { result_check: "json_object", session_key: key }),
+    task("child", ["parent"], { session_key: key }),
+  ] }, async ({ prompt }) => {
+    visits.push(prompt);
+    started.release();
+    await hold.ready;
+    return success("invalid");
+  });
+  await started.ready;
+  const id = { task_id: batch.tasks[0].task_id };
+  const cancel = handleTaskCancel(id);
+  hold.release();
+  await cancel;
+  const done = await poll(batch);
+  assert.deepEqual(done.tasks.map(t => t.status), ["cancelled", "skipped"]);
+  const parent = await handleTaskStatus(id);
+  assert.equal(parent.error, "CANCELLED");
+  assert.doesNotMatch(parent.message, /retained|invalid/i);
+  assert.equal((await handleTaskCancel(id)).status, "cancelled");
+  assert.deepEqual(visits, ["prompt-parent"]);
+  assert.equal(await withSession(key, () => "available"), "available");
 });
 
 test("whole batch admission respects queue capacity before any member can run", async () => {
@@ -181,6 +211,36 @@ test("partial recovery marker creation never starts a worker or strands a marker
   assert.deepEqual(fs.readdirSync(dir + "/sessions.json.tasks"), []);
   assert.equal(store.queueSummary().queued_count, 0);
   assert.deepEqual(store.listTaskSummaries().map(t => t.task_id), before.map(t => t.task_id));
+});
+
+test("an expired parent skips its branch, and a late cancel cannot replace a committed reply", async () => {
+  const hold = gate(), visits = [];
+  const blockers = [1, 2].map(() => withSession(null, () => hold.ready));
+  const tasks = [
+    task("parent", [], { priority: "low", queue_timeout_seconds: 1 }),
+    task("child", ["parent"]), task("grandchild", ["child"]),
+    task("independent", [], { priority: "high" }),
+  ];
+  const batch = await handleBatchStart({ tasks }, async ({ prompt }) => {
+    visits.push(prompt);
+    return success("confirmed");
+  });
+  try {
+    const blocked = await handleTaskStatus({ task_id: batch.tasks[2].task_id, wait_seconds: 4 });
+    assert.equal(blocked.status, "skipped");
+    assert.equal(blocked.failure.submission, "not_attempted");
+    assert.deepEqual(visits, []);
+  } finally {
+    hold.release();
+    await Promise.all(blockers);
+  }
+  const done = await poll(batch);
+  assert.equal(done.tasks[0].error, "QUEUE_TIMEOUT");
+  assert.deepEqual(done.tasks.map(t => t.status), ["failed", "skipped", "skipped", "completed"]);
+  assert.deepEqual(visits, ["prompt-independent"]);
+  const id = { task_id: done.tasks[3].task_id };
+  assert.equal((await handleTaskCancel(id)).status, "completed");
+  assert.equal((await handleTaskStatus(id)).response, "confirmed");
 });
 
 test("history retention keeps an active batch whole and evicts finished batches together", async () => {

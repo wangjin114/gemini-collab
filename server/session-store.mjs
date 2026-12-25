@@ -226,7 +226,8 @@ export function serializeTask(t, { includeResponse = true, includeDetails = true
   if (!t) return null;
   const out = {
     task_id: t.task_id,
-    ...(t.batch_id && { batch_id: t.batch_id, item_id: t.item_id, depends_on: t.depends_on, result_check: t.result_check }),
+    ...(t.batch_id && { batch_id: t.batch_id, batch_index: t.batch_index, batch_size: t.batch_size,
+      item_id: t.item_id, depends_on: t.depends_on, result_check: t.result_check }),
     status: t.status,
     created_at: t.created_at,
     updated_at: t.updated_at,

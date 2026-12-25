@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.0"><img src="https://img.shields.io/badge/v3.8.0-111827?style=flat-square&labelColor=090D16" alt="v3.8.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.1"><img src="https://img.shields.io/badge/v3.8.1-111827?style=flat-square&labelColor=090D16" alt="v3.8.1" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
   <a href="#reference"><img src="https://img.shields.io/badge/13%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="13 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.8.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.0)** adds batches of 2–10 tasks, dependency-aware scheduling, result checks and group cancellation. [See all changes](./CHANGELOG.md).
+> **[v3.8.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.1)** honors sync queue deadlines and priorities, retries loading pages during health checks, and groups interrupted batch items after restart. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -91,7 +91,7 @@ From v3.5.1, finish active tasks before upgrading. The installer stages locked d
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\gemini-collab\scripts\launch-gemini-browser.ps1"
 ```
 
-**3. Verify in Antigravity** *(restart Antigravity or toggle the plugin once first; run `npm --prefix server test` anytime to execute the 74 offline regression tests)*
+**3. Verify in Antigravity** *(restart Antigravity or toggle the plugin once first; run `npm --prefix server test` anytime to execute the offline regression suite)*
 
 ```text
 Run gemini_web_doctor to verify my Gemini Collab Chrome/Edge connection, login state, and live DOM selectors.
@@ -176,7 +176,7 @@ flowchart TB
 
 Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`.
 
-#### Batch tasks in v3.8.0
+#### Batch tasks in v3.8.1
 
 Call `gemini_web_batch_start` with 2–10 tasks. This example checks a draft in the same conversation and runs an independent calculation alongside it.
 
@@ -194,7 +194,7 @@ Call `gemini_web_batch_start` with 2–10 tasks. This example checks a draft in 
 - Items share the existing queue, priorities and tab limit. `waiting_dependencies` consumes no tab and counts toward `queue_timeout_seconds`. Dependencies control order only. Reuse a session key for a follow-up. Use different keys for independent conversations, including when using `project_root`.
 - `json_object` accepts a single JSON object without code fences. `verified_review` requires `preset: "review_structured"` and all reported locations to be verified. Both checks concern format or source locations. Check factual accuracy separately.
 - Poll `gemini_web_task_status` with `batch_id` for ordered summaries or with one `task_id` for the full reply, including after `RESULT_CHECK_FAILED`. A failed, cancelled or skipped prerequisite or a session write warning skips its dependents. Independent tasks continue.
-- Pass either ID to `gemini_web_task_cancel`. The server removes waiting work and requests cancellation of active workers. Batch membership stays in memory. After a restart, check individual interrupted tasks and the original chats before retrying. No sends are replayed automatically.
+- Pass either ID to `gemini_web_task_cancel`. The server removes waiting work and requests cancellation of active workers. After restart, poll the original `batch_id` for interrupted items by `task_id` and one-based `batch_index`. When `partial` is true, fewer than `batch_size` items remain. Completed tasks and replies are not restored. Check the original chats before retrying. No sends are replayed automatically.
 
 #### Smart routing, response timing and metrics in v3.7.0
 
@@ -207,7 +207,7 @@ Task UI + Neon remains the default (`routing_mode: "manual"`). Pass `routing_mod
 - Explicit `ui_mode`, `model` and fixed `thinking_level` arguments always override `routing_mode: "auto"`. Bound sessions lock their existing `ui_mode` (passing a conflicting `ui_mode` without `new_chat: true` returns `UI_MODE_LOCKED_BY_SESSION`) and never persist one-off auto-routed models onto future manual turns.
 - `completion_method` is `verified_actions` after observed generation, a matching prompt and at least 800 ms of stable text and completion controls. Missing signals, attachments and reconnects use `stable_text` with at least 2400 ms of stability. Page changes trigger a fresh check and never resend a prompt.
 - Call `gemini_web_metrics` without arguments. Each finished worker counts once regardless of polling. Beyond overall P50/P95 stage timings and `overhead_ms`, v3.7.0 reports `rates` (`slow_response_rate`, `first_text_timeout_rate`), `startup` (`cold` vs `warm`), `breakdowns` (`by_model`, `by_thinking`, `by_ui_mode`, `by_task_type`) and `failures` (`by_stage`, `by_cause`, `by_error`).
-- Statistics stay in memory by default. Set `GEMINI_METRICS_FILE` to persist the bounded 100-record anonymous ring buffer across restarts and concurrent MCP processes (only numbers and fixed allowlisted enum codes are ever written).
+- Queue failures count toward total failures and are excluded from cold and warm startup groups. Statistics stay in memory by default. Set `GEMINI_METRICS_FILE` to persist the bounded 100-record anonymous ring buffer across restarts and concurrent MCP processes (only numbers and fixed allowlisted enum codes are ever written).
 
 #### Project reviews in v3.5.0
 
@@ -260,11 +260,11 @@ Use `wait_seconds: 0` to get a task ID immediately. Poll `gemini_web_task_status
 
 **Queueing and timeouts**
 
-- Each server shares `GEMINI_MAX_TABS` slots across tab operations and allows 100 waiting requests. Further requests fail with `QUEUE_FULL`. A session or known chat runs in submission order. Independent work supports `low`, `normal` (default) and `high`. Every 30 seconds of waiting adds one priority level. `queue_position` is the current position in arrival order.
+- Each server shares `GEMINI_MAX_TABS` slots across tab operations and allows 100 waiting requests. Further requests fail with `QUEUE_FULL`. A session or known chat runs in submission order. Independent sync and background requests support `low`, `normal` (default) and `high`. Every 30 seconds of waiting adds one priority level. `queue_position` is the current position in arrival order.
 - `queue_timeout_seconds` limits waiting to 1–3600 seconds. The default 0 disables expiry. `QUEUE_TIMEOUT` means execution never began. The response timeout is separate. Local files and Git changes are read when work starts.
 - Calling Gemini defaults to **async task mode** (`gemini_web_task_start`, and `gemini_web_ask` also defaults to `mode: "task"`) so long Neon high-thinking turns never hit MCP client timeouts. `timeout_seconds` starts at submission and defaults to 1800 seconds (0 for unlimited waiting). Active generations retain their tabs beyond the deadline; poll `gemini_web_task_status` for `waiting_ms`, `is_generating`, `response_chars` and `timeout_reached` until terminal. Pass `mode: "sync"` to `gemini_web_ask` only when single-call blocking is explicitly required.
 - `stall_seconds` only controls the slow-response indicator. Fallback is off by default. A configured `fallback_model` is tried only if the requested model is unavailable before submission. Inactive turns without a confirmed answer return `TIMEOUT` after the deadline and a short grace period. Read the confirmed chat URL before considering a retry.
-- The server records only IDs, process ownership, timestamps and phase in a `.tasks` directory beside the session file. After restart, up to 30 abandoned tasks appear as `interrupted`. Check Gemini history before resubmitting. Requests are never replayed automatically. Responses only live in memory.
+- The server records only generated IDs, batch position and size, process ownership, timestamps and phase in a `.tasks` directory beside the session file. After restart, up to 30 abandoned tasks appear as `interrupted`. Check Gemini history before resubmitting. Requests are never replayed automatically. Responses only live in memory.
 
 </details>
 

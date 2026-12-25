@@ -84,6 +84,16 @@ export function passesResultCheck(check, result) {
 // individual task lookup. Batch polling is bounded regardless of reply size.
 export function summarizeBatch(tasks) {
   const counts = { queued: 0, running: 0, completed: 0, failed: 0, login_required: 0, skipped: 0, cancelled: 0 };
+  if (tasks[0].status === "interrupted") {
+    const { batch_id, batch_size } = tasks[0];
+    return {
+      ok: false, batch_id, batch_size, status: "interrupted", partial: tasks.length < batch_size,
+      counts: { ...counts, interrupted: tasks.length },
+      tasks: tasks.map(({ task_id, batch_index, phase, status, error, started_at }) =>
+        ({ task_id, batch_index, phase, status, error, started_at })),
+      message: "Only interrupted items are available. Check the original chats before retrying. No automatic replay.",
+    };
+  }
   const items = tasks.map(t => {
     counts[t.status]++;
     return {

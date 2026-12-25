@@ -238,6 +238,29 @@ test("older low-priority work eventually passes newer urgent work", async (t) =>
   assert.deepEqual(order, ["old", "new"]);
 });
 
+test("sync asks expire without dispatch and prioritize independent requests", async () => {
+  const hold = gate(), order = [];
+  const blockers = [1, 2].map(() => api.withSession(null, () => hold.ready));
+  const ask = (prompt, priority, queue_timeout_seconds = 0) =>
+    api.handleAsk({ prompt, mode: "sync", priority, queue_timeout_seconds }, args =>
+      api.runGeminiRequest(args, async () => { order.push(prompt); return { ok: true }; }));
+  const jobs = [ask("expire", "normal", 1), ask("low", "low"), ask("high", "high")];
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  hold.release();
+  const [expired] = await Promise.all([...jobs, ...blockers]);
+  assert.equal(expired.error, "QUEUE_TIMEOUT");
+  assert.equal(expired.failure.submission, "not_attempted");
+  assert.deepEqual(order, ["high", "low"]);
+});
+
+test("sync asks reject invalid queue options before preparing any work", async () => {
+  for (const options of [{ priority: "urgent" }, { queue_timeout_seconds: -1 },
+    { queue_timeout_seconds: 0.5 }, { queue_timeout_seconds: 3601 }]) {
+    const result = await api.handleAsk({ prompt: "test", mode: "sync", ...options }, () => ({ ok: true }));
+    assert.equal(result.error, "INVALID_QUEUE_OPTIONS");
+  }
+});
+
 test("invalid queue options are rejected before creating any task", async () => {
   const before = store.listTaskSummaries().length;
   for (const options of [

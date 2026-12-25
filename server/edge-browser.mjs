@@ -820,6 +820,18 @@ export async function inspectDoctorPages(pages) {
   return loading;
 }
 
+// A cold tab can exist several seconds before its editor. Do not retry a
+// login/verification result, open tabs, or navigate during a health check.
+export async function waitForDoctorPage(getPages, pause = sleep) {
+  let state = await inspectDoctorPages(getPages());
+  for (const delay of [500, 1000, 1500, 2500, 3500]) {
+    if (state?.state !== "loading_or_unrecognized") break;
+    await pause(delay);
+    state = await inspectDoctorPages(getPages());
+  }
+  return state;
+}
+
 export async function runDoctorDiagnostics() {
   const nodeMajor = Number(process.versions.node.split(".")[0]);
   const browsers = findAllBrowsers();
@@ -895,8 +907,7 @@ export async function runDoctorDiagnostics() {
     report.recommendations.push(err.message, "Check the dedicated browser profile and loopback port.");
     return report;
   }
-  const pages = browser.contexts()[0]?.pages() || [];
-  const state = await inspectDoctorPages(pages);
+  const state = await waitForDoctorPage(() => browser.contexts()[0]?.pages() || []);
   if (!state) {
     report.checks.gemini_page = { ok: false, state: "no_gemini_tab" };
     report.recommendations.push(

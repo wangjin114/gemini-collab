@@ -92,6 +92,22 @@ test("doctor can skip loading tabs but never bypasses a login prompt", async () 
   assert.equal((await edge.inspectDoctorPages([login, ready])).logged_in, false);
 });
 
+test("doctor retries only loading pages, refreshes the tab list and bounds the wait", async () => {
+  const page = data => ({ url: () => home, title: async () => "", isClosed: () => false,
+    evaluate: async () => data });
+  const loading = page({}), ready = page({ hasEditor: true }), login = page({ isLoggedOut: true });
+  const waits = [];
+  const retry = pages => edge.waitForDoctorPage(pages, async ms => waits.push(ms));
+  assert.equal((await retry(() => waits.length ? [ready] : [loading])).ready, true);
+  assert.equal(waits.length, 1);
+  assert.equal((await retry(() => [login])).logged_in, false);
+  assert.equal(await retry(() => []), null);
+  assert.equal(waits.length, 1);
+  waits.length = 0;
+  assert.equal((await retry(() => [loading])).state, "loading_or_unrecognized");
+  assert.ok(waits.length > 1 && waits.reduce((a, b) => a + b) <= 10000);
+});
+
 test("readiness and diagnostics agree when a hidden editor precedes the live composer", async t => {
   const hidden = { getBoundingClientRect: () => ({ width: 0, height: 0 }) };
   const shown = { getBoundingClientRect: () => ({ width: 100, height: 80 }) };

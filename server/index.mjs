@@ -194,8 +194,8 @@ export async function runGeminiRequest(args, run = runSessionRequest, dependenci
     onReady: () => updateTask(task.task_id, {
       phase: "queued", message: "Dependencies completed. Waiting for a tab.",
     }),
-    priority: task?.priority,
-    timeoutMs: task ? Math.min(3600, Math.max(0, Number(args.queue_timeout_seconds) || 0)) * 1000 : 0,
+    priority: task?.priority ?? args.priority,
+    timeoutMs: (args.queue_timeout_seconds ?? 0) * 1000,
     onStart: () => {
       admittedAt = Date.now();
       markStage("preparing");
@@ -210,6 +210,9 @@ export async function runGeminiRequest(args, run = runSessionRequest, dependenci
   try {
     const result = await withSession(args.storageKey, () =>
       run({ ...args, requestStarted, admittedAt, markStage }), options);
+    // A late reply cannot pass validation, count as success or unblock children
+    // after cancellation was accepted during the worker's final await.
+    if (task?.cancelRequested) return finish({ ok: false, error: "CANCELLED", conversation_url: result.conversation_url });
     if (result.ok && task?.result_check && !passesResultCheck(task.result_check, result)) {
       return finish({ ...result, ok: false, error: "RESULT_CHECK_FAILED",
         partial_response: result.response, failure: failure("reported_error"),
@@ -218,7 +221,7 @@ export async function runGeminiRequest(args, run = runSessionRequest, dependenci
     return finish(result.ok || result.error === "CANCELLED"
       ? result : { ...result, failure: failure("reported_error") });
   } catch (err) {
-    const error = requestError(err, "TASK_EXCEPTION");
+    const error = task?.cancelRequested ? "CANCELLED" : requestError(err, "TASK_EXCEPTION");
     if (error === "DEPENDENCY_FAILED") {
       return { ok: false, error, failure: failure("reported_error"), message: "Prerequisite did not succeed. No send attempted." };
     }
@@ -704,8 +707,8 @@ export async function handleBatchStart(args = {}, run = runSessionRequest) {
   try {
     const invalid = validateBatch(args);
     if (invalid) return invalid;
-    prepared = await Promise.all(args.tasks.map(async ({ id, depends_on = [], result_check, ...item }) => ({
-      meta: { batch_id, item_id: id, depends_on, result_check },
+    prepared = await Promise.all(args.tasks.map(async ({ id, depends_on = [], result_check, ...item }, index) => ({
+      meta: { batch_id, batch_index: index + 1, batch_size: args.tasks.length, item_id: id, depends_on, result_check },
       request: await prepareRequest(item),
     })));
     // No await between capacity check, creating every marker and dispatching
@@ -725,6 +728,11 @@ export async function handleBatchStart(args = {}, run = runSessionRequest) {
     trackResult(task, runGeminiRequest(request, run, dependencies));
   }
   return batchStatus(tasks, args.wait_seconds);
+}
+
+function validQueueOptions({ priority = "normal", queue_timeout_seconds = 0 }) {
+  return ["low", "normal", "high"].includes(priority) &&
+    Number.isInteger(queue_timeout_seconds) && queue_timeout_seconds >= 0 && queue_timeout_seconds <= 3600;
 }
 
 export async function handleTaskStart(args = {}) {
@@ -749,10 +757,7 @@ export async function handleTaskStart(args = {}) {
     return { ok: false, error: "INVALID_ROUTING_MODE", message: "routing_mode must be 'manual' or 'auto'." };
   }
   if (tabQueue.full) return { ok: false, error: "QUEUE_FULL" };
-  if (!["low", "normal", "high"].includes(args.priority ?? "normal") ||
-      (args.queue_timeout_seconds !== undefined &&
-        (!Number.isInteger(args.queue_timeout_seconds) || args.queue_timeout_seconds < 0 ||
-          args.queue_timeout_seconds > 3600))) {
+  if (!validQueueOptions(args)) {
     return { ok: false, error: "INVALID_QUEUE_OPTIONS" };
   }
   const waitSec = Math.min(Math.max(Number(args.wait_seconds ?? 5), 0), 25);
@@ -803,8 +808,9 @@ function trackResult(task, work) {
       if (task.cancelRequested || res.error === "CANCELLED") {
         updateTask(task.task_id, {
           status: "cancelled",
+          error: "CANCELLED",
           conversation_url: res.conversation_url || task.conversation_url,
-          message: res.message || "Cancelled",
+          message: "Task cancelled.",
         });
       } else if (res.error === "DEPENDENCY_FAILED") {
         updateTask(task.task_id, { status: "skipped", details, error: res.error, message: res.message });
@@ -866,6 +872,9 @@ export function handleAsk(args = {}, run = runGeminiRequest) {
   }
   if (run === runGeminiRequest && effectiveMode === "task") {
     return handleTaskStart(args);
+  }
+  if (!validQueueOptions(args)) {
+    return Promise.resolve({ ok: false, error: "INVALID_QUEUE_OPTIONS" });
   }
   let resolveHandoff;
   const pending = new Promise((resolve) => { resolveHandoff = resolve; });
@@ -1217,7 +1226,7 @@ const batchInput = batchSchema(COMMON_TASK_PROPERTIES);
 const validateBatch = batchValidator(batchInput);
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.8.0" },
+  { name: "gemini-edge-mcp", version: "3.8.1" },
   { capabilities: { tools: {} } }
 );
 

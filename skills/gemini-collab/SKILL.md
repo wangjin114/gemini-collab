@@ -3,7 +3,7 @@ name: gemini-collab
 description: Orchestrate practical dual-agent work sharing between Antigravity (local workspace, edits, shell, tests, git) and the dedicated Google Chrome or Microsoft Edge Gemini Web MCP (`gemini-collab_edge`, persistent browser login). Defaults to async background task mode (`gemini_web_task_start` + `gemini_web_task_status`, with `gemini_web_ask` also defaulting to `mode: "task"`) so deep-thinking turns never block or hit MCP client timeouts. Supports customizable division of labor (`rules/AGENTS.local.md` / `-CollabMode`), image generation and editing (`generate_image`), queued background tasks with priorities and interruption reporting, `session_key` auto-binding with model inheritance, sidebar chat search/read, native multimodal file/image uploads (`attachments`), automatic local `context_files` and `git_diff` packing + symlink/binary-safe secret redaction, clean LaTeX/Markdown extraction, `gemini_web_doctor` diagnostics, collaboration presets, and Neon high-thinking defaults.
 ---
 
-# Antigravity + Gemini Web (Chrome & Edge v3.8.0) Runbook
+# Antigravity + Gemini Web (Chrome & Edge v3.8.1) Runbook
 
 **Default Mode: Gemini Web "任务" (Task) UI Tab (`ui_mode: "task"`) + Async Background Task Execution (`gemini_web_task_start` / `mode: "task"`).** On every new conversation, the server automatically selects Gemini Web's `"任务"` composer tab (`ui_mode: "task"`, paired with `Neon`), which executes structured reasoning far faster and more reliably than `"对话"` (`ui_mode: "chat"`). MCP calls also default to non-blocking task mode (`gemini_web_task_start` + `gemini_web_task_status`; `gemini_web_ask` defaults to `mode: "task"`). Use a distinct `session_key` for independent work. An unknown key starts fresh on send and returns `SESSION_NOT_FOUND` on read. Poll `gemini_web_task_status` until terminal. Never retry an ambiguous send automatically.
 
@@ -11,13 +11,13 @@ Use this skill to divide real work cleanly between Antigravity and `gemini.googl
 
 If a task enters reconnecting, keep polling the same task ID. After RECONNECT_FAILED, CONVERSATION_MISMATCH or an interrupted task, check the original conversation before considering another submission. A session_warning can accompany a valid answer.
 
-On v3.8.0, keep polling a slow task by ID. `wait_reason` describes visible page signals only. For `RESPONSE_READ_FAILED`, inspect the original chat before retrying. For `DRAFT_PRESENT`, `PROMPT_INPUT_MISMATCH` or `NO_SAFE_TAB`, preserve the existing draft and let the user review the page. Pass `routing_mode: "auto"` to opt into local smart routing across Helium/Neon and Chat/Task by task type (existing bound sessions lock `ui_mode` and reject conflicting explicit `ui_mode` with `UI_MODE_LOCKED_BY_SESSION`). All clients sharing a browser must run v3.6.1 or newer for cross-process coordination.
+On v3.8.1, keep polling a slow task by ID. `wait_reason` describes visible page signals only. For `RESPONSE_READ_FAILED`, inspect the original chat before retrying. For `DRAFT_PRESENT`, `PROMPT_INPUT_MISMATCH` or `NO_SAFE_TAB`, preserve the existing draft and let the user review the page. Pass `routing_mode: "auto"` to opt into local smart routing across Helium/Neon and Chat/Task by task type (existing bound sessions lock `ui_mode` and reject conflicting explicit `ui_mode` with `UI_MODE_LOCKED_BY_SESSION`). All clients sharing a browser must run v3.6.1 or newer for cross-process coordination.
 
 ## Batch tasks
 
 Call `gemini_web_batch_start` with 2–10 items in `tasks`. Each item needs a unique `id` and a `prompt`. List earlier IDs in `depends_on` to require success before starting. Reuse the same `session_key` for a follow-up. Dependencies never copy replies to another chat. Choose distinct keys for independent project tasks.
 
-For strict JSON use `result_check: "json_object"` and request a bare object in the prompt. For verified source locations combine `result_check: "verified_review"` with `preset: "review_structured"`. Review the substance independently. Poll or cancel with `batch_id` for the group or `task_id` for one task. Fetch replies individually, including after `RESULT_CHECK_FAILED`. After a restart check interrupted items before retrying.
+For strict JSON use `result_check: "json_object"` and request a bare object in the prompt. For verified source locations combine `result_check: "verified_review"` with `preset: "review_structured"`. Review the substance independently. Poll or cancel with `batch_id` for the group or `task_id` for one task. Fetch replies individually, including after `RESULT_CHECK_FAILED`. After a restart, poll the original batch ID for interrupted tasks by one-based batch_index. A partial report omits missing or finished tasks. Check the original chat before retrying.
 
 ## Project reviews
 
