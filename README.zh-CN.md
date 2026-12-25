@@ -12,9 +12,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.7.0"><img src="https://img.shields.io/badge/v3.7.0-111827?style=flat-square&labelColor=090D16" alt="v3.7.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.0"><img src="https://img.shields.io/badge/v3.8.0-111827?style=flat-square&labelColor=090D16" alt="v3.8.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
-  <a href="#技术参考"><img src="https://img.shields.io/badge/12%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="12 MCP Tools" /></a>
+  <a href="#技术参考"><img src="https://img.shields.io/badge/13%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="13 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.7.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.7.0)** 大幅压缩热启动输入与提交耗时，新增按需开启的 `routing_mode: "auto"` 智能模型与界面路由，并扩展 `gemini_web_metrics` 支持冷热启动、任务类型分维度统计、失败阶段分布与可选匿名持久化。[查看完整更新](./CHANGELOG.md)
+> **[v3.8.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.0)** 支持一次提交 2–10 项任务，按依赖顺序执行，校验回复并整批取消。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -133,7 +133,7 @@ flowchart TB
     subgraph LOCAL["本地主控层（Antigravity + MCP）"]
         direction LR
         AGY["Antigravity<br/>本地唯一写手 · 终端 · 测试 · Git"]
-        MCP["gemini-collab_edge MCP<br/>12 个工具 · 单例 CDP 复用"]
+        MCP["gemini-collab_edge MCP<br/>13 个工具 · 单例 CDP 复用"]
         PACK["context-packer.mjs<br/>git_diff · 行切片 · 密钥脱敏"]
         STORE["session-store.mjs · task-queue.mjs<br/>会话绑定 · 任务调度"]
         AGY <--> MCP
@@ -154,7 +154,7 @@ flowchart TB
 </details>
 
 <details>
-<summary><strong>全部 12 个 MCP 工具（<code>gemini-collab_edge</code>）</strong></summary>
+<summary><strong>全部 13 个 MCP 工具（<code>gemini-collab_edge</code>）</strong></summary>
 
 <br />
 
@@ -165,8 +165,9 @@ flowchart TB
 | `gemini_web_status` | 检查 Edge 状态、登录态、当前模型、标签数、任务数与可选截图 | `screenshot_path` |
 | `gemini_web_launch` | 拉起或复用专属隔离 Chrome 或 Edge 窗口 | `url`, `browser`（`auto`/`edge`/`chrome`） |
 | `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
-| `gemini_web_task_status` | 查询指定 `task_id` 进度与结果（支持最长 25 秒长轮询），或列出近期任务 | `task_id`, `wait_seconds` |
-| `gemini_web_task_cancel` | 移除排队任务或请求停止执行中的任务 | `task_id` |
+| `gemini_web_batch_start` | 一次提交 2–10 项任务，可指定依赖和结果校验 | `tasks`, `wait_seconds` |
+| `gemini_web_task_status` | 轮询单项或整批进度，最长等待 25 秒，也可以列出近期任务 | `task_id` 或 `batch_id`, `wait_seconds` |
+| `gemini_web_task_cancel` | 取消单项或整个批次 | `task_id` 或 `batch_id` |
 | `gemini_web_ask` | 提问入口（默认 `mode: "task"` 走非阻塞后台任务模式；仅显式传 `mode: "sync"` 时单次阻塞等待） | 同上 + `mode`（`task` 默认 / `sync`） |
 | `gemini_web_list_chats` | 按关键词检索侧边栏历史对话与已绑定 `session_key` | `keyword`, `limit` |
 | `gemini_web_read_chat` | 按链接或 `session_key` 回读最近多轮纯净 Markdown | `conversation_url`, `session_key`, `project_root`, `max_turns` |
@@ -174,6 +175,26 @@ flowchart TB
 | `gemini_web_new_chat` | 开启新对话并可选清空指定 `session_key` 绑定 | `session_key`, `project_root` |
 
 内置 `preset` 模板包括 `draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`review_structured`、`arch_critique`、`bug_diagnosis`、`multimodal_ui` 和 `generate_image`。
+
+#### v3.8.0 批量任务
+
+调用 `gemini_web_batch_start` 可一次提交 2–10 项任务。下面的例子让第二项在原对话里验算第一项的结果，同时独立计算第三题。
+
+```json
+{
+  "tasks": [
+    { "id": "draft", "session_key": "counting", "prompt": "1 到 100 中有多少个整数能被 3 或 5 整除？写出公式。" },
+    { "id": "verify", "session_key": "counting", "depends_on": ["draft"], "prompt": "用枚举法验算上题。返回含 count 字段的 JSON 对象，不要使用 Markdown。", "result_check": "json_object" },
+    { "id": "independent", "prompt": "1 到 100 中有多少个整数能同时被 3 和 5 整除？" }
+  ]
+}
+```
+
+- 每项 `id` 必须唯一，以英文字母开头，最多 40 位，可包含英文字母、数字、下划线和连字符。`depends_on` 只能引用排在前面的任务。整个批次通过参数、依赖和队列容量检查后才开始执行。各项在运行时读取文件、计算 Git 差异并检查浏览器。
+- 批量任务沿用现有队列、优先级和并发上限。`waiting_dependencies` 不占浏览器名额，等待时间计入 `queue_timeout_seconds`。依赖只控制执行顺序。需要追问时复用同一个 `session_key`，独立对话则使用不同的键，指定 `project_root` 时尤其需要注意。
+- `json_object` 要求回复是单个 JSON 对象，不能带代码围栏。`verified_review` 需搭配 `preset: "review_structured"`，要求能解析审查结果，且所有报告的位置都通过核验。两项检查只验证格式或位置，结论仍需独立核实。
+- 调用 `gemini_web_task_status`，传 `batch_id` 按提交顺序查看摘要，传单个 `task_id` 获取完整回复。即使返回 `RESULT_CHECK_FAILED`，也可以查看原文。上游失败、被取消、被跳过或出现会话写入警告时，下游会跳过，独立任务继续执行。
+- 调用 `gemini_web_task_cancel` 时任选一种 ID。排队项会被移除，运行中的任务会收到取消请求。批次关系仅保存在内存中。重启后可查看单项中断记录，请先核对原对话，插件不会自动重发。
 
 #### v3.7.0 智能路由、响应时间与增强性能统计
 

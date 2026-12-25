@@ -6,8 +6,10 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { batchSchema, batchValidator, queueProperties, passesResultCheck, summarizeBatch } from "./batch.mjs";
 import { requireGemini, geminiPath, isChat } from "./browser-safety.mjs";
 import { chooseRoute, classifyTaskType, normalizeModelAlias, RequestMetrics } from "./performance.mjs";
 import { TabLocks } from "./tab-locks.mjs";
@@ -53,6 +55,8 @@ import {
 import {
   clearSession,
   createTask,
+  discardReservation,
+  getBatch,
   getSession,
   getTask,
   listSessions,
@@ -76,7 +80,7 @@ const REQUEST_ERRORS = new Set([
   "INVALID_ROUTING_MODE", "UI_MODE_LOCKED_BY_SESSION",
   "INVALID_THINKING_LEVEL", "INVALID_TIMEOUT", "MODEL_UNAVAILABLE", "MODEL_SELECTION_UNCONFIRMED",
   "UI_MODE_SELECTION_UNCONFIRMED", "INVALID_UI_MODE", "INVALID_CALL_MODE",
-  "QUEUE_FULL", "QUEUE_TIMEOUT", "TASK_RECOVERY_WRITE_FAILED", "CANCELLED",
+  "DEPENDENCY_FAILED", "QUEUE_FULL", "QUEUE_TIMEOUT", "TASK_RECOVERY_WRITE_FAILED", "CANCELLED",
   "UNTRUSTED_GEMINI_URL", "CONVERSATION_MISMATCH", "CONVERSATION_BUSY",
   "GENERATION_IN_PROGRESS", "EDITOR_NOT_FOUND",
   "TAB_BUSY", "NO_SAFE_TAB", "TAB_ID_UNAVAILABLE", "TAB_LOCK_FAILED", "DRAFT_PRESENT",
@@ -156,7 +160,7 @@ export function withSession(key, work, options = {}) {
   });
 }
 
-export async function runGeminiRequest(args, run = runSessionRequest) {
+export async function runGeminiRequest(args, run = runSessionRequest, dependencies = []) {
   const task = args.taskRef;
   const requestStarted = task?.started_ms ?? Date.now();
   let admittedAt;
@@ -186,7 +190,10 @@ export async function runGeminiRequest(args, run = runSessionRequest) {
   const options = {
     target: args.new_chat ? null : args.conversation_url,
     fresh: args.new_chat,
-    task,
+    task, dependencies,
+    onReady: () => updateTask(task.task_id, {
+      phase: "queued", message: "Dependencies completed. Waiting for a tab.",
+    }),
     priority: task?.priority,
     timeoutMs: task ? Math.min(3600, Math.max(0, Number(args.queue_timeout_seconds) || 0)) * 1000 : 0,
     onStart: () => {
@@ -203,10 +210,18 @@ export async function runGeminiRequest(args, run = runSessionRequest) {
   try {
     const result = await withSession(args.storageKey, () =>
       run({ ...args, requestStarted, admittedAt, markStage }), options);
+    if (result.ok && task?.result_check && !passesResultCheck(task.result_check, result)) {
+      return finish({ ...result, ok: false, error: "RESULT_CHECK_FAILED",
+        partial_response: result.response, failure: failure("reported_error"),
+        message: "Reply retained. Inspect the original task before considering another submission." });
+    }
     return finish(result.ok || result.error === "CANCELLED"
       ? result : { ...result, failure: failure("reported_error") });
   } catch (err) {
     const error = requestError(err, "TASK_EXCEPTION");
+    if (error === "DEPENDENCY_FAILED") {
+      return { ok: false, error, failure: failure("reported_error"), message: "Prerequisite did not succeed. No send attempted." };
+    }
     const info = failure(error === "TASK_EXCEPTION" ? failureCause(err) : "reported_error");
     const advice = submission === "not_attempted"
       ? "No send attempted. Check gemini_web_doctor."
@@ -659,6 +674,59 @@ async function prepareRequest(args) {
   return scoped;
 }
 
+function createQueuedTask(args, batch) {
+  const bound = args.storageKey && !args.new_chat ? getSession(args.storageKey) : null;
+  return createTask({
+    priority: args.priority,
+    track: true,
+    prompt: redactSecrets(args.prompt).text,
+    session_key: args.session_key,
+    preset: args.preset,
+    model: args.model || bound?.model || DEFAULT_MODEL,
+    thinking_level: args.thinking_level || bound?.thinking_level || DEFAULT_THINKING,
+    conversation_url: args.new_chat ? null : args.conversation_url || bound?.conversation_url || null,
+    message: batch?.depends_on.length ? "Waiting for prerequisite tasks."
+      : "Task queued. Poll gemini_web_task_status with task_id until completed.",
+  }, batch);
+}
+
+async function batchStatus(tasks, seconds) {
+  if (!tasks.length) return { ok: false, error: "BATCH_NOT_FOUND" };
+  const wait = Math.min(Math.max(Number(seconds) || 0, 0), 25);
+  await Promise.all(tasks.map(t => waitForTask(t, wait)));
+  return summarizeBatch(tasks);
+}
+
+export async function handleBatchStart(args = {}, run = runSessionRequest) {
+  const tasks = [];
+  const batch_id = "gwb_" + randomUUID();
+  let prepared;
+  try {
+    const invalid = validateBatch(args);
+    if (invalid) return invalid;
+    prepared = await Promise.all(args.tasks.map(async ({ id, depends_on = [], result_check, ...item }) => ({
+      meta: { batch_id, item_id: id, depends_on, result_check },
+      request: await prepareRequest(item),
+    })));
+    // No await between capacity check, creating every marker and dispatching
+    // to the shared queue. Roll back a partial reservation before any send.
+    const { waiting, max_waiting } = tabQueue.stats;
+    if (waiting + prepared.length > max_waiting) return { ok: false, error: "QUEUE_FULL" };
+    for (const { request, meta } of prepared) tasks.push(createQueuedTask(request, meta));
+  } catch (err) {
+    for (const task of tasks) discardReservation(task);
+    return { ok: false, error: requestError(err, "INVALID_BATCH") };
+  }
+
+  const byId = new Map(tasks.map(t => [t.item_id, t]));
+  for (const [index, task] of tasks.entries()) {
+    const dependencies = task.depends_on.map(id => byId.get(id));
+    const request = { ...prepared[index].request, dedicated_tab: true, taskRef: task };
+    trackResult(task, runGeminiRequest(request, run, dependencies));
+  }
+  return batchStatus(tasks, args.wait_seconds);
+}
+
 export async function handleTaskStart(args = {}) {
   if (!args.prompt || !String(args.prompt).trim()) {
     return {
@@ -689,18 +757,7 @@ export async function handleTaskStart(args = {}) {
   }
   const waitSec = Math.min(Math.max(Number(args.wait_seconds ?? 5), 0), 25);
   args = await prepareRequest(args);
-  const bound = args.storageKey && !args.new_chat ? getSession(args.storageKey) : null;
-  const task = createTask({
-    priority: args.priority,
-    track: true,
-    prompt: redactSecrets(args.prompt).text,
-    session_key: args.session_key,
-    preset: args.preset,
-    model: args.model || bound?.model || DEFAULT_MODEL,
-    thinking_level: args.thinking_level || bound?.thinking_level || DEFAULT_THINKING,
-    conversation_url: args.new_chat ? null : args.conversation_url || bound?.conversation_url || null,
-    message: "Task queued. Poll gemini_web_task_status with task_id until completed.",
-  });
+  const task = createQueuedTask(args);
 
   trackResult(task, runGeminiRequest({
     ...args,
@@ -749,6 +806,8 @@ function trackResult(task, work) {
           conversation_url: res.conversation_url || task.conversation_url,
           message: res.message || "Cancelled",
         });
+      } else if (res.error === "DEPENDENCY_FAILED") {
+        updateTask(task.task_id, { status: "skipped", details, error: res.error, message: res.message });
       } else if (res.ok) {
         updateTask(task.task_id, {
           status: "completed",
@@ -790,7 +849,8 @@ function trackResult(task, work) {
         error: task.cancelRequested ? "CANCELLED" : requestError(err, "TASK_EXCEPTION"),
         message: "Could not finalize task. Check the original chat before retrying.",
       });
-    });
+    })
+    .finally(() => { if (task.batch_id) tabQueue.settled(task); });
 }
 
 // Defaults to non-blocking task mode unless mode="sync" (or a custom test runner) is supplied.
@@ -847,7 +907,11 @@ async function waitForTask(task, seconds) {
   }
 }
 
-export async function handleTaskStatus({ task_id, wait_seconds = 0 } = {}) {
+export async function handleTaskStatus({ task_id, batch_id, wait_seconds = 0 } = {}) {
+  if (batch_id !== undefined) {
+    if (task_id !== undefined) return { ok: false, error: "AMBIGUOUS_TASK_ID" };
+    return batchStatus(getBatch(batch_id), wait_seconds);
+  }
   if (!task_id) {
     return {
       ok: true,
@@ -869,12 +933,21 @@ export async function handleTaskStatus({ task_id, wait_seconds = 0 } = {}) {
   await waitForTask(task, waitSec);
 
   return {
-    ok: !["failed", "login_required", "interrupted"].includes(task.status),
+    ok: !["failed", "login_required", "interrupted", "skipped"].includes(task.status),
     ...serializeTask(task, { includeResponse: true }),
   };
 }
 
-export async function handleTaskCancel({ task_id }) {
+export async function handleTaskCancel({ task_id, batch_id }) {
+  if (batch_id !== undefined) {
+    if (task_id !== undefined) return { ok: false, error: "AMBIGUOUS_TASK_ID" };
+    const tasks = getBatch(batch_id);
+    // Mark the whole set first. Removing a waiter may drain the queue immediately.
+    const pending = tasks.filter(t => t.finished_ms == null);
+    for (const task of pending) task.cancelRequested = true;
+    await Promise.all(pending.map(t => handleTaskCancel({ task_id: t.task_id })));
+    return batchStatus(tasks, 0);
+  }
   const task = getTask(task_id);
   if (!task) {
     return {
@@ -1140,8 +1213,11 @@ const COMMON_TASK_PROPERTIES = {
   },
 };
 
+const batchInput = batchSchema(COMMON_TASK_PROPERTIES);
+const validateBatch = batchValidator(batchInput);
+
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.7.0" },
+  { name: "gemini-edge-mcp", version: "3.8.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -1207,14 +1283,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         required: ["prompt"],
         properties: {
           ...COMMON_TASK_PROPERTIES,
-          priority: {
-            type: "string", enum: ["low", "normal", "high"], default: "normal",
-            description: "Scheduling preference among independent waiting tasks.",
-          },
-          queue_timeout_seconds: {
-            type: "integer", minimum: 0, maximum: 3600, default: 0,
-            description: "Maximum time waiting for a slot, separate from response timeout. Zero disables expiry.",
-          },
+          ...queueProperties,
           dedicated_tab: {
             type: "boolean",
             default: true,
@@ -1233,6 +1302,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: "gemini_web_batch_start",
+      description: "Queue 2–10 tasks. Give each a unique id. depends_on accepts earlier IDs and gates execution without copying responses. Poll batch_id for progress, task_id for a reply.",
+      inputSchema: batchInput,
+    },
+    {
       name: "gemini_web_ask",
       description:
         "Send a prompt to Gemini Web. Defaults to `mode: \"task\"` (non-blocking background task mode: returns `task_id` after `wait_seconds`, then poll `gemini_web_task_status`). Pass `mode: \"sync\"` only when you explicitly want to wait in a single call.",
@@ -1249,14 +1323,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             description:
               "Execution mode. Defaults to `task` (background task mode returning `task_id`). Set `sync` only to block in one call.",
           },
-          priority: {
-            type: "string", enum: ["low", "normal", "high"], default: "normal",
-            description: "Scheduling preference among independent waiting tasks (used in default `task` mode).",
-          },
-          queue_timeout_seconds: {
-            type: "integer", minimum: 0, maximum: 3600, default: 0,
-            description: "Maximum time waiting for a slot in `task` mode. Zero disables expiry.",
-          },
+          ...queueProperties,
           dedicated_tab: {
             type: "boolean",
             default: true,
@@ -1277,12 +1344,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_task_status",
       description:
-        "Poll a background task (wait_seconds up to 25s), or omit task_id to list recent tasks. During reconnecting keep polling. On RECONNECT_FAILED check Gemini history before retrying.",
+        "Poll task_id for a reply or batch_id for summaries (wait_seconds up to 25s). Omit both IDs to list recent tasks. During reconnecting keep polling. On RECONNECT_FAILED check Gemini history before retrying.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
         properties: {
           task_id: { type: "string" },
+          batch_id: { type: "string" },
           wait_seconds: { type: "integer", default: 0, minimum: 0, maximum: 25 },
         },
       },
@@ -1290,13 +1358,14 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_task_cancel",
       description:
-        "Remove a queued task immediately or request cancellation of a running task.",
+        "Pass either task_id or batch_id. Remove queued tasks and request cancellation of running work.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
-        required: ["task_id"],
+        minProperties: 1, maxProperties: 1,
         properties: {
           task_id: { type: "string" },
+          batch_id: { type: "string" },
         },
       },
     },
@@ -1370,6 +1439,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       result = await handleAsk(args);
     } else if (name === "gemini_web_task_start") {
       result = await handleTaskStart(args);
+    } else if (name === "gemini_web_batch_start") {
+      result = await handleBatchStart(args);
     } else if (name === "gemini_web_task_status") {
       result = await handleTaskStatus(args);
     } else if (name === "gemini_web_task_cancel") {

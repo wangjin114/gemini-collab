@@ -28,10 +28,21 @@ export function recoverInterruptedTasks() {
 }
 
 function pruneHistory() {
-  const finished = Array.from(tasks.values())
-    .filter((task) => task.finished_ms != null)
-    .sort((a, b) => b.finished_ms - a.finished_ms);
-  for (const record of finished.slice(MAX_TASKS_RETAINED)) tasks.delete(record.task_id);
+  // Retain or evict a batch as one unit, including early siblings of a slow task.
+  const groups = new Map();
+  for (const task of tasks.values()) {
+    const key = task.batch_id ?? task.task_id;
+    if (!groups.has(key)) groups.set(key, { last: 0, ids: [] });
+    const group = groups.get(key);
+    group.ids.push(task.task_id);
+    group.last = Math.max(group.last, task.finished_ms ?? Infinity);
+  }
+  let retained = 0;
+  for (const group of [...groups.values()].reverse().sort((a, b) => b.last - a.last)) {
+    if (!Number.isFinite(group.last)) continue;
+    retained += group.ids.length;
+    if (retained > MAX_TASKS_RETAINED) for (const id of group.ids) tasks.delete(id);
+  }
 }
 
 function loadSessionsRaw() {
@@ -122,7 +133,7 @@ export function listSessions() {
   return loadSessionsRaw();
 }
 
-export function createTask(meta = {}) {
+export function createTask(meta = {}, batch) {
   const now = Date.now();
   const id = `gw_${now.toString(36)}_${crypto
     .randomBytes(3)
@@ -130,7 +141,8 @@ export function createTask(meta = {}) {
   const task = {
     task_id: id,
     status: "queued",
-    phase: "queued",
+    phase: batch?.depends_on.length ? "waiting_dependencies" : "queued",
+    ...batch,
     priority: meta.priority || "normal",
     queue_position: null,
     started_at: null,
@@ -192,6 +204,20 @@ export function updateTask(taskId, patch) {
   return t;
 }
 
+// Called only while reserving a batch, before any worker or poller can see it.
+// A rejected request must not displace history or leave a prompt preview.
+export function discardReservation(task) {
+  if (!task.batch_id || task.donePromise || task.status !== "queued" || tasks.get(task.task_id) !== task) return;
+  tasks.delete(task.task_id);
+  try { recovery.finish(task.task_id); }
+  catch { recoveryWarning = "TASK_RECOVERY_WRITE_FAILED"; }
+}
+
+export function getBatch(batchId) {
+  if (typeof batchId !== "string" || !batchId) return [];
+  return Array.from(tasks.values()).filter(t => t.batch_id === batchId);
+}
+
 export function getTask(taskId) {
   return tasks.get(taskId) || null;
 }
@@ -200,6 +226,7 @@ export function serializeTask(t, { includeResponse = true, includeDetails = true
   if (!t) return null;
   const out = {
     task_id: t.task_id,
+    ...(t.batch_id && { batch_id: t.batch_id, item_id: t.item_id, depends_on: t.depends_on, result_check: t.result_check }),
     status: t.status,
     created_at: t.created_at,
     updated_at: t.updated_at,

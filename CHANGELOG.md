@@ -2,6 +2,13 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.8.0] - 2026-12-25
+
+- Add `gemini_web_batch_start` for 2–10 tasks with ordered dependencies, shared queue limits and per-item priorities. Waiting for prerequisites uses no browser slot.
+- Poll or cancel a whole batch using `batch_id`. Retrieve full replies by individual `task_id`. A failed prerequisite skips dependent work without resending or copying replies into other prompts.
+- Add optional `json_object` and `verified_review` checks. Keep the original reply on validation failure. Recover interrupted items individually after restart.
+- Align the minimum MCP SDK version with the locked 1.32.3 release for schema validation. The installed dependency tree is unchanged.
+
 ## [3.7.0] - 2026-12-24
 
 - Cut warm input and submission latency by combining editor and send-button selectors, replacing fixed post-typing sleeps with an in-page draft and send-button readiness check, using single-insert bulk typing for 2+ line prompts, skipping redundant warm-tab probes and repeated Neon Low menu opens, and disabling occluded-window background throttling on dedicated Chrome and Edge launches.

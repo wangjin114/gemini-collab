@@ -12,9 +12,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.7.0"><img src="https://img.shields.io/badge/v3.7.0-111827?style=flat-square&labelColor=090D16" alt="v3.7.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.0"><img src="https://img.shields.io/badge/v3.8.0-111827?style=flat-square&labelColor=090D16" alt="v3.8.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
-  <a href="#reference"><img src="https://img.shields.io/badge/12%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="12 MCP Tools" /></a>
+  <a href="#reference"><img src="https://img.shields.io/badge/13%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="13 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.7.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.7.0)** accelerates warm input and submission, adds opt-in `routing_mode: "auto"` smart model/mode routing, and expands `gemini_web_metrics` with cold/warm, task-type, failure-stage and optional anonymous persistence support. [See all changes](./CHANGELOG.md).
+> **[v3.8.0](https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.0)** adds batches of 2–10 tasks, dependency-aware scheduling, result checks and group cancellation. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -133,7 +133,7 @@ flowchart TB
     subgraph LOCAL["Local Control Plane"]
         direction LR
         AGY["Antigravity<br/>Local Writer · Shell · Tests · Git"]
-        MCP["gemini-collab_edge MCP<br/>12 Tools · Singleton CDP"]
+        MCP["gemini-collab_edge MCP<br/>13 Tools · Singleton CDP"]
         PACK["context-packer.mjs<br/>git_diff · Line Slicing · Secret Redactor"]
         STORE["session-store.mjs · task-queue.mjs<br/>Session bindings · Scheduling"]
         AGY <--> MCP
@@ -154,7 +154,7 @@ flowchart TB
 </details>
 
 <details>
-<summary><strong>All 12 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
+<summary><strong>All 13 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
 
 <br />
 
@@ -165,8 +165,9 @@ flowchart TB
 | `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
 | `gemini_web_launch` | Launch or reuse an isolated Chrome or Edge window | `url`, `browser` (`auto`/`edge`/`chrome`) |
 | `gemini_web_task_start` | **Default entry point**: queue a background task and return `task_id` (or `response` immediately if completed within `wait_seconds`) | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
-| `gemini_web_task_status` | Poll `task_id` (up to 25s) until terminal or list recent tasks | `task_id`, `wait_seconds` |
-| `gemini_web_task_cancel` | Remove queued work or ask the running worker to stop | `task_id` |
+| `gemini_web_batch_start` | Queue 2–10 tasks with optional dependencies and result checks | `tasks`, `wait_seconds` |
+| `gemini_web_task_status` | Poll a task or a batch for up to 25 seconds, or list recent tasks | `task_id` or `batch_id`, `wait_seconds` |
+| `gemini_web_task_cancel` | Cancel an item or a whole batch | `task_id` or `batch_id` |
 | `gemini_web_ask` | Prompt helper (defaults to `mode: "task"` background task mode; pass `mode: "sync"` only for single-call blocking) | Same as above + `mode` (`task` default / `sync`) |
 | `gemini_web_list_chats` | Search sidebar history + bound `session_key` entries | `keyword`, `limit` |
 | `gemini_web_read_chat` | Read last N turns by URL or `session_key` as Markdown | `conversation_url`, `session_key`, `project_root`, `max_turns` |
@@ -174,6 +175,26 @@ flowchart TB
 | `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key`, `project_root` |
 
 Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`.
+
+#### Batch tasks in v3.8.0
+
+Call `gemini_web_batch_start` with 2–10 tasks. This example checks a draft in the same conversation and runs an independent calculation alongside it.
+
+```json
+{
+  "tasks": [
+    { "id": "draft", "session_key": "counting", "prompt": "Count the integers from 1 to 100 divisible by 3 or 5. Explain the formula." },
+    { "id": "verify", "session_key": "counting", "depends_on": ["draft"], "prompt": "Check your answer by direct enumeration. Return a JSON object with a count field, without Markdown.", "result_check": "json_object" },
+    { "id": "independent", "prompt": "How many integers from 1 to 100 are divisible by both 3 and 5?" }
+  ]
+}
+```
+
+- Each `id` starts with a letter and uses at most 40 ASCII letters, digits, underscores or hyphens. Dependencies must reference earlier items. The server validates the batch structure, request options and available queue capacity before dispatch. File reads, Git changes and browser checks happen when each worker runs.
+- Items share the existing queue, priorities and tab limit. `waiting_dependencies` consumes no tab and counts toward `queue_timeout_seconds`. Dependencies control order only. Reuse a session key for a follow-up. Use different keys for independent conversations, including when using `project_root`.
+- `json_object` accepts a single JSON object without code fences. `verified_review` requires `preset: "review_structured"` and all reported locations to be verified. Both checks concern format or source locations. Check factual accuracy separately.
+- Poll `gemini_web_task_status` with `batch_id` for ordered summaries or with one `task_id` for the full reply, including after `RESULT_CHECK_FAILED`. A failed, cancelled or skipped prerequisite or a session write warning skips its dependents. Independent tasks continue.
+- Pass either ID to `gemini_web_task_cancel`. The server removes waiting work and requests cancellation of active workers. Batch membership stays in memory. After a restart, check individual interrupted tasks and the original chats before retrying. No sends are replayed automatically.
 
 #### Smart routing, response timing and metrics in v3.7.0
 

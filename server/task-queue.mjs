@@ -23,11 +23,11 @@ export class TaskQueue {
     return this.#pending.length >= this.maxWaiting;
   }
 
-  run(work, { keys = () => [], priority = "normal", task, timeoutMs = 0, onStart } = {}) {
+  run(work, { keys = () => [], priority = "normal", task, dependencies = [], timeoutMs = 0, onReady, onStart } = {}) {
     if (this.#stopped) return Promise.reject(new Error("SERVER_INTERRUPTED"));
     if (this.full) return Promise.reject(new Error("QUEUE_FULL"));
     return new Promise((resolve, reject) => {
-      const entry = { work, keys, priority, task, onStart, resolve, reject, enqueued: Date.now() };
+      const entry = { work, keys, priority, task, dependencies, onReady, onStart, resolve, reject, enqueued: Date.now() };
       this.#pending.push(entry);
       if (timeoutMs > 0) {
         entry.deadline = entry.enqueued + timeoutMs;
@@ -41,6 +41,22 @@ export class TaskQueue {
     const entry = this.#pending.find((item) => item.task === task);
     if (entry) this.#remove(entry, "CANCELLED");
     return Boolean(entry);
+  }
+
+  // Workers finalize results after releasing their slot. Wake children only
+  // after the parent record and its result check have reached a terminal state.
+  settled(task) {
+    if (this.#stopped) return;
+    for (const entry of [...this.#pending]) {
+      if (!entry.dependencies.includes(task)) continue;
+      if (task.status !== "completed" || task.details?.session_warning) {
+        this.#remove(entry, "DEPENDENCY_FAILED");
+      } else if (entry.dependencies.every(t => t.status === "completed" && !t.details?.session_warning)) {
+        entry.dependencies = [];
+        entry.onReady?.();
+      }
+    }
+    this.#drain();
   }
 
   // Do not dispatch more work while the process is disconnecting. Outstanding
@@ -80,7 +96,7 @@ export class TaskQueue {
         }
         const blocked = item.locks.some((key) => reserved.has(key));
         for (const key of item.locks) reserved.add(key);
-        if (blocked) continue;
+        if (blocked || item.dependencies.length || item.task?.cancelRequested) continue;
         // Promote long waits to avoid starvation under a stream of urgent tasks.
         const rank = (weights[item.priority] ?? 1) + Math.floor((now - item.enqueued) / 30000);
         if (rank > highest) {

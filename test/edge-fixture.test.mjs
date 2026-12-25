@@ -19,7 +19,7 @@ const html = `<!doctype html><meta charset="utf-8"><style>.ql-editor{white-space
     const user = document.createElement("user-query");
     user.innerText = editor.innerText;
     const response = document.createElement("model-response");
-    response.innerText = "47";
+    response.innerText = editor.innerText.includes("JSON") ? JSON.stringify({ answer: 47 }) : "47";
     document.body.append(user, response);
     editor.innerHTML = "<p><br></p>";
     history.replaceState({}, "", "/app/example");
@@ -62,6 +62,35 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
     assert.equal(await page.evaluate(() => window.sends), 1);
   }
   const fresh = () => edge.acquireGeminiTab(browser, { dedicatedTab: true });
+
+  // Feed a real composer through the batch queue with just one slot. A bad
+  // result must preserve its body and keep its dependent off the page.
+  process.env.GEMINI_EDGE_SESSIONS_FILE = path.join(dir, "sessions.json");
+  process.env.GEMINI_METRICS_FILE = "";
+  const api = await import("../server/index.mjs");
+  const sent = [];
+  const batch = await api.handleBatchStart({
+    tasks: [
+      { id: "count", prompt: prompt + " 用 JSON 回答。", result_check: "json_object" },
+      { id: "check", prompt, depends_on: ["count"], result_check: "json_object" },
+      { id: "skip", prompt: "不能发送", depends_on: ["check"] },
+    ],
+    wait_seconds: 20,
+  }, async ({ prompt: value }) => {
+    const tab = await fresh();
+    let result;
+    try {
+      result = await edge.executePromptOnPage({
+        page: tab.page, prompt: value, reserveChat: tab.reserveChat, timeoutSeconds: 5,
+      });
+      sent.push(await tab.page.locator("user-query").innerText());
+      return result;
+    } finally { await tab.release(result?.conversation_url); }
+  });
+  assert.deepEqual(sent, [prompt + " 用 JSON 回答。", prompt]);
+  assert.deepEqual(batch.tasks.map(t => t.status), ["completed", "failed", "skipped"]);
+  assert.equal(batch.tasks[1].error, "RESULT_CHECK_FAILED");
+  assert.equal((await api.handleTaskStatus({ task_id: batch.tasks[1].task_id })).response, "47");
   const lease = await fresh();
   assert.notEqual(lease.page, page);
   await lease.release();

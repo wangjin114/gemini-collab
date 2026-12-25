@@ -21,6 +21,11 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
       arguments: { prompt: "test", mode: "sync", thinking_level: "other", auto_launch: false } }),
     request(6, "tools/call", { name: "gemini_web_ask",
       arguments: { prompt: "test", routing_mode: "invalid_mode", auto_launch: false } }),
+    request(7, "tools/call", { name: "gemini_web_batch_start", arguments: {
+      tasks: [{ id: "first", prompt: "offline" }, { id: "next", prompt: "offline", depends_on: ["absent"] }],
+    } }),
+    request(8, "tools/call", { name: "gemini_web_task_status", arguments: { batch_id: "unknown" } }),
+    request(9, "tools/call", { name: "gemini_web_task_cancel", arguments: { batch_id: "unknown" } }),
     request(3, "tools/call", {
       name: "gemini_web_ask",
       arguments: { prompt: "test", conversation_url: "https://example.invalid/app", auto_launch: false },
@@ -45,7 +50,12 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     assert.equal(JSON.parse(readFileSync(new URL(file, import.meta.url), "utf8")).version, version);
   }
   const tools = replies.get(2).tools;
-  assert.equal(new Set(tools.map((tool) => tool.name)).size, 12);
+  assert.equal(new Set(tools.map((tool) => tool.name)).size, 13);
+  const batch = tools.find(t => t.name === "gemini_web_batch_start").inputSchema;
+  assert.equal(batch.properties.tasks.maxItems, 10);
+  assert.deepEqual(batch.properties.tasks.items.properties.result_check.enum, ["json_object", "verified_review"]);
+  assert.equal(JSON.parse(replies.get(7).content[0].text).error, "INVALID_DEPENDENCY");
+  for (const id of [8, 9]) assert.equal(JSON.parse(replies.get(id).content[0].text).error, "BATCH_NOT_FOUND");
   assert.ok(tools.some(tool => tool.name === "gemini_web_metrics"));
   const metricsPayload = JSON.parse(replies.get(4).content[0].text);
   assert.equal(metricsPayload.requests, 0);

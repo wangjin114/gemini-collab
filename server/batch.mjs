@@ -1,0 +1,102 @@
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { requireGemini } from "./browser-safety.mjs";
+
+const itemId = { type: "string", pattern: "^[A-Za-z][A-Za-z0-9_-]{0,39}$" };
+export const queueProperties = {
+  priority: {
+    type: "string", enum: ["low", "normal", "high"], default: "normal",
+    description: "Scheduling preference among independent waiting tasks.",
+  },
+  queue_timeout_seconds: {
+    type: "integer", minimum: 0, maximum: 3600, default: 0,
+    description: "Maximum time waiting for a slot, including dependencies. Zero disables expiry.",
+  },
+};
+
+export function batchSchema(common) {
+  return {
+    type: "object", additionalProperties: false, required: ["tasks"],
+    properties: {
+      tasks: {
+        type: "array", minItems: 2, maxItems: 10,
+        items: {
+          type: "object", additionalProperties: false, required: ["id", "prompt"],
+          properties: {
+            id: itemId,
+            depends_on: {
+              type: "array", items: itemId, uniqueItems: true, maxItems: 9,
+              description: "IDs of earlier items that must succeed first. No text is copied.",
+            },
+            result_check: {
+              type: "string", enum: ["json_object", "verified_review"],
+              description: "Optional strict JSON object or parsed review_structured with verified locations.",
+            },
+            ...common, ...queueProperties,
+          },
+        },
+      },
+      wait_seconds: { type: "integer", minimum: 0, maximum: 25, default: 0 },
+    },
+  };
+}
+
+// The low-level MCP server does not enforce tool schemas. Validate the entire
+// envelope before creating recovery markers or letting any worker start.
+export function batchValidator(schema) {
+  const validate = new AjvJsonSchemaValidator().getValidator(schema);
+  return args => {
+    if (!validate(args).valid) return { ok: false, error: "INVALID_BATCH" };
+    const seen = new Set();
+    for (const [index, item] of args.tasks.entries()) {
+      const invalid = error => ({ ok: false, error, item_index: index });
+      if (seen.has(item.id)) return invalid("DUPLICATE_ITEM_ID");
+      // Backward references guarantee acyclicity even with FIFO session locks.
+      if (item.depends_on?.some(id => !seen.has(id))) return invalid("INVALID_DEPENDENCY");
+      if (!item.prompt.trim()) return invalid("EMPTY_PROMPT");
+      if (item.conversation_url) requireGemini(item.conversation_url);
+      if (item.timeout_seconds !== undefined && !Number.isSafeInteger(item.timeout_seconds)) {
+        return invalid("INVALID_TIMEOUT");
+      }
+      if (item.result_check === "verified_review" && item.preset !== "review_structured") {
+        return invalid("INVALID_RESULT_CHECK");
+      }
+      seen.add(item.id);
+    }
+    return null;
+  };
+}
+
+export function passesResultCheck(check, result) {
+  if (check === "verified_review") {
+    return !result.review_warning && Array.isArray(result.review?.findings) &&
+      result.review.findings.every(f => f.location_verified === true);
+  }
+  if (check === "json_object") {
+    try {
+      const obj = JSON.parse(result.response);
+      return obj !== null && typeof obj === "object" && !Array.isArray(obj);
+    } catch { return false; }
+  }
+  return false;
+}
+
+// Keep full responses and potentially sensitive context details behind an
+// individual task lookup. Batch polling is bounded regardless of reply size.
+export function summarizeBatch(tasks) {
+  const counts = { queued: 0, running: 0, completed: 0, failed: 0, login_required: 0, skipped: 0, cancelled: 0 };
+  const items = tasks.map(t => {
+    counts[t.status]++;
+    return {
+      id: t.item_id, task_id: t.task_id, depends_on: t.depends_on,
+      status: t.status, phase: t.phase, started_at: t.started_at,
+      queue_position: t.queue_position, wait_reason: t.wait_reason ?? null,
+      response_chars: t.response_chars, error: t.error, result_check: t.result_check,
+      session_warning: t.details?.session_warning, review_warning: t.details?.review_warning,
+    };
+  });
+  const status = counts.running || counts.queued ? "running"
+    : counts.failed || counts.login_required ? "failed"
+    : counts.cancelled ? "cancelled"
+    : counts.skipped ? "failed" : "completed";
+  return { ok: status !== "failed", batch_id: tasks[0].batch_id, status, counts, tasks: items };
+}
