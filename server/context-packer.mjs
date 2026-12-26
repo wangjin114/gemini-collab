@@ -552,6 +552,45 @@ export async function packGitDiff(gitDiffOpts, projectRoot) {
   }
 }
 
+function hasGitSegment(p) {
+  return String(p).split(/[\\/]+/).some(seg => seg.toLowerCase() === ".git");
+}
+
+export function validateSafeScreenshotPath(targetPath) {
+  if (typeof targetPath !== "string" || !targetPath.trim()) {
+    throw new Error("INVALID_SCREENSHOT_PATH");
+  }
+  const resolved = path.resolve(targetPath.trim());
+  const base = path.basename(resolved);
+  if (base.length <= 4 || !/\.png$/i.test(base) || isBlockedNameOrDir(resolved) || hasGitSegment(resolved)) {
+    throw new Error("INVALID_SCREENSHOT_PATH");
+  }
+  const parsed = path.parse(resolved);
+  const rel = resolved.slice(parsed.root.length);
+  const parts = rel.split(path.sep).filter(Boolean);
+  let current = parsed.root;
+  for (let i = 0; i < parts.length; i++) {
+    current = path.join(current, parts[i]);
+    const st = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!st) continue;
+    if (st.isSymbolicLink()) throw new Error("INVALID_SCREENSHOT_PATH");
+    const isTarget = i === parts.length - 1;
+    if (isTarget ? !st.isFile() : !st.isDirectory()) {
+      throw new Error("INVALID_SCREENSHOT_PATH");
+    }
+    let real;
+    try {
+      real = fs.realpathSync.native(current);
+    } catch {
+      throw new Error("INVALID_SCREENSHOT_PATH");
+    }
+    if (isBlockedNameOrDir(real) || hasGitSegment(real)) {
+      throw new Error("INVALID_SCREENSHOT_PATH");
+    }
+  }
+  return resolved;
+}
+
 export function validateAttachments(attachmentPaths = [], projectRoot) {
   const valid = [];
   const rejected = [];

@@ -297,4 +297,169 @@ test("extractTurns deduplicates KaTeX formulas and ignores stray thought-only tu
   const thinkingSnap = await runWithList(thinkingOnlyTurn);
   assert.equal(thinkingSnap.isGenerating, true);
   assert.equal(thinkingSnap.text, "");
+
+  // Live Gemini <user-query> wraps prompt text alongside cdk-visually-hidden labels and file chips.
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevNode = globalThis.Node;
+  globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
+  globalThis.window = { getComputedStyle: () => ({ visibility: "visible", display: "block" }) };
+  const queryBody = elem("div", {
+    cls: ["query-text"],
+    children: [elem("p", { children: [textNode("Inspect screenshot")] }), elem("p", { children: [textNode("Line 2")] })],
+  });
+  const liveUserQuery = elem("user-query", {
+    query: (sel) => sel.includes(".query-text") ? queryBody : null,
+    children: [
+      elem("span", { cls: ["cdk-visually-hidden"], matches: (sel) => sel.includes(".cdk-visually-hidden"), children: [textNode("你说")] }),
+      elem("file-preview", { matches: (sel) => sel.includes("file-preview"), children: [textNode("ui.png PNG")] }),
+      queryBody,
+    ],
+  });
+  const fallbackUserQuery = elem("user-query", {
+    children: [
+      elem("span", { cls: ["cdk-visually-hidden"], matches: (sel) => sel.includes(".cdk-visually-hidden"), children: [textNode("You said")] }),
+      elem("div", { cls: ["attachment-chip"], matches: (sel) => sel.includes(".attachment-chip"), children: [textNode("spec.pdf")] }),
+      elem("p", { children: [textNode("Fallback prompt")] }),
+    ],
+  });
+  for (const [uq, expectedUser] of [[liveUserQuery, "Inspect screenshot\nLine 2"], [fallbackUserQuery, "Fallback prompt"]]) {
+    globalThis.document = {
+      querySelectorAll: (sel) => {
+        if (sel.includes('data-test-id="model-response"')) return [completedTurn];
+        if (sel.includes('data-test-id="user-query"')) return [uq];
+        return [];
+      },
+    };
+    const snap = await edge.extractTurns({ evaluate: (fn, arg) => fn(arg) }, { maxTurns: 1 });
+    assert.equal(snap.turns[0].user, expectedUser);
+  }
+  globalThis.document = prevDoc;
+  globalThis.window = prevWin;
+  globalThis.Node = prevNode;
+});
+
+test("listSidebarChats preserves multi-account routes and rejects foreign origins", async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const links = [
+    { href: "/u/1/app/chat_acct1", text: "Workspace review" },
+    { href: "/u/1/app/chat_acct1", text: "Duplicate" },
+    { href: "/app/download?entry_point=top_bar_desktop_button", text: "Get app", testId: "desktop-get-app-button" },
+    { href: "/u/1/app/download", text: "Download mobile" },
+    { href: "/app/chat_default", text: "Personal chat" },
+    { href: "https://evil.invalid/app/spoof", text: "Spoof" },
+    { href: "/u/1/app", text: "Home link" },
+  ].map(({ href, text, testId }) => ({
+    getAttribute: (k) => k === "href" ? href : k === "data-test-id" ? (testId ?? null) : null,
+    innerText: text,
+  }));
+  globalThis.window = { location: { origin: "https://gemini.google.com" } };
+  globalThis.document = { querySelectorAll: () => links };
+  try {
+    const page = {
+      locator: () => ({ first() { return this; }, async isVisible() { return true; } }),
+      evaluate: (fn, arg) => fn(arg),
+    };
+    const items = await edge.listSidebarChats(page, { limit: 10 });
+    assert.deepEqual(items, [
+      { id: "chat_acct1", title: "Workspace review", conversation_url: "https://gemini.google.com/u/1/app/chat_acct1" },
+      { id: "chat_default", title: "Personal chat", conversation_url: "https://gemini.google.com/app/chat_default" },
+    ]);
+    const { isChat } = await import("../browser-safety.mjs");
+    assert.equal(isChat("https://gemini.google.com/app/download"), false);
+    assert.equal(isChat("https://gemini.google.com/u/1/app/download"), false);
+    assert.equal(isChat("https://gemini.google.com/u/1/app/chat_acct1"), true);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
+test("project-scoped sessions do not leak across repositories and screenshot paths fail closed", async (t) => {
+  const repoA = temporaryRepo(t);
+  const repoB = temporaryRepo(t);
+  for (const r of [repoA, repoB]) {
+    r.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "init");
+  }
+  const sessionsFile = path.join(lockHome, "scoped-sessions.json");
+  process.env.GEMINI_EDGE_SESSIONS_FILE = sessionsFile;
+  process.env.GEMINI_BROWSER_PORT = "0";
+  const { projectSession } = await import("../collaboration.mjs");
+  const store = await import("../session-store.mjs?scoped");
+  const api = await import("../index.mjs?scoped");
+
+  const projADefault = await projectSession(repoA.cwd, "default");
+  const projAAudit = await projectSession(repoA.cwd, "audit");
+  const projBDefault = await projectSession(repoB.cwd, "default");
+
+  await store.upsertSession("global_notes", {
+    conversation_url: "https://gemini.google.com/app/global1",
+    model: "neon",
+    last_prompt_preview: "global preview",
+  });
+  // Simulate a legacy pre-v3.10 default project record without project_scope metadata.
+  await store.upsertSession(projADefault.key, {
+    conversation_url: "https://gemini.google.com/app/repoa_def",
+    model: "neon",
+    last_prompt_preview: "secret repo A default",
+  });
+  await store.upsertSession(projAAudit.key, {
+    conversation_url: "https://gemini.google.com/app/repoa_aud",
+    model: "neon",
+    project_scope: projAAudit.scope,
+    session_alias: "audit",
+    last_prompt_preview: "secret repo A audit",
+  });
+  await store.upsertSession(projBDefault.key, {
+    conversation_url: "https://gemini.google.com/app/repob_def",
+    model: "helium",
+    project_scope: projBDefault.scope,
+    session_alias: "default",
+    last_prompt_preview: "secret repo B default",
+  });
+
+  const globalView = store.listScopedSessions(null);
+  assert.deepEqual(Object.keys(globalView.sessions), ["global_notes"]);
+  assert.equal(globalView.project_scoped_count, 3);
+  assert.doesNotMatch(JSON.stringify(globalView), /repoa|repob|secret repo/);
+
+  const viewA = store.listScopedSessions(projADefault);
+  assert.deepEqual(Object.keys(viewA.sessions).sort(), ["audit", "default"]);
+  assert.equal(viewA.sessions.default.conversation_url, "https://gemini.google.com/app/repoa_def");
+  assert.equal(viewA.sessions.audit.conversation_url, "https://gemini.google.com/app/repoa_aud");
+  assert.ok(!("project_scope" in viewA.sessions.audit) && !("session_alias" in viewA.sessions.audit));
+  assert.doesNotMatch(JSON.stringify(viewA), /repob|global_notes/);
+
+  const viewB = store.listScopedSessions(projBDefault);
+  assert.deepEqual(Object.keys(viewB.sessions), ["default"]);
+  assert.equal(viewB.sessions.default.conversation_url, "https://gemini.google.com/app/repob_def");
+
+  // Invalid project_root in handleListChats fails before touching browser.
+  const badList = await api.handleListChats({ project_root: path.join(lockHome, "not-a-repo") });
+  assert.equal(badList.ok, false);
+  assert.equal(badList.error, "INVALID_PROJECT_ROOT");
+
+  // Screenshot path validation blocks non-PNG, sensitive dirs, directories and junctions.
+  const safeOut = path.join(lockHome, "shots", "diag.png");
+  assert.equal(pack.validateSafeScreenshotPath(safeOut), path.resolve(safeOut));
+  const linkDir = path.join(lockHome, "shot-junction");
+  const realDir = path.join(lockHome, "real-shots");
+  fs.mkdirSync(realDir, { recursive: true });
+  fs.symlinkSync(realDir, linkDir, "junction");
+  for (const unsafe of [
+    "",
+    path.join(lockHome, "overwrite.json"),
+    path.join(lockHome, ".png"),
+    path.join(repoA.cwd, ".git", "shot.png"),
+    path.join(lockHome, ".ssh", "shot.png"),
+    path.join(lockHome, "edge-gemini-profile", "shot.png"),
+    realDir,
+    path.join(linkDir, "escaped.png"),
+  ]) {
+    assert.throws(() => pack.validateSafeScreenshotPath(unsafe), /INVALID_SCREENSHOT_PATH/, String(unsafe));
+  }
+  const badStatus = await api.handleStatus({ screenshot_path: path.join(lockHome, "bad.txt") });
+  assert.equal(badStatus.ok, false);
+  assert.equal(badStatus.error, "INVALID_SCREENSHOT_PATH");
 });

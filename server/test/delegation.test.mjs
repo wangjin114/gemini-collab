@@ -299,3 +299,110 @@ test("workflow cancellation cannot start the next stage even when a worker retur
   assert.equal(calls, 1);
   assert.equal((await handleTaskStatus()).queue.active_slots, 0);
 });
+
+test("delegated verified_review validates against the immutable snapshot and smart context deduplicates", async () => {
+  const root = path.join(dir, "verified-repo");
+  fs.mkdirSync(root);
+  const git = (...args) => execFileSync("git", args, { cwd: root, windowsHide: true });
+  git("init", "-q");
+  const sumFile = path.join(root, "sum.js");
+  const helperFile = path.join(root, "helper.js");
+  fs.writeFileSync(sumFile, "export function sum(a, b) {\n  return a - b;\n}\n");
+  fs.writeFileSync(helperFile, "export const label = 'sum';\n");
+
+  // Reject verified_review without snapshot context or on sequential implementation plans.
+  assert.equal((await handleDelegate({
+    prompt: "审查此设计", result_check: "verified_review", plan_only: true,
+  })).error, "INVALID_RESULT_CHECK");
+  assert.equal((await handleDelegate({
+    prompt: "实现一个排序函数", project_root: root, context_files: ["sum.js"],
+    result_check: "verified_review", plan_only: true,
+  })).error, "INVALID_RESULT_CHECK");
+  // Local-only constraint still short-circuits cleanly without error.
+  const localOnly = await handleDelegate({
+    prompt: "不要外发，审查此代码", project_root: root, context_files: ["sum.js"],
+    result_check: "verified_review",
+  }, () => assert.fail());
+  assert.equal(localOnly.ok, true);
+  assert.equal(localOnly.plan.strategy, "local");
+  // Incremental mode is rejected in isolated fresh delegation chats.
+  assert.equal((await handleDelegate({
+    prompt: "审查 sum.js", project_root: root, context_files: ["sum.js"],
+    context_mode: "incremental",
+  }, () => assert.fail())).error, "INVALID_DELEGATION");
+
+  const seenPrompts = [];
+  const validFinding = JSON.stringify({
+    summary: "Subtraction bug in sum",
+    findings: [{
+      severity: "high",
+      file: "sum.js",
+      line: 2,
+      issue: "Uses subtraction instead of addition",
+      fix: "Return a + b",
+    }],
+  });
+  const okRun = await handleDelegate({
+    prompt: "审查 sum.js 的计算缺陷",
+    policy: "review-only",
+    project_root: root,
+    context_mode: "smart",
+    context_files: ["helper.js", "sum.js:1-3", "sum.js:1-3"],
+    result_check: "verified_review",
+    wait_seconds: 4,
+  }, async ({ prompt: stageText }) => {
+    seenPrompts.push(stageText);
+    // Mutating the file mid-flight must not affect location verification.
+    fs.writeFileSync(sumFile, "export const replaced = 1;\n");
+    if (seenPrompts.length < 3) return success("Found bug at sum.js line 2");
+    return success(validFinding);
+  });
+  assert.equal(okRun.status, "completed");
+  assert.equal(seenPrompts.length, 3);
+  // Smart mode ranks sum.js ahead of helper.js and deduplicates sum.js:1-3.
+  assert.ok(seenPrompts[0].indexOf("Path: sum.js") < seenPrompts[0].indexOf("Path: helper.js"));
+  assert.equal(seenPrompts[0].split("### File: sum.js").length - 1, 1);
+  // Upstream stages reason freely; only final synthesis enforces review_structured JSON schema.
+  assert.ok(!seenPrompts[0].includes('"findings"'));
+  assert.ok(!seenPrompts[1].includes('"findings"'));
+  assert.ok(seenPrompts[2].includes('"findings"'));
+  const finalTask = await fetchTask(okRun.final_task_id);
+  assert.equal(finalTask.status, "completed");
+  assert.equal(finalTask.review.findings[0].location_verified, true);
+
+  // Restore 3-line file and verify out-of-range finding fails closed while retaining response & review.
+  fs.writeFileSync(sumFile, "export function sum(a, b) {\n  return a - b;\n}\n");
+  const badFinding = JSON.stringify({
+    summary: "Hallucinated line",
+    findings: [{ severity: "medium", file: "sum.js", line: 9, issue: "Out of range", fix: "Check line" }],
+  });
+  const badRun = await handleDelegate({
+    prompt: "审查 sum.js",
+    project_root: root,
+    context_files: ["sum.js:1-2"],
+    result_check: "verified_review",
+    wait_seconds: 4,
+  }, async ({ taskRef }) => success(taskRef.item_id === "synthesis" ? badFinding : "note"));
+  assert.equal(badRun.status, "failed");
+  assert.equal(badRun.tasks[2].error, "RESULT_CHECK_FAILED");
+  const retained = await fetchTask(badRun.final_task_id);
+  assert.equal(retained.response, badFinding);
+  assert.equal(retained.review_warning, "UNVERIFIED_REVIEW_LOCATION");
+  assert.equal(retained.review.findings[0].location_verified, false);
+
+  // Single-stage completed within wait_seconds includes response and verified review directly.
+  const singleDone = await handleDelegate({
+    prompt: "审查 sum.js",
+    strategy: "single",
+    max_calls: 1,
+    project_root: root,
+    context_files: ["sum.js:1-3"],
+    result_check: "verified_review",
+    wait_seconds: 4,
+  }, async () => ({ ...success(validFinding), conversation_url: "https://gemini.google.com/app/single1" }));
+  assert.equal(singleDone.ok, true);
+  assert.equal(singleDone.status, "completed");
+  assert.equal(singleDone.response, validFinding);
+  assert.equal(singleDone.conversation_url, "https://gemini.google.com/app/single1");
+  assert.equal(singleDone.review.findings[0].location_verified, true);
+});

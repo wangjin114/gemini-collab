@@ -35,6 +35,15 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     request(12, "tools/call", { name: "gemini_web_delegate", arguments: {
       prompt: "Write a function and check edge cases", expected_strategy: "parallel",
     } }),
+    request(13, "tools/call", { name: "gemini_web_delegate", arguments: {
+      prompt: "Review this patch", result_check: "verified_review",
+    } }),
+    request(14, "tools/call", { name: "gemini_web_list_chats", arguments: {
+      project_root: join(dir, "missing-repo"),
+    } }),
+    request(15, "tools/call", { name: "gemini_web_status", arguments: {
+      screenshot_path: join(dir, "not-png.json"),
+    } }),
     request(3, "tools/call", {
       name: "gemini_web_ask",
       arguments: { prompt: "test", conversation_url: "https://example.invalid/app", auto_launch: false },
@@ -65,10 +74,18 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
   assert.equal(JSON.parse(replies.get(10).content[0].text).plan.strategy, "parallel");
   assert.equal(JSON.parse(replies.get(11).content[0].text).plan.strategy, "local");
   assert.deepEqual(delegate.properties.expected_strategy.enum, ["local", "single", "parallel", "sequential"]);
+  assert.deepEqual(delegate.properties.result_check.enum, ["json_object", "verified_review"]);
+  assert.deepEqual(delegate.properties.context_mode.enum, ["full", "smart"]);
   const mismatch = JSON.parse(replies.get(12).content[0].text);
   assert.equal(mismatch.error, "STRATEGY_MISMATCH");
   assert.equal(mismatch.plan.strategy, "sequential");
   assert.equal(mismatch.dispatched, false);
+  assert.equal(replies.get(13).isError, true);
+  assert.equal(JSON.parse(replies.get(13).content[0].text).error, "INVALID_RESULT_CHECK");
+  assert.equal(replies.get(14).isError, true);
+  assert.equal(JSON.parse(replies.get(14).content[0].text).error, "INVALID_PROJECT_ROOT");
+  assert.equal(replies.get(15).isError, true);
+  assert.equal(JSON.parse(replies.get(15).content[0].text).error, "INVALID_SCREENSHOT_PATH");
   const batch = tools.find(t => t.name === "gemini_web_batch_start").inputSchema;
   assert.equal(batch.properties.tasks.maxItems, 10);
   assert.deepEqual(batch.properties.tasks.items.properties.result_check.enum, ["json_object", "verified_review"]);
@@ -108,7 +125,7 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     assert.equal(ui_mode.default, "task");
     assert.deepEqual(ui_mode.enum, ["task", "chat"]);
   }
-  for (const name of ["gemini_web_ask", "gemini_web_task_start", "gemini_web_read_chat", "gemini_web_new_chat"]) {
+  for (const name of ["gemini_web_ask", "gemini_web_task_start", "gemini_web_list_chats", "gemini_web_read_chat", "gemini_web_new_chat"]) {
     assert.equal(tools.find(t => t.name === name).inputSchema.properties.project_root.type, "string");
   }
   assert.equal(replies.get(3).isError, true);

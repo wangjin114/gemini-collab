@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.9.0"><img src="https://img.shields.io/badge/v3.9.0-111827?style=flat-square&labelColor=090D16" alt="v3.9.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.10.0"><img src="https://img.shields.io/badge/v3.10.0-111827?style=flat-square&labelColor=090D16" alt="v3.10.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/14%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="14 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v3.9.0** 新增自动委派。按目标选择本地处理、单次答复、并行复核或串行修订，可先离线预览调用次数。[查看完整更新](./CHANGELOG.md)
+> **v3.10.0** 为 `gemini_web_delegate` 新增快照级 `verified_review` 位置核验与 `smart` 上下文排序去重，为 `gemini_web_list_chats` 增加 `project_root` 跨项目会话隐私隔离，修复实盘提问节点无障碍前缀与多账号会话链接提取，并为状态截图路径与 `uninstall.ps1` 补齐同级原子安全防护。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -167,12 +167,12 @@ flowchart TB
 | `gemini_web_status` | 检查 Edge 状态、登录态、当前模型、标签数、任务数与可选截图 | `screenshot_path` |
 | `gemini_web_launch` | 拉起或复用专属隔离 Chrome 或 Edge 窗口 | `url`, `browser`（`auto`/`edge`/`chrome`） |
 | `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
-| `gemini_web_delegate` | 根据目标制定分工计划，预览或执行协作任务 | `prompt`, `plan_only`, `policy`, `strategy`, `expected_strategy`, `max_calls`, `project_root`, `context_files`, `git_diff`, `result_check` |
+| `gemini_web_delegate` | 根据目标制定分工计划，预览或执行协作任务 | `prompt`, `plan_only`, `policy`, `strategy`, `expected_strategy`, `max_calls`, `project_root`, `context_mode`, `context_files`, `git_diff`, `result_check` |
 | `gemini_web_batch_start` | 一次提交 2–10 项任务，可指定依赖和结果校验 | `tasks`, `wait_seconds` |
 | `gemini_web_task_status` | 轮询单项或整批进度，最长等待 25 秒，也可以列出近期任务 | `task_id` 或 `batch_id`, `wait_seconds` |
 | `gemini_web_task_cancel` | 取消单项或整个批次 | `task_id` 或 `batch_id` |
 | `gemini_web_ask` | 提问入口（默认 `mode: "task"` 走非阻塞后台任务模式；仅显式传 `mode: "sync"` 时单次阻塞等待） | 同上 + `mode`（`task` 默认 / `sync`） |
-| `gemini_web_list_chats` | 按关键词检索侧边栏历史对话与已绑定 `session_key` | `keyword`, `limit` |
+| `gemini_web_list_chats` | 按关键词检索侧边栏历史对话与当前作用域 `session_key` | `project_root`, `keyword`, `limit` |
 | `gemini_web_read_chat` | 按链接或 `session_key` 回读最近多轮纯净 Markdown | `conversation_url`, `session_key`, `project_root`, `max_turns` |
 | `gemini_web_read_last` | 读取当前标签页最新一条回复 | — |
 | `gemini_web_new_chat` | 开启新对话并可选清空指定 `session_key` 绑定 | `session_key`, `project_root` |
@@ -203,7 +203,7 @@ flowchart TB
 - 默认 `strategy: "auto"`，也可指定三种网页策略。预览只返回计划，不读取项目或打开浏览器。超出 `max_calls` 时拒绝整次调用。主 Agent 按现有分工传入 `policy`，可选 `balanced`、`review-only` 或 `gemini-first`。规则匹配可能误判，主 Agent 须先确认分享范围。
 - 执行时可把预览的 `plan.strategy` 传入 `expected_strategy`，上例为 `"parallel"`。若策略变化，在读取上下文和发送前返回 `STRATEGY_MISMATCH`。此参数只核对策略，仍需单独确认问题、分工规则和分享范围。
 - 使用 `review-only` 时请用明确的审查请求开头，例如“审查这段代码”。仅附上 diff，或要求“实现函数并检查边界”，都会留在本地。显式指定网页策略也遵守这条限制。
-- 只传获准分享的内容。指定 `context_files` 或 `git_diff` 时须提供 Git 工作树根目录 `project_root`。每个阶段共享同一份快照，遇到跳过、截断或检测到密钥时停止。此入口不接受附件、已有会话或用户定义的阶段。前序回复作为不可信 JSON 数据提供给后续阶段，每份最多 12,000 字符，超限停止传递。可用 `result_check: "json_object"` 校验最终答复格式。
+- 只传获准分享的内容。指定 `context_files` 或 `git_diff` 时须提供 Git 工作树根目录 `project_root`（可选 `context_mode: "smart"` 对传入切片去重并优先排列被提及或变更的文件）。每个阶段共享同一份快照，遇到跳过、截断或检测到密钥时停止。此入口不接受附件、已有会话或用户定义的阶段。前序回复作为不可信 JSON 数据提供给后续阶段，每份最多 12,000 字符，超限停止传递。可用 `result_check`（`"json_object"`，或在附带代码/差异上下文的单阶段与并行审查中传 `"verified_review"`）对最终答复做格式与快照行号核验。
 - `dispatched: false` 时检查计划或错误，不要轮询。已排队时用 `batch_id` 或单项 `task_id` 查询和取消。将 `final_task_id` 作为 `gemini_web_task_status` 的 `task_id` 读取最终结果。各阶段均受队列并发限制，等待前序任务也计入排队时限。失败时跳过下游，重启不重发。主 Agent 负责验证、写入、测试和发布。
 
 #### v3.8.1 批量任务
@@ -338,7 +338,7 @@ flowchart TB
 - **人工处理校验**：遇登录页、二次验证或人机校验立即暂停提示用户在可见窗口本人操作，绝不绕过校验。
 - **纵深防泄密**：通过 `realpathSync` 拦截敏感软链接，阻断 `.env`、`cookie.txt`、`*.pem`、`*.key`、`.ssh`、`.aws`、`.kube`、`edge-gemini-profile`、`chrome-gemini-profile` 与二进制文件，自动脱敏密钥、JWT、数据库连接串与私钥块。
 
-干净卸载（默认保留你的 Chrome/Edge 登录目录，如需一并删除请加 `-RemoveProfile`）：
+干净卸载（校验插件清单与重解析点、遵守 `install.lock` 锁并默认清理同级 `.upgrade` 备份目录，传 `-KeepBackups` 可保留备份；默认保留 Chrome/Edge 登录目录，如需一并删除请加 `-RemoveProfile`）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1

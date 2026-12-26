@@ -17,9 +17,20 @@ const html = `<!doctype html><meta charset="utf-8"><style>.ql-editor{white-space
   document.querySelector("button").onclick = () => {
     window.sends++;
     const user = document.createElement("user-query");
-    user.innerText = editor.innerText;
+    const sr = document.createElement("span");
+    sr.className = "cdk-visually-hidden";
+    sr.textContent = "你说";
+    const body = document.createElement("div");
+    body.className = "query-text";
+    body.innerText = editor.innerText;
+    user.append(sr, body);
     const response = document.createElement("model-response");
-    response.innerText = editor.innerText.includes("JSON") ? JSON.stringify({ answer: 47 }) : "47";
+    response.innerText = editor.innerText.includes('"findings"')
+      ? JSON.stringify({
+          summary: "Clean snapshot check",
+          findings: [{ severity: "low", file: "sample.js", line: 1, issue: "Demo check", fix: "Keep as is" }],
+        })
+      : editor.innerText.includes("JSON") ? JSON.stringify({ answer: 47 }) : "47";
     document.body.append(user, response);
     editor.innerHTML = "<p><br></p>";
     history.replaceState({}, "", "/app/example");
@@ -106,7 +117,7 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
       result = await edge.executePromptOnPage({
         page: tab.page, prompt: value, reserveChat: tab.reserveChat, timeoutSeconds: 5,
       });
-      sent.push(await tab.page.locator("user-query").innerText());
+      sent.push((await edge.extractTurns(tab.page)).turns.at(-1).user);
       return result;
     } finally { await tab.release(result?.conversation_url); }
   };
@@ -137,6 +148,24 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
   assert.ok(sent.every(value => value.includes(goal.prompt)));
   assert.ok(sent[1].includes('"stage":"draft","text":"47"'));
   assert.ok(sent[2].includes('"stage":"critique"'));
+
+  const repoDir = path.join(dir, "fixture-repo");
+  fs.mkdirSync(repoDir);
+  const { execFileSync } = await import("node:child_process");
+  execFileSync("git", ["init", "-q", repoDir], { windowsHide: true });
+  fs.writeFileSync(path.join(repoDir, "sample.js"), "export const x = 1;\n");
+  const reviewWorkflow = await api.handleDelegate({
+    prompt: "审查 sample.js",
+    policy: "review-only",
+    project_root: repoDir,
+    context_mode: "smart",
+    context_files: ["sample.js:1-1", "sample.js:1-1"],
+    result_check: "verified_review",
+    wait_seconds: 20,
+  }, send);
+  assert.equal(reviewWorkflow.status, "completed");
+  const finalReview = await api.handleTaskStatus({ task_id: reviewWorkflow.final_task_id });
+  assert.equal(finalReview.review.findings[0].location_verified, true);
   const lease = await fresh();
   assert.notEqual(lease.page, page);
   await lease.release();

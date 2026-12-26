@@ -161,4 +161,61 @@ test("Windows install, upgrade, preserved configuration and rollback", { skip: p
   fs.writeFileSync(path.join(other, "important"), "keep");
   assert.notEqual(run(other).status, 0);
   assert.deepEqual(fs.readdirSync(other), ["important"]);
+
+  // Verify safe uninstaller guards: manifest check, reparse-point check, cwd guard,
+  // upgrade lock coordination, backup cleanup (-KeepBackups option), and session marker cleanup.
+  function runUninstall(dest, args = [], env = {}, execCwd = root) {
+    const r = spawnSync(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+      path.join(root, "uninstall.ps1"), "-InstallDir", dest, ...args],
+      { ...options, cwd: execCwd, env: { ...process.env, USERPROFILE: dir, HOME: dir, ...env } });
+    assert.ifError(r.error);
+    return r;
+  }
+  assert.notEqual(runUninstall(other).status, 0);
+  assert.deepEqual(fs.readdirSync(other), ["important"]);
+
+  const cleanTarget = path.join(dir, "away");
+  const cleanState = path.join(dir, ".away.upgrade");
+  fs.mkdirSync(path.join(cleanState, "previous"), { recursive: true });
+  fs.writeFileSync(path.join(cleanState, "previous", "plugin.json"), old);
+  const linkTarget = path.join(dir, "away-link");
+  fs.symlinkSync(cleanTarget, linkTarget, "junction");
+  assert.notEqual(runUninstall(linkTarget).status, 0);
+  assert.ok(fs.existsSync(path.join(cleanTarget, "plugin.json")));
+
+  const selfUninstall = runUninstall(cleanTarget, [], {}, path.join(cleanTarget, "server"));
+  assert.notEqual(selfUninstall.status, 0);
+  assert.match(selfUninstall.stderr, /INSTALL_TARGET_BUSY_OR_DENIED/);
+  assert.ok(fs.existsSync(path.join(cleanTarget, "plugin.json")));
+
+  const lockedUninstall = spawnSync(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", [
+    "$lock = [IO.File]::Open($env:TEST_LOCK, 'OpenOrCreate', 'ReadWrite', 'None')",
+    "try { & $env:TEST_UNINSTALL -InstallDir $env:TEST_TARGET }",
+    "catch { if ($_.Exception.GetBaseException() -is [IO.IOException]) { exit 43 }; throw }",
+    "finally { $lock.Dispose() }",
+  ].join("\n")], { ...options, env: { ...process.env, USERPROFILE: dir, HOME: dir,
+    TEST_TARGET: cleanTarget, TEST_LOCK: path.join(cleanState, "install.lock"),
+    TEST_UNINSTALL: path.join(root, "uninstall.ps1") } });
+  assert.equal(lockedUninstall.status, 43, lockedUninstall.stdout + lockedUninstall.stderr);
+  assert.ok(fs.existsSync(path.join(cleanTarget, "plugin.json")));
+
+  // KeepBackups removes live plugin while retaining sibling .upgrade backup state.
+  const kept = runUninstall(cleanTarget, ["-KeepBackups"]);
+  assert.equal(kept.status, 0, kept.stdout + kept.stderr);
+  assert.ok(!fs.existsSync(cleanTarget));
+  assert.ok(fs.existsSync(path.join(cleanState, "previous", "plugin.json")));
+
+  // Default uninstall also removes sibling .upgrade backups and -RemoveSessions cleans markers & lock.
+  const geminiHome = path.join(dir, ".gemini");
+  fs.mkdirSync(path.join(geminiHome, "edge-gemini-profile"), { recursive: true });
+  fs.mkdirSync(path.join(geminiHome, "edge-gemini-sessions.json.tasks"), { recursive: true });
+  fs.mkdirSync(path.join(geminiHome, "edge-gemini-sessions.json.lock"), { recursive: true });
+  fs.writeFileSync(path.join(geminiHome, "edge-gemini-sessions.json"), "{}");
+  const fullRemove = runUninstall(cleanTarget, ["-RemoveSessions"]);
+  assert.equal(fullRemove.status, 0, fullRemove.stdout + fullRemove.stderr);
+  assert.ok(!fs.existsSync(cleanState));
+  assert.ok(!fs.existsSync(path.join(geminiHome, "edge-gemini-sessions.json")));
+  assert.ok(!fs.existsSync(path.join(geminiHome, "edge-gemini-sessions.json.tasks")));
+  assert.ok(!fs.existsSync(path.join(geminiHome, "edge-gemini-sessions.json.lock")));
+  assert.ok(fs.existsSync(path.join(geminiHome, "edge-gemini-profile")));
 });

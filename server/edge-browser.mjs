@@ -712,7 +712,8 @@ export async function inspectPageState(page) {
     const stopBtn = Array.from(document.querySelectorAll(selectors.stop)).find(isVisible);
 
     const fileInputCount = document.querySelectorAll('input[type="file"]').length;
-    const sidebarLinkCount = document.querySelectorAll('a[href*="/app/"]').length;
+    const sidebarLinkCount = Array.from(document.querySelectorAll('a[href*="/app/"]'))
+      .filter((a) => !/\/app\/download(?:$|[/?#])/i.test(a.getAttribute("href") || "")).length;
     const modeTabs = Array.from(document.querySelectorAll('[role="tab"]')).filter(isVisible);
     const selectedModeTab = modeTabs.find((el) => el.getAttribute("aria-selected") === "true");
     const hasTaskModeTab = modeTabs.some((el) => /^(?:任务|Tasks?)$/i.test((el.innerText || "").trim()));
@@ -1397,20 +1398,29 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
 
     const slice = list.slice(Math.max(0, count - limit));
     // textContent alone joins adjacent paragraphs, breaking multiline turn identity.
+    // Ignore Angular screen-reader prefixes and uploaded file preview chips inside <user-query>.
     function userText(node) {
       if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
-      if (node.nodeType !== Node.ELEMENT_NODE || /^(button|svg|mat-icon)$/i.test(node.tagName)) return "";
+      if (node.nodeType !== Node.ELEMENT_NODE || /^(button|svg|mat-icon|style|script)$/i.test(node.tagName)) return "";
+      if (node.matches?.(
+        '.cdk-visually-hidden, .visually-hidden, .sr-only, file-preview, user-query-file-preview, [data-test-id="file-preview"], [data-testid="file-preview"], [data-test-id*="attachment"], [data-testid*="attachment"], .attachment-chip, .file-preview-container'
+      )) return "";
       if (node.tagName === "BR") return "\n";
       const text = Array.from(node.childNodes, userText).join("");
       if (node.tagName !== "P") return text;
       return (text === "\u00a0" || text === "\n" ? "" : text) + "\n";
+    }
+    function extractUserQuery(queryEl) {
+      if (!queryEl) return null;
+      const body = queryEl.querySelector?.('[data-test-id="query-text"], [data-testid="query-text"], .query-text') || queryEl;
+      return userText(body).trim() || null;
     }
 
     const turns = slice.map((el, idx) => {
       const absIdx = count - slice.length + idx;
       return {
         turn: absIdx + 1,
-        user: userQueries[absIdx] ? userText(userQueries[absIdx]).trim() || null : null,
+        user: extractUserQuery(userQueries[absIdx]),
         assistant: extractOne(el),
       };
     });
@@ -1428,15 +1438,24 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
 }
 
 export async function listSidebarChats(page, { keyword = "", limit = 20 } = {}) {
-  const firstLink = page.locator('a[href*="/app/"]').first();
-  if (!(await firstLink.isVisible().catch(() => false))) {
+  const chatSelector = [
+    '[data-test-id="conversation"] a[href*="/app/"]',
+    '[data-testid="conversation"] a[href*="/app/"]',
+    'a[data-conversation-id][href*="/app/"]',
+    'a[href*="/app/"]:not([href*="/app/download"]):not([data-test-id="desktop-get-app-button"])',
+  ].join(", ");
+  const existing = page.locator(chatSelector).first();
+  const hasHydratedChats = typeof existing?.count === "function"
+    ? (await existing.count().catch(() => 0)) > 0
+    : await existing.isVisible().catch(() => false);
+  if (!hasHydratedChats) {
     const menuToggle = page
       .locator(
-        'button[aria-label*="主菜单"], button[aria-label*="展开边栏"], button[aria-label*="menu" i]'
+        'button[data-test-id="side-nav-menu-button"], button[aria-label*="主菜单"], button[aria-label*="展开边栏"], button[aria-label*="menu" i]'
       )
       .first();
     if (await menuToggle.isVisible().catch(() => false)) {
-      await menuToggle.click().catch(() => {});
+      await menuToggle.click({ timeout: 2500 }).catch(() => {});
       await sleep(600);
     }
   }
@@ -1448,19 +1467,30 @@ export async function listSidebarChats(page, { keyword = "", limit = 20 } = {}) 
     ({ kwArg, maxArg }) => {
       const seen = new Set();
       const items = [];
+      const baseOrigin = window.location?.origin || "https://gemini.google.com";
       for (const a of document.querySelectorAll('a[href*="/app/"]')) {
+        if (a.getAttribute("data-test-id") === "desktop-get-app-button") continue;
         const href = a.getAttribute("href") || "";
-        const m = href.match(/\/app\/([a-zA-Z0-9_-]+)/);
+        let parsed;
+        try {
+          parsed = new URL(href, baseOrigin);
+        } catch {
+          continue;
+        }
+        if (parsed.origin !== "https://gemini.google.com") continue;
+        const m = parsed.pathname.match(/^\/((?:u\/\d+\/)?app\/([a-zA-Z0-9_-]+))\/?$/);
         if (!m) continue;
-        const id = m[1];
-        if (seen.has(id)) continue;
-        seen.add(id);
-        const title = (a.innerText || "").trim().replace(/\s+/g, " ");
+        const [, routePath, id] = m;
+        if (id.toLowerCase() === "download" || seen.has(routePath)) continue;
+        seen.add(routePath);
+        const titleEl = a.querySelector?.('[data-test-id="conversation-title"], [data-testid="conversation-title"]');
+        const rawTitle = titleEl?.textContent || a.innerText || a.textContent || "";
+        const title = rawTitle.trim().replace(/\s+/g, " ");
         if (kwArg && !title.toLowerCase().includes(kwArg)) continue;
         items.push({
           id,
           title: title || "(untitled)",
-          conversation_url: `https://gemini.google.com/app/${id}`,
+          conversation_url: `https://gemini.google.com/${routePath}`,
         });
         if (items.length >= maxArg) break;
       }

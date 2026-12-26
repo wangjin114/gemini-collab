@@ -20,7 +20,8 @@ export function requireGemini(value, expected) {
 }
 
 export function isChat(value) {
-  return /\/app\/[\w-]+$/.test(geminiPath(value) || "");
+  const p = geminiPath(value);
+  return Boolean(p && /\/app\/(?!download$)[\w-]+$/i.test(p));
 }
 
 export function profileMatches(actual, expected) {

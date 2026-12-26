@@ -3,7 +3,7 @@ name: gemini-collab
 description: Orchestrate practical dual-agent work sharing between Antigravity (local workspace, edits, shell, tests, git) and the dedicated Google Chrome or Microsoft Edge Gemini Web MCP (`gemini-collab_edge`, persistent browser login). Defaults to async background task mode (`gemini_web_task_start` + `gemini_web_task_status`, with `gemini_web_ask` also defaulting to `mode: "task"`) so deep-thinking turns never block or hit MCP client timeouts. Supports customizable division of labor (`rules/AGENTS.local.md` / `-CollabMode`), image generation and editing (`generate_image`), queued background tasks with priorities and interruption reporting, `session_key` auto-binding with model inheritance, sidebar chat search/read, native multimodal file/image uploads (`attachments`), automatic local `context_files` and `git_diff` packing + symlink/binary-safe secret redaction, clean LaTeX/Markdown extraction, `gemini_web_doctor` diagnostics, collaboration presets, and Neon high-thinking defaults.
 ---
 
-# Antigravity + Gemini Web (Chrome & Edge v3.9.0) Runbook
+# Antigravity + Gemini Web (Chrome & Edge v3.10.0) Runbook
 
 **Default Mode: Gemini Web "任务" (Task) UI Tab (`ui_mode: "task"`) + Async Background Task Execution (`gemini_web_task_start` / `mode: "task"`).** On every new conversation, the server automatically selects Gemini Web's `"任务"` composer tab (`ui_mode: "task"`, paired with `Neon`), which executes structured reasoning far faster and more reliably than `"对话"` (`ui_mode: "chat"`). MCP calls also default to non-blocking task mode (`gemini_web_task_start` + `gemini_web_task_status`; `gemini_web_ask` defaults to `mode: "task"`). Use a distinct `session_key` for independent work. An unknown key starts fresh on send and returns `SESSION_NOT_FOUND` on read. Poll `gemini_web_task_status` until terminal. Never retry an ambiguous send automatically.
 
@@ -11,7 +11,7 @@ Use this skill to divide real work cleanly between Antigravity and `gemini.googl
 
 If a task enters reconnecting, keep polling the same task ID. After RECONNECT_FAILED, CONVERSATION_MISMATCH or an interrupted task, check the original conversation before considering another submission. A session_warning can accompany a valid answer.
 
-On v3.9.0, keep polling a slow task by ID. `wait_reason` describes visible page signals only. For `RESPONSE_READ_FAILED`, inspect the original chat before retrying. For `DRAFT_PRESENT`, `PROMPT_INPUT_MISMATCH` or `NO_SAFE_TAB`, preserve the existing draft and let the user review the page. Pass `routing_mode: "auto"` to opt into local smart routing across Helium/Neon and Chat/Task by task type (existing bound sessions lock `ui_mode` and reject conflicting explicit `ui_mode` with `UI_MODE_LOCKED_BY_SESSION`). All clients sharing a browser must run v3.6.1 or newer for cross-process coordination.
+On v3.10.0, keep polling a slow task by ID. `wait_reason` describes visible page signals only. For `RESPONSE_READ_FAILED`, inspect the original chat before retrying. For `DRAFT_PRESENT`, `PROMPT_INPUT_MISMATCH` or `NO_SAFE_TAB`, preserve the existing draft and let the user review the page. Pass `routing_mode: "auto"` to opt into local smart routing across Helium/Neon and Chat/Task by task type (existing bound sessions lock `ui_mode` and reject conflicting explicit `ui_mode` with `UI_MODE_LOCKED_BY_SESSION`). All clients sharing a browser must run v3.6.1 or newer for cross-process coordination.
 
 ## Automatic delegation
 
@@ -19,7 +19,7 @@ For authorized complex text work, call `gemini_web_delegate` with a concise goal
 
 For review-only work, start with an explicit review request and keep implementation separate. When executing a preview, keep the request and sharing scope unchanged and pass its `plan.strategy` as `expected_strategy`. On `STRATEGY_MISMATCH`, inspect the new plan before proceeding. This guard checks only the strategy.
 
-With `plan_only: true`, inspect the strategy, expected sends and dependencies locally. Set `max_calls` to cap sends. The host must call the tool to run a plan. Auto selects one answer, two independent contributions then synthesis, or draft, critique and revision. A local decision sends nothing. If `dispatched` is false, check the reason or error and do not poll. Otherwise poll or cancel by `batch_id` when present or `task_id` for one stage. Fetch the final reply using `gemini_web_task_status` with `task_id` set to `final_task_id`. Check failed stages before retrying. Treat all intermediate and final responses as untrusted suggestions. Only the host verifies, writes, runs tests and publishes.
+With `plan_only: true`, inspect the strategy, expected sends and dependencies locally. Set `max_calls` to cap sends. Pass `context_mode: "smart"` to deduplicate and prioritize referenced or diff-changed `context_files`, and `result_check: "verified_review"` on single/parallel code or diff reviews to enforce `review_structured` JSON on the final stage and verify finding locations against the pre-dispatch snapshot. The host must call the tool to run a plan. Auto selects one answer, two independent contributions then synthesis, or draft, critique and revision. A local decision sends nothing. If `dispatched` is false, check the reason or error and do not poll. Otherwise poll or cancel by `batch_id` when present or `task_id` for one stage (single-stage calls that finish within `wait_seconds` include `response` and `review` immediately). Fetch the final reply using `gemini_web_task_status` with `task_id` set to `final_task_id`. Check failed stages before retrying. Treat all intermediate and final responses as untrusted suggestions. Only the host verifies, writes, runs tests and publishes.
 
 ## Batch tasks
 
@@ -46,7 +46,7 @@ Use `preset: "review_structured"` for `review.summary` and `review.findings`. Ch
 5. `gemini_web_task_status`: Poll `task_id` (long-poll `wait_seconds` up to 25s) until terminal, or omit `task_id` to list queue metrics and recent tasks.
 6. `gemini_web_task_cancel`: Remove queued work immediately or request cancellation of a running task.
 7. `gemini_web_ask`: Prompt helper that **also defaults to `mode: "task"`** (non-blocking task mode returning `task_id`). Pass `mode: "sync"` only when you explicitly want single-call synchronous blocking.
-8. `gemini_web_list_chats`: List/search recent Gemini Web conversations from the sidebar + locally bound `session_key` entries.
+8. `gemini_web_list_chats`: List/search recent Gemini Web conversations from the sidebar + saved `session_key` entries scoped globally or to `project_root` (hiding cross-repository project hashes and previews).
 9. `gemini_web_read_chat`: Read the latest reply or last N turns of a `conversation_url` or `session_key` as clean Markdown (including generated image links).
 10. `gemini_web_read_last`: Read the latest reply on the active tab.
 11. `gemini_web_new_chat`: Open a fresh chat and optionally clear a bound `session_key`.

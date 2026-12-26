@@ -2,6 +2,14 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.10.0] - 2026-12-26
+
+- Support `result_check: "verified_review"` and `context_mode: "smart"` in `gemini_web_delegate`. Verify final review findings against the immutable pre-dispatch snapshot while keeping upstream analyses unconstrained, and return single-stage outputs immediately when completed within `wait_seconds`.
+- Scope `saved_session_keys` in `gemini_web_list_chats` with optional `project_root`. Hide opaque project hashes and cross-repository prompt previews from global listings while exposing clean logical aliases for the active checkout and branch.
+- Validate `screenshot_path` in `gemini_web_status` before browser probes or writes, rejecting non-PNG extensions, directory targets, symlinks or junctions, and protected paths (`.git`, `.ssh`, `.aws`, browser profiles).
+- Ignore Angular screen-reader labels and attachment preview chips inside `<user-query>` during turn identity extraction, preserve multi-account `/u/<n>/app/<id>` URLs, and exclude non-chat `/app/download` links in sidebar chat listings and `isChat` checks.
+- Harden `uninstall.ps1` with manifest verification, reparse-point and working-directory guards, `install.lock` coordination, default `.upgrade` backup cleanup (`-KeepBackups` to retain), and `.tasks`/`.lock` removal under `-RemoveSessions`.
+
 ## [3.9.0] - 2026-12-26
 
 - Wait for delayed send controls and refuse to bypass a disabled button. Report `SUBMISSION_UNCONFIRMED` when the original text remains in an idle composer with no new turn. Preserve the draft and never resubmit. Track page confirmation separately from first answer text.

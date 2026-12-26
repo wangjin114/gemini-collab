@@ -15,7 +15,7 @@ import { requireGemini, geminiPath, isChat } from "./browser-safety.mjs";
 import { chooseRoute, classifyTaskType, normalizeModelAlias, RequestMetrics } from "./performance.mjs";
 import { TabLocks } from "./tab-locks.mjs";
 import { TaskQueue } from "./task-queue.mjs";
-import { checkProject, previousContext, rememberContext, scopeRequest } from "./collaboration.mjs";
+import { checkProject, previousContext, projectSession, rememberContext, scopeRequest } from "./collaboration.mjs";
 
 import {
   BROWSER_PREFERENCE,
@@ -52,6 +52,7 @@ import {
   parseReview,
   redactSecrets,
   validateAttachments,
+  validateSafeScreenshotPath,
 } from "./context-packer.mjs";
 import {
   clearSession,
@@ -60,6 +61,7 @@ import {
   getBatch,
   getSession,
   getTask,
+  listScopedSessions,
   listSessions,
   listTaskSummaries,
   queueSummary,
@@ -77,6 +79,7 @@ const DEFAULT_CALL_MODE =
 
 const REQUEST_ERRORS = new Set([
   "HANDOFF_TOO_LARGE", "EMPTY_HANDOFF", "DELEGATION_CONTEXT_INCOMPLETE", "SENSITIVE_CONTEXT",
+  "INVALID_RESULT_CHECK", "INVALID_SCREENSHOT_PATH",
   "INVALID_PROJECT_ROOT", "PROJECT_CHANGED", "PROJECT_URL_CONFLICT", "RESERVED_SESSION_KEY",
   "INVALID_CONTEXT_OPTIONS", "DIFF_FAILED",
   "INVALID_ROUTING_MODE", "UI_MODE_LOCKED_BY_SESSION",
@@ -471,6 +474,10 @@ async function runSessionRequest({
             ? (!new_chat && bound?.thinking_level !== "task" && bound?.thinking_level) || DEFAULT_THINKING
             : effectiveThinking,
           last_prompt_preview: redactSecrets(prompt).text.slice(0, 120),
+          ...(project ? {
+            project_scope: project.scope,
+            session_alias: redactSecrets(session_key || "default").text.slice(0, 80),
+          } : {}),
         }, { expectedUrl: bound?.conversation_url ?? null, increment: true });
       } catch (err) {
         // The message has already been sent. Keep the answer and URL for recovery.
@@ -540,7 +547,19 @@ function taskMetrics() {
   };
 }
 
-async function handleStatus({ screenshot_path } = {}) {
+export async function handleStatus({ screenshot_path } = {}) {
+  let resolvedShot = null;
+  if (screenshot_path !== undefined) {
+    try {
+      resolvedShot = validateSafeScreenshotPath(screenshot_path);
+    } catch (err) {
+      return {
+        ok: false,
+        error: requestError(err, "INVALID_SCREENSHOT_PATH"),
+        message: "screenshot_path must be a plain .png file path outside protected directories and symlinks.",
+      };
+    }
+  }
   const ver = await fetchCdpVersion();
   const browsers = findAllBrowsers();
   const resolved = resolveBrowserAndProfile();
@@ -596,9 +615,10 @@ async function handleStatus({ screenshot_path } = {}) {
 
   const pageState = await inspectPageState(geminiPage);
   let savedScreenshot = null;
-  if (screenshot_path) {
-    const resolvedShot = path.resolve(String(screenshot_path));
+  if (resolvedShot) {
+    validateSafeScreenshotPath(resolvedShot);
     fs.mkdirSync(path.dirname(resolvedShot), { recursive: true });
+    validateSafeScreenshotPath(resolvedShot);
     await geminiPage.screenshot({ path: resolvedShot, fullPage: false });
     savedScreenshot = resolvedShot;
   }
@@ -770,7 +790,21 @@ async function dispatchPrepared(prepared, waitSeconds, run, snapshot) {
     // Build the handoff only after admission and successful parent checks.
     // Ordinary batches cannot enable or inject a workflow snapshot.
     const worker = snapshot
-      ? args => run({ ...args, prompt: stagePrompt(task, snapshot, dependencies) })
+      ? async args => {
+          const res = await run({ ...args, prompt: stagePrompt(task, snapshot, dependencies) });
+          if (res.ok && task.result_check === "verified_review") {
+            const review = parseReview(res.response, snapshot.locations);
+            if (review) {
+              res.review = review;
+              if (review.findings.some(f => !f.location_verified)) {
+                res.review_warning = "UNVERIFIED_REVIEW_LOCATION";
+              }
+            } else {
+              res.review_warning = "INVALID_REVIEW_FORMAT";
+            }
+          }
+          return res;
+        }
       : run;
     trackResult(task, runGeminiRequest(request, worker, dependencies));
   }
@@ -780,6 +814,12 @@ async function dispatchPrepared(prepared, waitSeconds, run, snapshot) {
   return {
     ok: !["failed", "login_required"].includes(task.status), status: task.status,
     task_id: task.task_id, final_task_id: task.task_id, error: task.error,
+    ...(task.status === "completed" ? {
+      response: task.response,
+      response_chars: task.response_chars,
+      conversation_url: task.conversation_url,
+      ...(task.details?.review ? { review: task.details.review } : {}),
+    } : {}),
   };
 }
 
@@ -1031,7 +1071,15 @@ export async function handleTaskCancel({ task_id, batch_id }) {
   };
 }
 
-async function handleListChats({ keyword = "", limit = 20 } = {}) {
+export async function handleListChats({ keyword = "", limit = 20, project_root, _project } = {}) {
+  let project = _project ?? null;
+  if (!project && project_root !== undefined) {
+    try {
+      project = await projectSession(project_root);
+    } catch (err) {
+      return { ok: false, error: requestError(err, "INVALID_PROJECT_ROOT") };
+    }
+  }
   const { browser } = await ensureEdgeConnected(false);
   if (!browser) {
     return {
@@ -1052,11 +1100,13 @@ async function handleListChats({ keyword = "", limit = 20 } = {}) {
       };
     }
     const chats = await listSidebarChats(lease.page, { keyword, limit });
+    const scopedSessions = listScopedSessions(project);
     return {
       ok: true,
       count: chats.length,
       chats,
-      saved_session_keys: listSessions(),
+      saved_session_keys: scopedSessions.sessions,
+      project_scoped_sessions: scopedSessions.project_scoped_count,
     };
   } finally {
     if (lease) await lease.release();
@@ -1281,7 +1331,7 @@ const delegateInput = delegationSchema(COMMON_TASK_PROPERTIES);
 const planDelegation = delegationPlanner(delegateInput);
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.9.0" },
+  { name: "gemini-edge-mcp", version: "3.10.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -1441,11 +1491,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_list_chats",
       description:
-        "List recent Gemini Web conversations from the Edge sidebar (with optional keyword filter) alongside locally bound `session_key` entries.",
+        "List recent Gemini Web conversations from the sidebar (with optional keyword filter) alongside saved `session_key` bindings scoped globally or to `project_root`.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
         properties: {
+          project_root: PROJECT_ROOT,
           keyword: { type: "string" },
           limit: { type: "integer", default: 20, minimum: 1, maximum: 100 },
         },
@@ -1517,7 +1568,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     } else if (name === "gemini_web_task_cancel") {
       result = await handleTaskCancel(args);
     } else if (name === "gemini_web_list_chats") {
-      result = await withSession(null, () => handleListChats(args));
+      const project = args.project_root !== undefined ? await projectSession(args.project_root) : null;
+      result = await withSession(null, () => handleListChats({ ...args, _project: project }));
     } else if (name === "gemini_web_read_chat" || name === "gemini_web_new_chat") {
       const scoped = await scopeRequest(args);
       result = await withSession(scoped.storageKey, async () => {

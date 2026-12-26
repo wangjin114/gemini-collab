@@ -133,6 +133,37 @@ export function listSessions() {
   return loadSessionsRaw();
 }
 
+function sanitizeSessionEntry(entry) {
+  if (!entry || typeof entry !== "object") return entry;
+  const { project_scope, session_alias, ...publicFields } = entry;
+  return publicFields;
+}
+
+export function listScopedSessions(project = null) {
+  const all = loadSessionsRaw();
+  const sessions = Object.create(null);
+  let projectScopedCount = 0;
+  for (const key of Object.keys(all)) {
+    const entry = all[key];
+    const isProjectKey = key.startsWith("project:");
+    if (isProjectKey) projectScopedCount++;
+    if (!project) {
+      if (!isProjectKey) sessions[key] = sanitizeSessionEntry(entry);
+      continue;
+    }
+    if (!isProjectKey) continue;
+    if (entry?.project_scope === project.scope) {
+      const alias = typeof entry.session_alias === "string" && entry.session_alias
+        ? entry.session_alias
+        : key === project.defaultKey ? "default" : null;
+      if (alias) sessions[alias] = sanitizeSessionEntry(entry);
+    } else if (!entry?.project_scope && key === project.defaultKey) {
+      sessions.default = sanitizeSessionEntry(entry);
+    }
+  }
+  return { sessions, project_scoped_count: projectScopedCount };
+}
+
 export function createTask(meta = {}, batch) {
   const now = Date.now();
   const id = `gw_${now.toString(36)}_${crypto

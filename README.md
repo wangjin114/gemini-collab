@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.9.0"><img src="https://img.shields.io/badge/v3.9.0-111827?style=flat-square&labelColor=090D16" alt="v3.9.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.10.0"><img src="https://img.shields.io/badge/v3.10.0-111827?style=flat-square&labelColor=090D16" alt="v3.10.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
   <a href="#reference"><img src="https://img.shields.io/badge/14%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="14 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v3.9.0** adds automatic delegation with a local preview, independent reviews, and multi-stage drafting. [See all changes](./CHANGELOG.md).
+> **v3.10.0** adds snapshot-verified reviews and smart context ranking in `gemini_web_delegate`, project-scoped session privacy in `gemini_web_list_chats`, live `<user-query>` & multi-account URL fixes, safe screenshot path checks, and atomic-lock parity in `uninstall.ps1`. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -167,12 +167,12 @@ flowchart TB
 | `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
 | `gemini_web_launch` | Launch or reuse an isolated Chrome or Edge window | `url`, `browser` (`auto`/`edge`/`chrome`) |
 | `gemini_web_task_start` | **Default entry point**: queue a background task and return `task_id` (or `response` immediately if completed within `wait_seconds`) | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
-| `gemini_web_delegate` | Plan or run a goal with automatic delegation | `prompt`, `plan_only`, `policy`, `strategy`, `expected_strategy`, `max_calls`, `project_root`, `context_files`, `git_diff`, `result_check` |
+| `gemini_web_delegate` | Plan or run a goal with automatic delegation | `prompt`, `plan_only`, `policy`, `strategy`, `expected_strategy`, `max_calls`, `project_root`, `context_mode`, `context_files`, `git_diff`, `result_check` |
 | `gemini_web_batch_start` | Queue 2–10 tasks with optional dependencies and result checks | `tasks`, `wait_seconds` |
 | `gemini_web_task_status` | Poll a task or a batch for up to 25 seconds, or list recent tasks | `task_id` or `batch_id`, `wait_seconds` |
 | `gemini_web_task_cancel` | Cancel an item or a whole batch | `task_id` or `batch_id` |
 | `gemini_web_ask` | Prompt helper (defaults to `mode: "task"` background task mode; pass `mode: "sync"` only for single-call blocking) | Same as above + `mode` (`task` default / `sync`) |
-| `gemini_web_list_chats` | Search sidebar history + bound `session_key` entries | `keyword`, `limit` |
+| `gemini_web_list_chats` | Search sidebar history + scoped `session_key` entries | `project_root`, `keyword`, `limit` |
 | `gemini_web_read_chat` | Read last N turns by URL or `session_key` as Markdown | `conversation_url`, `session_key`, `project_root`, `max_turns` |
 | `gemini_web_read_last` | Read the latest reply on the active tab | — |
 | `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key`, `project_root` |
@@ -203,7 +203,7 @@ The host calls `gemini_web_delegate` to choose a strategy locally. Existing task
 - Use the default `strategy: "auto"` or select one of the three web strategies. Preview reads no project files and opens no tabs. Plans over `max_calls` are rejected before dispatch. The host supplies the active `policy` (`balanced`, `review-only` or `gemini-first`). Classification is heuristic. Check sharing permissions first.
 - To check the strategy on execution, copy the preview's `plan.strategy` into `expected_strategy` (here `"parallel"`). A change returns `STRATEGY_MISMATCH` before reading context or sending. This checks only the strategy. Recheck the prompt, policy and sharing scope separately.
 - Under `review-only`, begin with a review request such as “Review this patch”. A diff alone or a mixed request such as “Write a function and check it” stays local. This also applies to explicit strategies.
-- For approved `context_files` or `git_diff`, supply the Git worktree root as `project_root`. Each fresh Task chat receives one shared snapshot. Skipped or truncated context and detected secrets block dispatch. Attachments, existing sessions and custom stage graphs are unsupported here. Prior replies are untrusted JSON data. Contributions longer than 12,000 characters stop the handoff. Optional `result_check: "json_object"` applies only to the final reply.
+- For approved `context_files` or `git_diff`, supply the Git worktree root as `project_root` (optional `context_mode: "smart"` ranks referenced and diff-changed files and deduplicates identical slices). Each fresh Task chat receives one shared snapshot. Skipped or truncated context and detected secrets block dispatch. Attachments, existing sessions and custom stage graphs are unsupported here. Prior replies are untrusted JSON data. Contributions longer than 12,000 characters stop the handoff. Optional `result_check` (`"json_object"` or `"verified_review"` on single/parallel reviews with supplied context) applies only to the final reply and checks locations against the pre-dispatch snapshot.
 - If `dispatched` is false, inspect the plan or error and do not poll. Otherwise poll or cancel by `batch_id` or the single `task_id`. Fetch the result via `gemini_web_task_status` with `task_id` set to `final_task_id`. All stages share queue limits and dependency waits count against queue deadlines. Failures skip dependents. Restarts never replay sends. The host verifies suggestions, writes files, runs tests and publishes.
 
 #### Batch tasks in v3.8.1
@@ -338,7 +338,7 @@ Use `wait_seconds: 0` to get a task ID immediately. Poll `gemini_web_task_status
 - **Human-in-the-Loop Auth**: Pauses immediately with `LOGIN_REQUIRED` or `VERIFICATION_REQUIRED` when Google asks for login or verification—never attempts to bypass checks.
 - **Defense-in-Depth Redaction**: Resolves symlinks via `realpathSync`, blocks `.env`, `cookie.txt`, `oauth_creds.json`, `*.pem`, `*.key`, `.ssh`, `.aws`, `.kube`, `edge-gemini-profile`, `chrome-gemini-profile`, skips binaries, and masks API keys, JWTs, Bearer tokens, DB URIs, and PEM private keys.
 
-Uninstall cleanly (preserves your Chrome/Edge login profile by default; pass `-RemoveProfile` to delete it too):
+Uninstall cleanly (verifies manifest & reparse points, coordinates with `install.lock`, removes sibling `.upgrade` backups unless `-KeepBackups` is passed, and preserves your Chrome/Edge login profile unless `-RemoveProfile` is passed):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1

@@ -30,8 +30,12 @@ export async function projectSession(root, key = "default") {
     }
     if (!ref) throw new Error();
     const identity = process.platform === "win32" ? top.toLowerCase() : top;
+    const scope = fingerprint(JSON.stringify([identity, ref]));
     const id = fingerprint(JSON.stringify([identity, ref, key]));
-    return { root: top, key: "project:" + id };
+    const defaultKey = key === "default"
+      ? "project:" + id
+      : "project:" + fingerprint(JSON.stringify([identity, ref, "default"]));
+    return { root: top, key: "project:" + id, scope, defaultKey };
   } catch {
     throw new Error("INVALID_PROJECT_ROOT");
   }

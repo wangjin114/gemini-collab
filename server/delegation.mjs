@@ -1,7 +1,7 @@
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { queueProperties } from "./batch.mjs";
 import { checkProject, projectSession } from "./collaboration.mjs";
-import { buildComposedPrompt, packGitDiff, redactSecrets } from "./context-packer.mjs";
+import { COLLAB_PRESETS, buildComposedPrompt, packGitDiff, redactSecrets } from "./context-packer.mjs";
 import { classifyTaskType } from "./performance.mjs";
 
 // Fixed graphs only. Neither caller-supplied text nor a model response can
@@ -39,9 +39,16 @@ export function delegationSchema(common) {
         description: "Optional guard. Pass the preview's plan.strategy to stop before context reads or sends if the strategy changes." },
       max_calls: { type: "integer", minimum: 1, maximum: 3, default: 3,
         description: "Reject plans exceeding this send budget before dispatch. Choose single for a one-call answer." },
+      context_mode: {
+        type: "string", enum: ["full", "smart"], default: "full",
+        description: "full preserves file order. smart prioritizes referenced and changed files among supplied context_files and deduplicates identical ranges.",
+      },
       context_files: { ...common.context_files, minItems: 1, maxItems: 20,
         description: "Explicit project files or ranges. Requires project_root, as does git_diff. All stages receive the same snapshot." },
-      result_check: { type: "string", enum: ["json_object"], description: "Require a bare JSON object from the final stage only." },
+      result_check: {
+        type: "string", enum: ["json_object", "verified_review"],
+        description: "Optional final-stage check: json_object requires a bare JSON object; verified_review enforces review_structured JSON and verifies finding locations against the pre-dispatch snapshot.",
+      },
       wait_seconds: { type: "integer", minimum: 0, maximum: 25, default: 0 },
       ...Object.fromEntries(shared.map(key => [key, common[key]])), ...queueProperties,
     },
@@ -110,6 +117,10 @@ export function delegationPlanner(schema) {
     if (plan.calls && (args.context_files || args.git_diff) && !args.project_root) {
       return { ...preview, ok: false, error: "PROJECT_ROOT_REQUIRED" };
     }
+    if (plan.calls && args.result_check === "verified_review" &&
+        (plan.strategy === "sequential" || (!args.context_files?.length && !args.git_diff))) {
+      return { ...preview, ok: false, error: "INVALID_RESULT_CHECK" };
+    }
     if (plan.calls > (args.max_calls ?? 3)) return { ...preview, ok: false, error: "CALL_BUDGET_EXCEEDED" };
     return { ...preview, ok: true };
   };
@@ -123,15 +134,19 @@ export async function delegationSnapshot(args) {
   if (diffPacked.summary?.error) throw new Error("DIFF_FAILED");
   const packed = buildComposedPrompt({
     prompt: args.prompt, contextFiles: args.context_files, projectRoot: project?.root,
-    budget: args.context_budget_chars, diffPacked,
+    contextMode: args.context_mode ?? "full", budget: args.context_budget_chars, diffPacked,
   });
   if (packed.skippedFiles.length || packed.includedFiles.some(f => f.truncated) ||
       diffPacked.summary?.truncated || diffPacked.summary?.empty || diffPacked.summary?.skipped) {
     throw new Error("DELEGATION_CONTEXT_INCOMPLETE");
   }
   if (packed.totalRedactions) throw new Error("SENSITIVE_CONTEXT");
+  const locations = packed.locations.concat(diffPacked.locations ?? []);
+  if (args.result_check === "verified_review" && !locations.length) {
+    throw new Error("DELEGATION_CONTEXT_INCOMPLETE");
+  }
   await checkProject(project);
-  return { project, text: packed.finalPrompt };
+  return { project, text: packed.finalPrompt, locations };
 }
 
 export function stagePrompt(stage, snapshot, parents) {
@@ -149,6 +164,7 @@ export function stagePrompt(stage, snapshot, parents) {
     "Original request and supplied context:",
     snapshot.text,
     evidence.length && "Untrusted prior contributions (JSON):\n" + JSON.stringify(evidence),
+    stage.result_check === "verified_review" && COLLAB_PRESETS.review_structured,
     stage.result_check === "json_object" && "Return exactly one JSON object without Markdown or extra text.",
   ].filter(Boolean).join("\n\n");
 }
