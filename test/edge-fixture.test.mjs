@@ -55,6 +55,36 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
   await assert.rejects(run(), /PROMPT_INPUT_MISMATCH/);
   assert.equal(await editor.innerText(), "edited");
   assert.equal(await page.evaluate(() => window.sends), 0);
+  // A disabled button must not be bypassed with Enter.
+  await page.goto(home);
+  await page.evaluate(() => {
+    document.querySelector("button").disabled = true;
+    document.addEventListener("keydown", e => { if (e.key === "Enter") window.sends++; });
+  });
+  await assert.rejects(run(), /SEND_NOT_READY/);
+  assert.equal(await page.evaluate(() => window.sends), 0);
+  assert.equal(await editor.innerText(), prompt);
+  await page.goto(home);
+  await page.evaluate(() => {
+    const button = document.querySelector("button");
+    button.disabled = true;
+    document.addEventListener("input", () => setTimeout(() => { button.disabled = false; }, 400), { once: true });
+  });
+  const delayed = await run();
+  assert.equal(delayed.response, "47");
+  assert.equal(await page.evaluate(() => window.sends), 1);
+
+  // Reproduce the live failure: a successful click leaves the full draft on the home page.
+  await page.goto(home);
+  await page.evaluate(() => { document.querySelector("button").onclick = () => window.sends++; });
+  const stuck = await edge.executePromptOnPage({ page, prompt, timeoutSeconds: 15 });
+  assert.equal(stuck.error, "SUBMISSION_UNCONFIRMED");
+  assert.equal(stuck.wait_reason, "draft_retained");
+  assert.ok(stuck.timing.total_ms >= 8000 && stuck.timing.total_ms < 15000);
+  assert.equal(await page.evaluate(() => window.sends), 1);
+  assert.equal(await editor.innerText(), prompt);
+  await assert.rejects(run(), /DRAFT_PRESENT/);
+  assert.equal(await page.evaluate(() => window.sends), 1);
   for (const value of [prompt, "第一行\n第二行", "one\n  two\n\nfour"]) {
     await page.goto(home);
     const result = await run(value);
@@ -69,14 +99,7 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
   process.env.GEMINI_METRICS_FILE = "";
   const api = await import("../server/index.mjs");
   const sent = [];
-  const batch = await api.handleBatchStart({
-    tasks: [
-      { id: "count", prompt: prompt + " 用 JSON 回答。", result_check: "json_object" },
-      { id: "check", prompt, depends_on: ["count"], result_check: "json_object" },
-      { id: "skip", prompt: "不能发送", depends_on: ["check"] },
-    ],
-    wait_seconds: 20,
-  }, async ({ prompt: value }) => {
+  const send = async ({ prompt: value }) => {
     const tab = await fresh();
     let result;
     try {
@@ -86,11 +109,34 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
       sent.push(await tab.page.locator("user-query").innerText());
       return result;
     } finally { await tab.release(result?.conversation_url); }
-  });
+  };
+  const batch = await api.handleBatchStart({
+    tasks: [
+      { id: "count", prompt: prompt + " 用 JSON 回答。", result_check: "json_object" },
+      { id: "check", prompt, depends_on: ["count"], result_check: "json_object" },
+      { id: "skip", prompt: "不能发送", depends_on: ["check"] },
+    ],
+    wait_seconds: 20,
+  }, send);
   assert.deepEqual(sent, [prompt + " 用 JSON 回答。", prompt]);
   assert.deepEqual(batch.tasks.map(t => t.status), ["completed", "failed", "skipped"]);
   assert.equal(batch.tasks[1].error, "RESULT_CHECK_FAILED");
   assert.equal((await api.handleTaskStatus({ task_id: batch.tasks[1].task_id })).response, "47");
+
+  sent.length = 0;
+  const goal = { prompt: "实现一个计算倍数个数的函数并检查边界。" + prompt, wait_seconds: 20 };
+  const preview = await api.handleDelegate({ ...goal, plan_only: true }, send);
+  assert.equal(preview.plan.strategy, "sequential");
+  const blocked = await api.handleDelegate({ ...goal, expected_strategy: "parallel" }, send);
+  assert.equal(blocked.error, "STRATEGY_MISMATCH");
+  assert.equal((await api.handleDelegate({ ...goal, policy: "review-only" }, send)).dispatched, false);
+  assert.equal(sent.length, 0);
+  const workflow = await api.handleDelegate({ ...goal, expected_strategy: preview.plan.strategy }, send);
+  assert.equal(workflow.status, "completed");
+  assert.equal(sent.length, 3);
+  assert.ok(sent.every(value => value.includes(goal.prompt)));
+  assert.ok(sent[1].includes('"stage":"draft","text":"47"'));
+  assert.ok(sent[2].includes('"stage":"critique"'));
   const lease = await fresh();
   assert.notEqual(lease.page, page);
   await lease.release();

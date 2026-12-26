@@ -26,6 +26,15 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     } }),
     request(8, "tools/call", { name: "gemini_web_task_status", arguments: { batch_id: "unknown" } }),
     request(9, "tools/call", { name: "gemini_web_task_cancel", arguments: { batch_id: "unknown" } }),
+    request(10, "tools/call", { name: "gemini_web_delegate", arguments: {
+      prompt: "Review this design", plan_only: true,
+    } }),
+    request(11, "tools/call", { name: "gemini_web_delegate", arguments: {
+      prompt: "git push", strategy: "single",
+    } }),
+    request(12, "tools/call", { name: "gemini_web_delegate", arguments: {
+      prompt: "Write a function and check edge cases", expected_strategy: "parallel",
+    } }),
     request(3, "tools/call", {
       name: "gemini_web_ask",
       arguments: { prompt: "test", conversation_url: "https://example.invalid/app", auto_launch: false },
@@ -50,7 +59,16 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     assert.equal(JSON.parse(readFileSync(new URL(file, import.meta.url), "utf8")).version, version);
   }
   const tools = replies.get(2).tools;
-  assert.equal(new Set(tools.map((tool) => tool.name)).size, 13);
+  assert.equal(new Set(tools.map((tool) => tool.name)).size, 14);
+  const delegate = tools.find(tool => tool.name === "gemini_web_delegate").inputSchema;
+  assert.equal(delegate.properties.max_calls.maximum, 3);
+  assert.equal(JSON.parse(replies.get(10).content[0].text).plan.strategy, "parallel");
+  assert.equal(JSON.parse(replies.get(11).content[0].text).plan.strategy, "local");
+  assert.deepEqual(delegate.properties.expected_strategy.enum, ["local", "single", "parallel", "sequential"]);
+  const mismatch = JSON.parse(replies.get(12).content[0].text);
+  assert.equal(mismatch.error, "STRATEGY_MISMATCH");
+  assert.equal(mismatch.plan.strategy, "sequential");
+  assert.equal(mismatch.dispatched, false);
   const batch = tools.find(t => t.name === "gemini_web_batch_start").inputSchema;
   assert.equal(batch.properties.tasks.maxItems, 10);
   assert.deepEqual(batch.properties.tasks.items.properties.result_check.enum, ["json_object", "verified_review"]);

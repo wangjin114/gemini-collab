@@ -61,6 +61,11 @@ function Get-UpgradeSnapshot([string]$Directory) {
 $target = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir))
 if ($target -eq [IO.Path]::GetPathRoot($target)) { throw "Cannot install to a drive root." }
 $target = $target.TrimEnd('\')
+foreach ($cwd in @([Environment]::CurrentDirectory, $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)) {
+  if (($cwd.TrimEnd('\') + "\").StartsWith($target + "\", [StringComparison]::OrdinalIgnoreCase)) {
+    throw "INSTALL_TARGET_BUSY_OR_DENIED: Change to a directory outside the plugin and retry."
+  }
+}
 $parent = [IO.Path]::GetDirectoryName($target)
 $state = [IO.Path]::Combine($parent, "." + [IO.Path]::GetFileName($target) + ".upgrade")
 foreach ($location in @($target, $state)) {
@@ -75,25 +80,32 @@ $lockFile = Join-Path $state "install.lock"
 Assert-PlainPath $lockFile
 $lock = [IO.File]::Open($lockFile, 'OpenOrCreate', 'ReadWrite', 'None')
 $previous = Join-Path $state "previous"
+$pending = Join-Path $state "pending"
 $stage = Join-Path $state ("stage-" + [guid]::NewGuid().ToString("N"))
 try {
-  Assert-PlainPath $previous
-  if ([IO.Directory]::Exists($previous)) {
-    $oldPlugin = Join-Path $previous "plugin.json"
+  # A pending tree is newer than previous. It exists only between moving
+  # the live tree aside and renaming it to previous, before publishing.
+  foreach ($backup in @($pending, $previous)) {
+    Assert-PlainPath $backup
+    if ([IO.File]::Exists($backup)) { throw "Unexpected file in backup path." }
+    if (![IO.Directory]::Exists($backup)) { continue }
+    $oldPlugin = Join-Path $backup "plugin.json"
     if ([IO.File]::Exists($oldPlugin)) {
       Assert-PlainPath $oldPlugin
       if (([IO.File]::ReadAllText($oldPlugin) | ConvertFrom-Json).name -ne "gemini-collab") {
         throw "Unexpected backup directory."
       }
-    } elseif ([IO.Directory]::GetFileSystemEntries($previous).Length) {
+    } elseif ([IO.Directory]::GetFileSystemEntries($backup).Length) {
       throw "Missing backup manifest."
     }
     if (!(Test-Path -LiteralPath $target)) {
-      [IO.Directory]::Move($previous, $target)
+      [IO.Directory]::Move($backup, $target)
       Write-Host "Recovered previous installation after an interrupted upgrade."
+    } elseif ($backup -eq $pending) {
+      throw "INSTALL_RECOVERY_CONFLICT: Both pending and live directories exist. Inspect both before retrying."
     }
   }
-  Write-Host "Installing Gemini Collab (v3.8.1) to $target (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
+  Write-Host "Installing Gemini Collab (v3.9.0) to $target (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
   [void][IO.Directory]::CreateDirectory($stage)
   $snapshot = Get-UpgradeSnapshot $target
   $InstallDir = $stage
@@ -194,20 +206,37 @@ try {
   if ((Get-UpgradeSnapshot $target) -ne $snapshot) {
     throw "Plugin settings changed during installation. Retry the upgrade."
   }
-  if ([IO.Directory]::Exists($previous)) {
-    [IO.Directory]::Move($previous, (Join-Path $state ("backup-" + [guid]::NewGuid().ToString("N"))))
-  }
-  if ([IO.Directory]::Exists($target)) {
-    [IO.Directory]::Move($target, $previous)
-  }
+  $rollback = $null
+  $archive = $null
   try {
-    if ((Get-UpgradeSnapshot $previous) -ne $snapshot) {
-      throw "Plugin settings changed during directory switch."
+    if ($snapshot -ne "absent") {
+      try {
+        [IO.Directory]::Move($target, $pending)
+      } catch [IO.IOException], [UnauthorizedAccessException] {
+        throw "INSTALL_TARGET_BUSY_OR_DENIED: Cannot move the plugin. Close hosts, MCP processes and terminals using it, check write access and retry. Backups unchanged."
+      }
+      $rollback = $pending
+      if ((Get-UpgradeSnapshot $pending) -ne $snapshot) {
+        throw "Plugin settings changed during directory switch."
+      }
+      Assert-PlainPath $previous
+      if ([IO.Directory]::Exists($previous)) {
+        $older = Join-Path $state ("backup-" + [guid]::NewGuid().ToString("N"))
+        try {
+          [IO.Directory]::Move($previous, $older)
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+          throw "INSTALL_BACKUP_BUSY_OR_DENIED: Close programs using the previous backup, check write access and retry."
+        }
+        $archive = $older
+      }
+      [IO.Directory]::Move($pending, $previous)
+      $rollback = $previous
     }
     [IO.Directory]::Move($stage, $target)
   } catch {
-    if ([IO.Directory]::Exists($previous) -and !(Test-Path -LiteralPath $target)) {
-      [IO.Directory]::Move($previous, $target)
+    if ($rollback -and !(Test-Path -LiteralPath $target)) {
+      [IO.Directory]::Move($rollback, $target)
+      if ($archive) { [IO.Directory]::Move($archive, $previous) }
     }
     throw
   }
@@ -217,7 +246,11 @@ try {
     if ([IO.Directory]::Exists($stage) -and [IO.Path]::GetDirectoryName($stage) -eq $state -and
         [IO.Path]::GetFileName($stage) -match '^stage-[0-9a-f]{32}$') {
       Assert-PlainPath $stage
-      Remove-Item -LiteralPath $stage -Recurse -Force
+      try {
+        Remove-Item -LiteralPath $stage -Recurse -Force
+      } catch {
+        Write-Warning "Could not clean up the staging directory: $stage"
+      }
     }
   } finally {
     $lock.Dispose()

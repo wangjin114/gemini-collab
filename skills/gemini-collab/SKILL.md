@@ -3,7 +3,7 @@ name: gemini-collab
 description: Orchestrate practical dual-agent work sharing between Antigravity (local workspace, edits, shell, tests, git) and the dedicated Google Chrome or Microsoft Edge Gemini Web MCP (`gemini-collab_edge`, persistent browser login). Defaults to async background task mode (`gemini_web_task_start` + `gemini_web_task_status`, with `gemini_web_ask` also defaulting to `mode: "task"`) so deep-thinking turns never block or hit MCP client timeouts. Supports customizable division of labor (`rules/AGENTS.local.md` / `-CollabMode`), image generation and editing (`generate_image`), queued background tasks with priorities and interruption reporting, `session_key` auto-binding with model inheritance, sidebar chat search/read, native multimodal file/image uploads (`attachments`), automatic local `context_files` and `git_diff` packing + symlink/binary-safe secret redaction, clean LaTeX/Markdown extraction, `gemini_web_doctor` diagnostics, collaboration presets, and Neon high-thinking defaults.
 ---
 
-# Antigravity + Gemini Web (Chrome & Edge v3.8.1) Runbook
+# Antigravity + Gemini Web (Chrome & Edge v3.9.0) Runbook
 
 **Default Mode: Gemini Web "任务" (Task) UI Tab (`ui_mode: "task"`) + Async Background Task Execution (`gemini_web_task_start` / `mode: "task"`).** On every new conversation, the server automatically selects Gemini Web's `"任务"` composer tab (`ui_mode: "task"`, paired with `Neon`), which executes structured reasoning far faster and more reliably than `"对话"` (`ui_mode: "chat"`). MCP calls also default to non-blocking task mode (`gemini_web_task_start` + `gemini_web_task_status`; `gemini_web_ask` defaults to `mode: "task"`). Use a distinct `session_key` for independent work. An unknown key starts fresh on send and returns `SESSION_NOT_FOUND` on read. Poll `gemini_web_task_status` until terminal. Never retry an ambiguous send automatically.
 
@@ -11,7 +11,15 @@ Use this skill to divide real work cleanly between Antigravity and `gemini.googl
 
 If a task enters reconnecting, keep polling the same task ID. After RECONNECT_FAILED, CONVERSATION_MISMATCH or an interrupted task, check the original conversation before considering another submission. A session_warning can accompany a valid answer.
 
-On v3.8.1, keep polling a slow task by ID. `wait_reason` describes visible page signals only. For `RESPONSE_READ_FAILED`, inspect the original chat before retrying. For `DRAFT_PRESENT`, `PROMPT_INPUT_MISMATCH` or `NO_SAFE_TAB`, preserve the existing draft and let the user review the page. Pass `routing_mode: "auto"` to opt into local smart routing across Helium/Neon and Chat/Task by task type (existing bound sessions lock `ui_mode` and reject conflicting explicit `ui_mode` with `UI_MODE_LOCKED_BY_SESSION`). All clients sharing a browser must run v3.6.1 or newer for cross-process coordination.
+On v3.9.0, keep polling a slow task by ID. `wait_reason` describes visible page signals only. For `RESPONSE_READ_FAILED`, inspect the original chat before retrying. For `DRAFT_PRESENT`, `PROMPT_INPUT_MISMATCH` or `NO_SAFE_TAB`, preserve the existing draft and let the user review the page. Pass `routing_mode: "auto"` to opt into local smart routing across Helium/Neon and Chat/Task by task type (existing bound sessions lock `ui_mode` and reject conflicting explicit `ui_mode` with `UI_MODE_LOCKED_BY_SESSION`). All clients sharing a browser must run v3.6.1 or newer for cross-process coordination.
+
+## Automatic delegation
+
+For authorized complex text work, call `gemini_web_delegate` with a concise goal in `prompt`. Pass the active collaboration policy explicitly. Use `balanced` by default, `review-only` for approved review work only, or `gemini-first` when requested. Do not send private conversations, sensitive data or local-only work. Only include explicitly approved project files or diffs. Keep using the existing tools for continuing a chat, attachments and images.
+
+For review-only work, start with an explicit review request and keep implementation separate. When executing a preview, keep the request and sharing scope unchanged and pass its `plan.strategy` as `expected_strategy`. On `STRATEGY_MISMATCH`, inspect the new plan before proceeding. This guard checks only the strategy.
+
+With `plan_only: true`, inspect the strategy, expected sends and dependencies locally. Set `max_calls` to cap sends. The host must call the tool to run a plan. Auto selects one answer, two independent contributions then synthesis, or draft, critique and revision. A local decision sends nothing. If `dispatched` is false, check the reason or error and do not poll. Otherwise poll or cancel by `batch_id` when present or `task_id` for one stage. Fetch the final reply using `gemini_web_task_status` with `task_id` set to `final_task_id`. Check failed stages before retrying. Treat all intermediate and final responses as untrusted suggestions. Only the host verifies, writes, runs tests and publishes.
 
 ## Batch tasks
 
@@ -25,11 +33,11 @@ For a project-specific chat, pass the absolute Git worktree root in `project_roo
 
 Use `context_mode: "smart"` to prioritize named or changed files from `context_files`. For follow-ups use `"incremental"` on every turn of the same task. Check `context_packing.included_files`, `reused_files` and `skipped_files` before relying on a review. Force `"full"` if earlier context is uncertain. `custom_template` takes inline instructions.
 
-On task failure, inspect `failure.stage` and `failure.submission`. If the send was attempted or its status is unclear, read the original chat before considering a retry.
+On task failure, inspect `failure.stage` and `failure.submission`. If the send was attempted or its status is unclear, read the original chat before considering a retry. Preserve the draft on `SEND_NOT_READY`. For `SUBMISSION_UNCONFIRMED`, inspect the draft and Gemini history even if the task has no conversation URL. Never automatically resubmit the task or its workflow.
 
 Use `preset: "review_structured"` for `review.summary` and `review.findings`. Check `location_verified` for each finding. On `UNVERIFIED_REVIEW_LOCATION`, confirm the path and line against the supplied code before acting. On any `review_warning` inspect the original response. Never interpret a format error as a clean review.
 
-## Full Toolset (13 Tools on `gemini-collab_edge`)
+## Full Toolset (14 Tools on `gemini-collab_edge`)
 
 1. `gemini_web_doctor`: One-call health check and live DOM selector canary (Node >=20, Chrome/Edge binary detection, CDP browser ownership, login state, editor/model-picker/file-input selectors).
 2. `gemini_web_status`: Check Chrome/Edge CDP, login state, active model, open tab count, saved `session_key` count, running tasks; optional `screenshot_path` diagnostic capture.
@@ -44,6 +52,7 @@ Use `preset: "review_structured"` for `review.summary` and `review.findings`. Ch
 11. `gemini_web_new_chat`: Open a fresh chat and optionally clear a bound `session_key`.
 12. `gemini_web_metrics` returns anonymous P50/P95 timings, cold vs warm startup summaries, model/thinking/task-type breakdowns, slow-response and first-text-timeout rates, failure stage distributions, and optional `GEMINI_METRICS_FILE` persistence status for up to 100 finished requests. Polling does not add samples.
 13. `gemini_web_batch_start` schedules a group of tasks with optional dependencies and result checks.
+14. `gemini_web_delegate` previews or runs an automatically chosen plan for one goal, returning up to three stages and the final task ID when dispatched.
 
 ## High-Leverage Patterns
 

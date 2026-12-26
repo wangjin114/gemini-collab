@@ -1382,8 +1382,9 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
     const count = list.length;
     const stopBtn = Array.from(document.querySelectorAll(selectors.stop)).find(isVisible);
 
+    const userQueries = document.querySelectorAll(selectors.users);
     if (count === 0) {
-      return { count: 0, turns: [], text: "", isGenerating: Boolean(stopBtn) };
+      return { count: 0, userCount: userQueries.length, turns: [], text: "", isGenerating: Boolean(stopBtn) };
     }
 
     const last = list[count - 1];
@@ -1395,7 +1396,6 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
     const thinkingActive = Boolean(last.querySelector(selectors.thinking));
 
     const slice = list.slice(Math.max(0, count - limit));
-    const userQueries = document.querySelectorAll(selectors.users);
     // textContent alone joins adjacent paragraphs, breaking multiline turn identity.
     function userText(node) {
       if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
@@ -1522,6 +1522,10 @@ async function clickSendButton(page, editor, check, verify) {
       return;
     }
   }
+  // A visible but disabled send control is not a keyboard-only composer.
+  if (await page.locator(`:is(${rawSendSelector}):visible`).first().isVisible()) {
+    throw new Error("SEND_NOT_READY");
+  }
   await verify();
   check();
   await page.keyboard.press("Enter");
@@ -1566,10 +1570,11 @@ async function inspectDraft(editor, options = {}) {
       window.getSelection().selectAllChildren(el);
       return document.execCommand("delete");
     }
-    if (!opts.settleMs || opts.expected === undefined) return readDraft();
     const sendReady = () => !opts.sendSelector || Array.from(document.querySelectorAll(opts.sendSelector))
       .some(b => !b.disabled && b.getAttribute("aria-disabled") !== "true" &&
         b.getClientRects().length > 0 && getComputedStyle(b).visibility !== "hidden");
+    if (opts.requireSend && !sendReady()) return null;
+    if (!opts.settleMs || opts.expected === undefined) return readDraft();
     const deadline = performance.now() + opts.settleMs;
     await new Promise(r => setTimeout(r, 20));
     let state = readDraft();
@@ -1579,7 +1584,7 @@ async function inspectDraft(editor, options = {}) {
       state = readDraft();
     }
     return state;
-  }, { attachments: domSelectors.attachments, ...options }, { timeout: 3000 });
+  }, { attachments: domSelectors.attachments, ...options }, { timeout: options.requireSend ? 500 : 3000 });
 }
 
 async function ensureEmpty(editor, options) {
@@ -1601,7 +1606,7 @@ async function typePrompt(page, editor, normalized, check, allowFiles) {
     await page.keyboard.insertText(normalized);
     check();
     const state = await inspectDraft(editor, {
-      ...options, expected: normalized, settleMs: 240, sendSelector: rawSendSelector,
+      ...options, expected: normalized, settleMs: 1200, sendSelector: rawSendSelector,
     });
     check();
     if (state === "match") return "bulk";
@@ -1623,7 +1628,7 @@ async function typePrompt(page, editor, normalized, check, allowFiles) {
   }
   check();
   if (await inspectDraft(editor, {
-    ...options, expected: normalized, settleMs: 240, sendSelector: rawSendSelector,
+    ...options, expected: normalized, settleMs: 1200, sendSelector: rawSendSelector,
   }) !== "match") {
     throw new Error("PROMPT_INPUT_MISMATCH");
   }
@@ -1804,6 +1809,9 @@ export async function executePromptOnPage({
       submit_ms: submitted - submitStarted,
     };
     let firstTextAt = null;
+    let turnSeenAt = null;
+    let checkRetainedDraft = !allowFiles && before.userCount === before.count;
+    let retainedSince = null;
     const deadline = seconds === 0 ? Infinity : submitted + seconds * 1000;
     const normalize = (text) => String(text || "").replace(/\s+/g, " ").trim();
     const submittedText = normalize(prompt);
@@ -1928,6 +1936,7 @@ export async function executePromptOnPage({
       const generating = Boolean(snap.isGenerating);
       const matched = newTurn && snap.userCount === snap.count && submittedText &&
         latestUser === submittedText && isChat(url);
+      if (matched) turnSeenAt ??= now;
       if (matched && generating && !snap.completionReady) sawGeneration = true;
       if (generating || text !== lastText) lastActive = now;
       const elapsed = now - submitted;
@@ -1945,6 +1954,7 @@ export async function executePromptOnPage({
       // These are observations of the page, not server-side token timestamps.
       const timing = {
         ...preparation,
+        turn_seen_ms: turnSeenAt === null ? null : turnSeenAt - submitted,
         first_text_ms: firstTextAt === null ? null : firstTextAt - submitted,
         generation_ms: firstTextAt === null ? null : (stableSince || now) - firstTextAt,
         finalize_ms: stableSince ? now - stableSince : 0,
@@ -1952,9 +1962,27 @@ export async function executePromptOnPage({
       };
       const slow = !text && elapsed >= Math.max(1, Number(stallSeconds) || 75) * 1000;
       if (slow) sawSlowResponse = true;
+      // A click is not a receipt. Require repeated exact matches on the
+      // original idle page. Any sign of activity disables early failure.
+      checkRetainedDraft &&= !reconnectCount && route === initialPath && !generating &&
+        !snap.thinkingActive && snap.count === before.count && snap.userCount === before.userCount;
+      if (checkRetainedDraft && elapsed >= 2000) {
+        const draft = await inspectDraft(editor, {
+          expected: normalized, requireSend: true, sendSelector: rawSendSelector,
+        }).catch(() => null);
+        if (isCancelled()) throw new Error("CANCELLED");
+        if (page.url() !== url) {
+          checkRetainedDraft = false;
+          continue;
+        }
+        checkRetainedDraft = draft === "match";
+        if (checkRetainedDraft) retainedSince ??= now;
+      }
+      const retained = checkRetainedDraft && retainedSince !== null;
       const reason = text ? null
         : newTurn && snap.thinkingActive ? "thinking"
         : generating ? "generating"
+        : retained ? "draft_retained"
         : newTurn && snap.completionReady ? "empty_response"
         : slow ? "page_stalled" : "awaiting_response";
       onProgress({
@@ -1965,6 +1993,15 @@ export async function executePromptOnPage({
         slow_response: slow, wait_reason: reason,
       });
 
+      if (retained && now - retainedSince >= 6000) {
+        abandonedDrafts.add(page);
+        return {
+          ok: false, error: "SUBMISSION_UNCONFIRMED", wait_reason: reason,
+          conversation_url: verifiedUrl, ...settings, timing, is_generating: false,
+          active_model: modelInfo.applied_model, fallback_used: fallbackUsed,
+          message: "The prompt is still in the editor. Check the draft and Gemini history before retrying. No automatic resend.",
+        };
+      }
       const verified = readySince && now - readySince >= 800;
       if (verified || (stableSince && now - stableSince >= 2400)) {
         if (latestUser && latestUser !== submittedText) throw new Error("CONVERSATION_MISMATCH");

@@ -2,6 +2,15 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.9.0] - 2026-12-26
+
+- Wait for delayed send controls and refuse to bypass a disabled button. Report `SUBMISSION_UNCONFIRMED` when the original text remains in an idle composer with no new turn. Preserve the draft and never resubmit. Track page confirmation separately from first answer text.
+- Add `gemini_web_delegate` for local planning, single answers, independent analysis and synthesis, or drafting with critique and revision. Preview the plan with `plan_only` and bound sends with `max_calls`.
+- Share one explicit project snapshot across isolated Task chats. Treat previous replies as untrusted data and reject oversized handoffs. Reuse existing queue, cancellation, status and interruption handling. Ordinary batches still never copy replies.
+- Add host guidance for collaboration policies, final verification and local execution boundaries.
+- Route translations and implementation requests by their intended output. Require explicit review intent under `review-only`. Pass `expected_strategy` from a preview to block a changed strategy before reading files or sending.
+- Preserve the previous Windows backup when a host locks the live installation. Detect an installer running inside the plugin, report blocked directory moves and recover an interrupted upgrade from the newest saved copy.
+
 ## [3.8.1] - 2026-12-25
 
 - Honor sync priority and queue deadlines. Exclude queue failures from both startup groups without changing historical request totals.

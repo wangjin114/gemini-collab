@@ -108,5 +108,7 @@ export function summarizeBatch(tasks) {
     : counts.failed || counts.login_required ? "failed"
     : counts.cancelled ? "cancelled"
     : counts.skipped ? "failed" : "completed";
-  return { ok: status !== "failed", batch_id: tasks[0].batch_id, status, counts, tasks: items };
+  const workflow = tasks[0].strategy
+    ? { strategy: tasks[0].strategy, final_task_id: tasks.at(-1).task_id } : {};
+  return { ok: status !== "failed", batch_id: tasks[0].batch_id, ...workflow, status, counts, tasks: items };
 }

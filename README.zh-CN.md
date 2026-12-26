@@ -12,9 +12,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.1"><img src="https://img.shields.io/badge/v3.8.1-111827?style=flat-square&labelColor=090D16" alt="v3.8.1" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.9.0"><img src="https://img.shields.io/badge/v3.9.0-111827?style=flat-square&labelColor=090D16" alt="v3.9.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
-  <a href="#技术参考"><img src="https://img.shields.io/badge/13%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="13 MCP Tools" /></a>
+  <a href="#技术参考"><img src="https://img.shields.io/badge/14%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="14 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.8.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.1)** 同步请求支持排队超时和优先级，冷启动检查会短暂等待页面就绪。重启后可按批次查看中断项。[查看完整更新](./CHANGELOG.md)
+> **v3.9.0** 新增自动委派。按目标选择本地处理、单次答复、并行复核或串行修订，可先离线预览调用次数。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -85,6 +85,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 v3.5.1 会在同卷临时目录中按锁文件安装依赖并验证 MCP。升级前请结束运行中的任务。脚本保留 MCP 配置和本地规则，配置损坏时停止。上次安装保存在同级的 `.gemini-collab.upgrade/previous`，其他自定义文件可从中找回。若目录切换中断，请用相同参数重跑。更早的备份会保留在该目录的 `backup-*` 下。备份含私人配置，请妥善保管。
 
+遇到 `INSTALL_TARGET_BUSY_OR_DENIED` 或 `INSTALL_BACKUP_BUSY_OR_DENIED` 时，请切换到插件目录之外，关闭占用相应目录的宿主和终端，检查写入权限后重试。恢复时优先检查 `pending`，再检查 `previous`。若安装目录与 `pending` 同时存在，安装器会返回 `INSTALL_RECOVERY_CONFLICT` 并停止，请先核对两份内容。
+
 **2. 在专属隔离 Chrome 或 Edge 窗口完成一次性登录**
 
 ```powershell
@@ -133,7 +135,7 @@ flowchart TB
     subgraph LOCAL["本地主控层（Antigravity + MCP）"]
         direction LR
         AGY["Antigravity<br/>本地唯一写手 · 终端 · 测试 · Git"]
-        MCP["gemini-collab_edge MCP<br/>13 个工具 · 单例 CDP 复用"]
+        MCP["gemini-collab_edge MCP<br/>14 个工具 · 单例 CDP 复用"]
         PACK["context-packer.mjs<br/>git_diff · 行切片 · 密钥脱敏"]
         STORE["session-store.mjs · task-queue.mjs<br/>会话绑定 · 任务调度"]
         AGY <--> MCP
@@ -154,7 +156,7 @@ flowchart TB
 </details>
 
 <details>
-<summary><strong>全部 13 个 MCP 工具（<code>gemini-collab_edge</code>）</strong></summary>
+<summary><strong>全部 14 个 MCP 工具（<code>gemini-collab_edge</code>）</strong></summary>
 
 <br />
 
@@ -165,6 +167,7 @@ flowchart TB
 | `gemini_web_status` | 检查 Edge 状态、登录态、当前模型、标签数、任务数与可选截图 | `screenshot_path` |
 | `gemini_web_launch` | 拉起或复用专属隔离 Chrome 或 Edge 窗口 | `url`, `browser`（`auto`/`edge`/`chrome`） |
 | `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
+| `gemini_web_delegate` | 根据目标制定分工计划，预览或执行协作任务 | `prompt`, `plan_only`, `policy`, `strategy`, `expected_strategy`, `max_calls`, `project_root`, `context_files`, `git_diff`, `result_check` |
 | `gemini_web_batch_start` | 一次提交 2–10 项任务，可指定依赖和结果校验 | `tasks`, `wait_seconds` |
 | `gemini_web_task_status` | 轮询单项或整批进度，最长等待 25 秒，也可以列出近期任务 | `task_id` 或 `batch_id`, `wait_seconds` |
 | `gemini_web_task_cancel` | 取消单项或整个批次 | `task_id` 或 `batch_id` |
@@ -175,6 +178,33 @@ flowchart TB
 | `gemini_web_new_chat` | 开启新对话并可选清空指定 `session_key` 绑定 | `session_key`, `project_root` |
 
 内置 `preset` 模板包括 `draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`review_structured`、`arch_critique`、`bug_diagnosis`、`multimodal_ui` 和 `generate_image`。
+
+#### 自动委派与多阶段协作
+
+主 Agent 调用 `gemini_web_delegate` 后，插件在本地选择工作方式。现有的单任务调用不会自行增加网页请求。先预览下面的计划，执行时将 `plan_only` 改为 `false`。
+
+```json
+{
+  "prompt": "用容斥原理求解 1 到 200 中能被 4 或 6 整除的整数个数，并独立验算。",
+  "policy": "balanced",
+  "strategy": "auto",
+  "plan_only": true,
+  "max_calls": 3
+}
+```
+
+| 计划 | 网页发送次数 | 适用任务 |
+| --- | ---: | --- |
+| `local` | 0 | 识别出的本地操作、敏感内容或策略限制，交回主 Agent |
+| `single` | 1 | 简短问答、翻译 |
+| `parallel` | 3 | 两个独立对话分别分析和复核，再开新对话汇总，适合审查、数学和算法 |
+| `sequential` | 3 | 起草、审查、修订各一个对话，适合代码和文档初稿 |
+
+- 默认 `strategy: "auto"`，也可指定三种网页策略。预览只返回计划，不读取项目或打开浏览器。超出 `max_calls` 时拒绝整次调用。主 Agent 按现有分工传入 `policy`，可选 `balanced`、`review-only` 或 `gemini-first`。规则匹配可能误判，主 Agent 须先确认分享范围。
+- 执行时可把预览的 `plan.strategy` 传入 `expected_strategy`，上例为 `"parallel"`。若策略变化，在读取上下文和发送前返回 `STRATEGY_MISMATCH`。此参数只核对策略，仍需单独确认问题、分工规则和分享范围。
+- 使用 `review-only` 时请用明确的审查请求开头，例如“审查这段代码”。仅附上 diff，或要求“实现函数并检查边界”，都会留在本地。显式指定网页策略也遵守这条限制。
+- 只传获准分享的内容。指定 `context_files` 或 `git_diff` 时须提供 Git 工作树根目录 `project_root`。每个阶段共享同一份快照，遇到跳过、截断或检测到密钥时停止。此入口不接受附件、已有会话或用户定义的阶段。前序回复作为不可信 JSON 数据提供给后续阶段，每份最多 12,000 字符，超限停止传递。可用 `result_check: "json_object"` 校验最终答复格式。
+- `dispatched: false` 时检查计划或错误，不要轮询。已排队时用 `batch_id` 或单项 `task_id` 查询和取消。将 `final_task_id` 作为 `gemini_web_task_status` 的 `task_id` 读取最终结果。各阶段均受队列并发限制，等待前序任务也计入排队时限。失败时跳过下游，重启不重发。主 Agent 负责验证、写入、测试和发布。
 
 #### v3.8.1 批量任务
 
@@ -257,6 +287,8 @@ flowchart TB
 - 同一用户、同一浏览器端口的 v3.6.1 进程共享会话、对话、标签和并发名额锁。请为各客户端设置相同的 `GEMINI_MAX_TABS`，升级后重启旧 MCP 进程。跨进程冲突会返回 `SESSION_BUSY`、`CONVERSATION_BUSY` 或 `TAB_BUSY`。锁在任务结束时释放，进程异常退出后下次使用时回收。无法确认标签身份时返回 `TAB_ID_UNAVAILABLE`。
 - 只有本进程创建、无人操作、无草稿且未在生成的后台页才可被改用或自动关闭。无头浏览器单独识别。自动回收保留最近使用的标签，其他标签至少空闲 10 分钟。达到管理上限且无法安全复用时返回 `NO_SAFE_TAB`，请先查看专属浏览器。
 - 任务状态的 `wait_reason` 根据页面信号区分等待回复（`awaiting_response`）、思考（`thinking`）、生成中（`generating`）、长时间无活动（`page_stalled`）和已显示完成控件但未读到正文（`empty_response`）。断开连接时为 `connection_lost`，读取出错时为 `extraction_failed`。收到正文后清空。这些信号不能确定服务端原因。继续轮询原任务，读取失败后先核对原对话。
+- `SEND_NOT_READY` 表示发送前按钮仍不可用，插件保留草稿。提交后，`timing.turn_seen_ms` 记录从发送动作结束到首次观察到与本次提示匹配的新对话轮次的时间，未观察到时为 `null`。
+- 纯文本请求提交 2 秒后开始检查。若发送按钮可用且输入框仍保留完整原文，`wait_reason` 显示 `draft_retained`。连续观察至少 6 秒仍符合条件，且没有新消息、页面跳转或生成活动，任务以 `SUBMISSION_UNCONFIRMED` 结束。即使 `timeout_seconds: 0` 也会执行此检查。服务端仍有可能收到请求，请先核对草稿和 Gemini 历史记录。插件不会自动重发。
 
 **排队和超时**
 

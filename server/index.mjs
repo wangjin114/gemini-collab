@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { batchSchema, batchValidator, queueProperties, passesResultCheck, summarizeBatch } from "./batch.mjs";
+import { delegationSchema, delegationPlanner, delegationSnapshot, stagePrompt } from "./delegation.mjs";
 import { requireGemini, geminiPath, isChat } from "./browser-safety.mjs";
 import { chooseRoute, classifyTaskType, normalizeModelAlias, RequestMetrics } from "./performance.mjs";
 import { TabLocks } from "./tab-locks.mjs";
@@ -75,6 +76,7 @@ const DEFAULT_CALL_MODE =
     : "task";
 
 const REQUEST_ERRORS = new Set([
+  "HANDOFF_TOO_LARGE", "EMPTY_HANDOFF", "DELEGATION_CONTEXT_INCOMPLETE", "SENSITIVE_CONTEXT",
   "INVALID_PROJECT_ROOT", "PROJECT_CHANGED", "PROJECT_URL_CONFLICT", "RESERVED_SESSION_KEY",
   "INVALID_CONTEXT_OPTIONS", "DIFF_FAILED",
   "INVALID_ROUTING_MODE", "UI_MODE_LOCKED_BY_SESSION",
@@ -82,7 +84,7 @@ const REQUEST_ERRORS = new Set([
   "UI_MODE_SELECTION_UNCONFIRMED", "INVALID_UI_MODE", "INVALID_CALL_MODE",
   "DEPENDENCY_FAILED", "QUEUE_FULL", "QUEUE_TIMEOUT", "TASK_RECOVERY_WRITE_FAILED", "CANCELLED",
   "UNTRUSTED_GEMINI_URL", "CONVERSATION_MISMATCH", "CONVERSATION_BUSY",
-  "GENERATION_IN_PROGRESS", "EDITOR_NOT_FOUND",
+  "GENERATION_IN_PROGRESS", "EDITOR_NOT_FOUND", "SEND_NOT_READY",
   "TAB_BUSY", "NO_SAFE_TAB", "TAB_ID_UNAVAILABLE", "TAB_LOCK_FAILED", "DRAFT_PRESENT",
   "NEW_CHAT_FAILED", "BROWSER_BRAND_MISMATCH", "BROWSER_PROFILE_MISMATCH",
   "SESSION_READ_FAILED", "SESSION_WRITE_FAILED", "SESSION_BUSY", "SESSION_CHANGED", "PROMPT_INPUT_MISMATCH",
@@ -218,6 +220,7 @@ export async function runGeminiRequest(args, run = runSessionRequest, dependenci
         partial_response: result.response, failure: failure("reported_error"),
         message: "Reply retained. Inspect the original task before considering another submission." });
     }
+    if (result.error === "SUBMISSION_UNCONFIRMED") submission = "uncertain";
     return finish(result.ok || result.error === "CANCELLED"
       ? result : { ...result, failure: failure("reported_error") });
   } catch (err) {
@@ -701,21 +704,60 @@ async function batchStatus(tasks, seconds) {
 }
 
 export async function handleBatchStart(args = {}, run = runSessionRequest) {
-  const tasks = [];
-  const batch_id = "gwb_" + randomUUID();
   let prepared;
   try {
     const invalid = validateBatch(args);
     if (invalid) return invalid;
-    prepared = await Promise.all(args.tasks.map(async ({ id, depends_on = [], result_check, ...item }, index) => ({
-      meta: { batch_id, batch_index: index + 1, batch_size: args.tasks.length, item_id: id, depends_on, result_check },
+    prepared = await Promise.all(args.tasks.map(async ({ id, depends_on = [], result_check, ...item }) => ({
+      meta: { item_id: id, depends_on, result_check },
       request: await prepareRequest(item),
     })));
+  } catch (err) {
+    return { ok: false, error: requestError(err, "INVALID_BATCH") };
+  }
+  return dispatchPrepared(prepared, args.wait_seconds, run);
+}
+
+export async function handleDelegate(args = {}, run = runSessionRequest) {
+  const preview = planDelegation(args);
+  if (!preview.ok || args.plan_only || !preview.plan.calls) return preview;
+  const { plan } = preview;
+  let snapshot;
+  try {
+    snapshot = await delegationSnapshot(args);
+  } catch (err) {
+    return { ...preview, ok: false, error: requestError(err, "DELEGATION_CONTEXT_INCOMPLETE") };
+  }
+  const prepared = plan.stages.map(({ id, depends_on }, i) => ({
+    meta: {
+      item_id: id, depends_on, policy: plan.policy, strategy: plan.strategy,
+      review: plan.reason === "independent_review" || plan.policy === "review-only",
+      result_check: i === plan.calls - 1 ? args.result_check : undefined,
+    },
+    request: {
+      prompt: args.prompt, project: snapshot.project, new_chat: true,
+      ui_mode: "task", routing_mode: "manual", model: args.model,
+      auto_launch: args.auto_launch, stall_seconds: args.stall_seconds,
+      timeout_seconds: args.timeout_seconds, priority: args.priority,
+      queue_timeout_seconds: args.queue_timeout_seconds,
+    },
+  }));
+  const result = await dispatchPrepared(prepared, args.wait_seconds, run, snapshot);
+  return { ...result, plan, dispatched: Boolean(result.final_task_id) };
+}
+
+async function dispatchPrepared(prepared, waitSeconds, run, snapshot) {
+  const tasks = [];
+  const batchId = prepared.length > 1 ? "gwb_" + randomUUID() : null;
+  try {
     // No await between capacity check, creating every marker and dispatching
     // to the shared queue. Roll back a partial reservation before any send.
     const { waiting, max_waiting } = tabQueue.stats;
     if (waiting + prepared.length > max_waiting) return { ok: false, error: "QUEUE_FULL" };
-    for (const { request, meta } of prepared) tasks.push(createQueuedTask(request, meta));
+    for (const { request, meta } of prepared) {
+      const group = batchId ? { batch_id: batchId, batch_index: tasks.length + 1, batch_size: prepared.length } : {};
+      tasks.push(createQueuedTask(request, { ...meta, ...group }));
+    }
   } catch (err) {
     for (const task of tasks) discardReservation(task);
     return { ok: false, error: requestError(err, "INVALID_BATCH") };
@@ -725,9 +767,20 @@ export async function handleBatchStart(args = {}, run = runSessionRequest) {
   for (const [index, task] of tasks.entries()) {
     const dependencies = task.depends_on.map(id => byId.get(id));
     const request = { ...prepared[index].request, dedicated_tab: true, taskRef: task };
-    trackResult(task, runGeminiRequest(request, run, dependencies));
+    // Build the handoff only after admission and successful parent checks.
+    // Ordinary batches cannot enable or inject a workflow snapshot.
+    const worker = snapshot
+      ? args => run({ ...args, prompt: stagePrompt(task, snapshot, dependencies) })
+      : run;
+    trackResult(task, runGeminiRequest(request, worker, dependencies));
   }
-  return batchStatus(tasks, args.wait_seconds);
+  if (batchId) return batchStatus(tasks, waitSeconds);
+  const [task] = tasks;
+  await waitForTask(task, waitSeconds);
+  return {
+    ok: !["failed", "login_required"].includes(task.status), status: task.status,
+    task_id: task.task_id, final_task_id: task.task_id, error: task.error,
+  };
 }
 
 function validQueueOptions({ priority = "normal", queue_timeout_seconds = 0 }) {
@@ -1224,9 +1277,11 @@ const COMMON_TASK_PROPERTIES = {
 
 const batchInput = batchSchema(COMMON_TASK_PROPERTIES);
 const validateBatch = batchValidator(batchInput);
+const delegateInput = delegationSchema(COMMON_TASK_PROPERTIES);
+const planDelegation = delegationPlanner(delegateInput);
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.8.1" },
+  { name: "gemini-edge-mcp", version: "3.9.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -1309,6 +1364,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
         },
       },
+    },
+    {
+      name: "gemini_web_delegate",
+      description: "Delegate an authorized goal to fresh Gemini Task chats. Preview locally with plan_only. Up to three sends with data-only handoffs. If dispatched is false, do not poll or resubmit. Otherwise poll batch_id if present and fetch final_task_id with gemini_web_task_status. Host verifies recommendations and owns all execution.",
+      inputSchema: delegateInput,
     },
     {
       name: "gemini_web_batch_start",
@@ -1448,6 +1508,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       result = await handleAsk(args);
     } else if (name === "gemini_web_task_start") {
       result = await handleTaskStart(args);
+    } else if (name === "gemini_web_delegate") {
+      result = await handleDelegate(args);
     } else if (name === "gemini_web_batch_start") {
       result = await handleBatchStart(args);
     } else if (name === "gemini_web_task_status") {

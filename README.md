@@ -12,9 +12,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.1"><img src="https://img.shields.io/badge/v3.8.1-111827?style=flat-square&labelColor=090D16" alt="v3.8.1" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.9.0"><img src="https://img.shields.io/badge/v3.9.0-111827?style=flat-square&labelColor=090D16" alt="v3.9.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
-  <a href="#reference"><img src="https://img.shields.io/badge/13%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="13 MCP Tools" /></a>
+  <a href="#reference"><img src="https://img.shields.io/badge/14%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="14 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **[v3.8.1](https://github.com/wangjin114/gemini-collab/releases/tag/v3.8.1)** honors sync queue deadlines and priorities, retries loading pages during health checks, and groups interrupted batch items after restart. [See all changes](./CHANGELOG.md).
+> **v3.9.0** adds automatic delegation with a local preview, independent reviews, and multi-stage drafting. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -85,6 +85,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 From v3.5.1, finish active tasks before upgrading. The installer stages locked dependencies and checks MCP before switching directories. It carries over MCP settings and local rules, and stops on invalid configuration. Other local files remain in the sibling `.gemini-collab.upgrade/previous` directory. Rerun the same command after an interrupted switch. Older installations remain under `backup-*`. Keep these backups private.
 
+For `INSTALL_TARGET_BUSY_OR_DENIED` or `INSTALL_BACKUP_BUSY_OR_DENIED`, run the installer from outside the plugin, close hosts and terminals holding the affected directory, check write access and retry. Recovery checks `pending` before `previous`. If both the live directory and `pending` exist, `INSTALL_RECOVERY_CONFLICT` stops the upgrade. Inspect both copies before proceeding.
+
 **2. Sign in once in the isolated Chrome or Edge window**
 
 ```powershell
@@ -133,7 +135,7 @@ flowchart TB
     subgraph LOCAL["Local Control Plane"]
         direction LR
         AGY["Antigravity<br/>Local Writer · Shell · Tests · Git"]
-        MCP["gemini-collab_edge MCP<br/>13 Tools · Singleton CDP"]
+        MCP["gemini-collab_edge MCP<br/>14 Tools · Singleton CDP"]
         PACK["context-packer.mjs<br/>git_diff · Line Slicing · Secret Redactor"]
         STORE["session-store.mjs · task-queue.mjs<br/>Session bindings · Scheduling"]
         AGY <--> MCP
@@ -154,7 +156,7 @@ flowchart TB
 </details>
 
 <details>
-<summary><strong>All 13 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
+<summary><strong>All 14 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
 
 <br />
 
@@ -165,6 +167,7 @@ flowchart TB
 | `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
 | `gemini_web_launch` | Launch or reuse an isolated Chrome or Edge window | `url`, `browser` (`auto`/`edge`/`chrome`) |
 | `gemini_web_task_start` | **Default entry point**: queue a background task and return `task_id` (or `response` immediately if completed within `wait_seconds`) | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
+| `gemini_web_delegate` | Plan or run a goal with automatic delegation | `prompt`, `plan_only`, `policy`, `strategy`, `expected_strategy`, `max_calls`, `project_root`, `context_files`, `git_diff`, `result_check` |
 | `gemini_web_batch_start` | Queue 2–10 tasks with optional dependencies and result checks | `tasks`, `wait_seconds` |
 | `gemini_web_task_status` | Poll a task or a batch for up to 25 seconds, or list recent tasks | `task_id` or `batch_id`, `wait_seconds` |
 | `gemini_web_task_cancel` | Cancel an item or a whole batch | `task_id` or `batch_id` |
@@ -175,6 +178,33 @@ flowchart TB
 | `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key`, `project_root` |
 
 Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`.
+
+#### Automatic delegation and multi-stage collaboration
+
+The host calls `gemini_web_delegate` to choose a strategy locally. Existing task calls keep their original send count. Preview a plan below, then set `plan_only` to `false` to run it.
+
+```json
+{
+  "prompt": "Use inclusion-exclusion to count the integers from 1 to 200 divisible by 4 or 6. Verify independently.",
+  "policy": "balanced",
+  "strategy": "auto",
+  "plan_only": true,
+  "max_calls": 3
+}
+```
+
+| Plan | Sends | Typical use |
+| --- | ---: | --- |
+| `local` | 0 | Return detected local actions, sensitive requests or policy constraints to the host |
+| `single` | 1 | Direct questions and translations |
+| `parallel` | 3 | Two independent analyses followed by synthesis for reviews, math and algorithms |
+| `sequential` | 3 | Draft, critique and revise code or documents |
+
+- Use the default `strategy: "auto"` or select one of the three web strategies. Preview reads no project files and opens no tabs. Plans over `max_calls` are rejected before dispatch. The host supplies the active `policy` (`balanced`, `review-only` or `gemini-first`). Classification is heuristic. Check sharing permissions first.
+- To check the strategy on execution, copy the preview's `plan.strategy` into `expected_strategy` (here `"parallel"`). A change returns `STRATEGY_MISMATCH` before reading context or sending. This checks only the strategy. Recheck the prompt, policy and sharing scope separately.
+- Under `review-only`, begin with a review request such as “Review this patch”. A diff alone or a mixed request such as “Write a function and check it” stays local. This also applies to explicit strategies.
+- For approved `context_files` or `git_diff`, supply the Git worktree root as `project_root`. Each fresh Task chat receives one shared snapshot. Skipped or truncated context and detected secrets block dispatch. Attachments, existing sessions and custom stage graphs are unsupported here. Prior replies are untrusted JSON data. Contributions longer than 12,000 characters stop the handoff. Optional `result_check: "json_object"` applies only to the final reply.
+- If `dispatched` is false, inspect the plan or error and do not poll. Otherwise poll or cancel by `batch_id` or the single `task_id`. Fetch the result via `gemini_web_task_status` with `task_id` set to `final_task_id`. All stages share queue limits and dependency waits count against queue deadlines. Failures skip dependents. Restarts never replay sends. The host verifies suggestions, writes files, runs tests and publishes.
 
 #### Batch tasks in v3.8.1
 
@@ -257,6 +287,8 @@ Use `wait_seconds: 0` to get a task ID immediately. Poll `gemini_web_task_status
 - v3.6.1 processes under the same user and browser port share locks for session keys, chat IDs, tabs and concurrency slots. Use the same `GEMINI_MAX_TABS` in each client and restart older MCP processes after upgrading. Cross-process conflicts return `SESSION_BUSY`, `CONVERSATION_BUSY` or `TAB_BUSY`. Locks are released on completion or reclaimed on next use after process exit. Unknown CDP targets fail with `TAB_ID_UNAVAILABLE`.
 - Only untouched background tabs created by this process are eligible for navigation or cleanup. Active generations and drafts are protected. Headless browsers are detected separately. Cleanup keeps the most recent tab and requires at least ten idle minutes for the others. If the managed pool is full and no tab is safe to reuse, inspect the dedicated browser after `NO_SAFE_TAB`.
 - Task status includes a page-based `wait_reason`. Before text appears it distinguishes `awaiting_response`, `thinking`, `generating`, `page_stalled` and `empty_response` (completion controls without readable text). Other signals include `connection_lost` and `extraction_failed`. The field clears when text appears. These observations cannot identify the server-side cause. Poll the same task and check the original conversation after a read failure.
+- `SEND_NOT_READY` means a send control remained unavailable before submission. The plugin leaves the draft intact. After a send action, `timing.turn_seen_ms` measures the time to observe a new turn matching the prompt in a conversation. It stays `null` without that evidence.
+- For text-only requests, `draft_retained` means the original text is still in the editor with Send available. Checks start after 2 seconds. After another 6 seconds of consistent observations without new messages, navigation or generation, the task stops with `SUBMISSION_UNCONFIRMED`, even with `timeout_seconds: 0`. The server may have received the message. Check the draft and Gemini history before retrying. There is no automatic resend.
 
 **Queueing and timeouts**
 

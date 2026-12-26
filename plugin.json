@@ -1,12 +1,13 @@
 {
   "name": "gemini-collab",
   "displayName": "Gemini Collab (Chrome & Edge)",
-  "version": "3.8.1",
+  "version": "3.9.0",
   "logo": "assets/logo.png",
   "author": "wangjin114",
   "repository": "https://github.com/wangjin114/gemini-collab",
-  "description": "独立第三方社区开源插件（与 Antigravity 及 Gemini 官方无关）：默认网页任务模式与异步队列非阻塞调用，支持隔离 Google Chrome 与 Microsoft Edge 双浏览器持久登录、可自定义双端分工、生图与改图预设、session_key 自动续聊、原生多模态文件直传、纯净 LaTeX/Markdown 提取、git_diff 脱敏打包与 gemini_web_doctor 自检。",
+  "description": "独立第三方社区开源插件（与 Antigravity 及 Gemini 官方无关）：默认网页任务模式与异步队列非阻塞调用，支持自动委派、并行复核与多阶段修订，支持隔离 Google Chrome 与 Microsoft Edge 双浏览器持久登录、可自定义双端分工、生图与改图预设、session_key 自动续聊、原生多模态文件直传、纯净 LaTeX/Markdown 提取、git_diff 脱敏打包与 gemini_web_doctor 自检。",
   "suggestedPrompts": [
+    "调用 gemini_web_delegate，先用 plan_only 预览一个算法方案的独立复核计划和调用次数",
     "运行 gemini_web_doctor 检查专属 Chrome/Edge 登录态、端口归属和页面选择器健康状况",
     "用 project_root 绑定当前 Git 工作树，按 review_structured 模板审查 git_diff，返回问题等级、位置与修复建议",
     "调用 Gemini 网页版（preset: generate_image）帮我生成或修改一张高对比度视觉主图"

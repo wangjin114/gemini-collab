@@ -279,6 +279,50 @@ test("cancel after bulk input prevents fallback and submission", async t => {
   assert.equal(f.state.sends, 0);
 });
 
+function retainedDraft(t, change = () => ({})) {
+  const f = fixture(t, { clockStep: 600 });
+  f.page.evaluate = async () => {
+    const n = f.state.sends ? ++f.state.samples : 0;
+    return { count: 0, userCount: 0, text: "", turns: [], isGenerating: false, ...change(n, f.state) };
+  };
+  return f;
+}
+
+test("a retained draft reports unconfirmed submission without a second send or stop", async t => {
+  const { run, state } = retainedDraft(t);
+  const res = await run({ timeoutSeconds: 0, isCancelled: () => state.samples > 30 });
+  assert.equal(res.error, "SUBMISSION_UNCONFIRMED");
+  assert.equal(res.wait_reason, "draft_retained");
+  assert.ok(res.timing.total_ms >= 8000 && res.timing.total_ms < 10000);
+  assert.equal(res.timing.turn_seen_ms, null);
+  assert.equal(state.draft, prompt);
+  assert.equal(state.sends, 1);
+  assert.equal(state.stops, 0);
+  assert.doesNotMatch(JSON.stringify(res), /test code 42/);
+});
+
+for (const signal of ["user", "generating", "changed", "route"]) {
+  test("submission evidence prevents a false failure during delayed rendering: " + signal, async t => {
+    const { run, state } = retainedDraft(t, (n, s) => {
+      if (n === 10) {
+        if (signal === "user") return { userCount: 1 };
+        if (signal === "generating") return { isGenerating: true };
+        if (signal === "changed") s.draft = "a different draft";
+        if (signal === "route") s.url = home + "/abc";
+      }
+      if (n >= 22) {
+        s.url = home + "/abc";
+        return { count: 1, userCount: 1, text: "done", turns: [{ user: prompt }] };
+      }
+    });
+    const res = await run({ isCancelled: () => state.samples > 40 });
+    assert.equal(res.response, "done");
+    assert.ok(res.timing.turn_seen_ms >= 13200);
+    assert.equal(state.sends, 1);
+    assert.equal(state.stops, 0);
+  });
+}
+
 test("an inactive page is distinguished from a thinking turn and never replayed", async t => {
   const f = withActions(t, () => ({ text: "", isGenerating: false, completionReady: false }));
   const result = await f.run({ timeoutSeconds: 2, stallSeconds: 1, isCancelled: () => f.state.samples > 60 });
