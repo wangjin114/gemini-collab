@@ -16,6 +16,12 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     }),
     request(undefined, "notifications/initialized", {}),
     request(2, "tools/list", {}),
+    request(17, "tools/call", { name: "gemini_web_research", arguments: {
+      action: "confirm", conversation_url: "https://gemini.google.com/app/example",
+    } }),
+    request(18, "tools/call", { name: "gemini_web_research", arguments: {
+      action: "status", conversation_url: "https://example.org/app/example",
+    } }),
     request(4, "tools/call", { name: "gemini_web_metrics", arguments: {} }),
     request(5, "tools/call", { name: "gemini_web_ask",
       arguments: { prompt: "test", mode: "sync", thinking_level: "other", auto_launch: false } }),
@@ -44,6 +50,9 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     request(15, "tools/call", { name: "gemini_web_status", arguments: {
       screenshot_path: join(dir, "not-png.json"),
     } }),
+    request(16, "tools/call", { name: "gemini_web_task_start", arguments: {
+      prompt: "review", result_check: "verified_review",
+    } }),
     request(3, "tools/call", {
       name: "gemini_web_ask",
       arguments: { prompt: "test", conversation_url: "https://example.invalid/app", auto_launch: false },
@@ -68,7 +77,10 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     assert.equal(JSON.parse(readFileSync(new URL(file, import.meta.url), "utf8")).version, version);
   }
   const tools = replies.get(2).tools;
-  assert.equal(new Set(tools.map((tool) => tool.name)).size, 14);
+  assert.equal(new Set(tools.map((tool) => tool.name)).size, 15);
+  assert.deepEqual(tools.find(t => t.name === "gemini_web_research").inputSchema.properties.action.enum,
+    ["plan", "status", "confirm", "report"]);
+  for (const id of [17, 18]) assert.equal(JSON.parse(replies.get(id).content[0].text).error, "INVALID_RESEARCH_REQUEST");
   const delegate = tools.find(tool => tool.name === "gemini_web_delegate").inputSchema;
   assert.equal(delegate.properties.max_calls.maximum, 3);
   assert.equal(JSON.parse(replies.get(10).content[0].text).plan.strategy, "parallel");
@@ -86,6 +98,8 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
   assert.equal(JSON.parse(replies.get(14).content[0].text).error, "INVALID_PROJECT_ROOT");
   assert.equal(replies.get(15).isError, true);
   assert.equal(JSON.parse(replies.get(15).content[0].text).error, "INVALID_SCREENSHOT_PATH");
+  assert.equal(replies.get(16).isError, true);
+  assert.equal(JSON.parse(replies.get(16).content[0].text).error, "INVALID_RESULT_CHECK");
   const batch = tools.find(t => t.name === "gemini_web_batch_start").inputSchema;
   assert.equal(batch.properties.tasks.maxItems, 10);
   assert.deepEqual(batch.properties.tasks.items.properties.result_check.enum, ["json_object", "verified_review"]);
@@ -111,6 +125,8 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
   );
   for (const name of ["gemini_web_task_start", "gemini_web_ask"]) {
     const props = tools.find(t => t.name === name).inputSchema.properties;
+    assert.deepEqual(props.result_check.enum, ["json_object", "verified_review"]);
+    assert.equal(props.git_diff.properties.include_untracked.type, "boolean");
     assert.deepEqual(props.thinking_level.enum, ["low", "medium", "high", "auto"]);
     assert.deepEqual(props.routing_mode.enum, ["manual", "auto"]);
     assert.equal(props.routing_mode.default, "manual");
@@ -128,6 +144,7 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
   for (const name of ["gemini_web_ask", "gemini_web_task_start", "gemini_web_list_chats", "gemini_web_read_chat", "gemini_web_new_chat"]) {
     assert.equal(tools.find(t => t.name === name).inputSchema.properties.project_root.type, "string");
   }
+  assert.equal(tools.find(t => t.name === "gemini_web_read_chat").inputSchema.properties.research_report.type, "boolean");
   assert.equal(replies.get(3).isError, true);
   assert.equal(JSON.parse(replies.get(3).content[0].text).error, "UNTRUSTED_GEMINI_URL");
 });

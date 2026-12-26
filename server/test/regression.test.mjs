@@ -463,3 +463,111 @@ test("project-scoped sessions do not leak across repositories and screenshot pat
   assert.equal(badStatus.ok, false);
   assert.equal(badStatus.error, "INVALID_SCREENSHOT_PATH");
 });
+
+test("packGitDiff include_untracked packs safe new files, enables verified locations, and blocks sensitive or binary untracked files", async (t) => {
+  const { cwd, git } = temporaryRepo(t);
+  fs.writeFileSync(path.join(cwd, ".gitignore"), "ignored.js\n");
+  fs.writeFileSync(path.join(cwd, "tracked.js"), "export const a = 1;\n");
+  git("add", ".gitignore", "tracked.js");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
+
+  // Unsupported modes reject include_untracked deterministically.
+  for (const mode of ["staged", "commit_range"]) {
+    const bad = await pack.packGitDiff({ cwd, mode, ref: "HEAD", include_untracked: true });
+    assert.match(bad.summary.error, /include_untracked/);
+  }
+
+  fs.mkdirSync(path.join(cwd, "src"));
+  const secretToken = "ghp_" + "z".repeat(30);
+  fs.writeFileSync(path.join(cwd, "src", "added.js"), `export const note = "${secretToken}";\nexport const calc = (x) => x / 0;\n`);
+  fs.writeFileSync(path.join(cwd, "ignored.js"), "export const ignored = true;\n");
+
+  // Default include_untracked=false ignores untracked files completely.
+  const withoutUntracked = await pack.packGitDiff({ cwd, mode: "all" });
+  assert.equal(withoutUntracked.summary.empty, true);
+
+  // include_untracked=true packs src/added.js, redacts secrets, excludes gitignored files without counting skips, and records locations & changed set.
+  const withUntracked = await pack.packGitDiff({ cwd, mode: "all", include_untracked: true });
+  assert.equal(withUntracked.summary.untracked_files, 1);
+  assert.equal(withUntracked.summary.skipped, 0);
+  assert.match(withUntracked.markdown, /\+\+\+ b\/src\/added\.js/);
+  assert.match(withUntracked.markdown, /x \/ 0/);
+  assert.doesNotMatch(withUntracked.markdown, new RegExp(secretToken + "|ignored\\.js"));
+  assert.equal(withUntracked.redactions, 1);
+  assert.deepEqual(withUntracked.locations, [{ file: "src/added.js", start: 1, end: 2 }]);
+  assert.ok(withUntracked.changed.has(path.resolve(cwd, "src", "added.js")));
+
+  const verified = pack.parseReview(JSON.stringify({
+    summary: "Division by zero in untracked file",
+    findings: [{ severity: "high", file: "src/added.js", line: 2, issue: "Divides by zero", fix: "Guard divisor" }],
+  }), withUntracked.locations);
+  assert.equal(verified.findings[0].location_verified, true);
+
+  // When only sensitive or binary untracked files exist, fail closed.
+  fs.rmSync(path.join(cwd, "src"), { recursive: true, force: true });
+  fs.writeFileSync(path.join(cwd, ".env.local"), "API_SECRET=1234567890123456");
+  fs.writeFileSync(path.join(cwd, "raw.bin"), Buffer.from([0, 1, 2, 3]));
+  const allBlocked = await pack.packGitDiff({ cwd, mode: "unstaged", include_untracked: true });
+  assert.equal(allBlocked.markdown, "");
+  assert.equal(allBlocked.summary.skipped, 2);
+  assert.match(allBlocked.summary.error, /excluded/);
+});
+
+test("untracked files require a literal opt-in and valid UTF-8 text throughout", async t => {
+  const { cwd } = temporaryRepo(t);
+  fs.writeFileSync(path.join(cwd, "note.txt"), "explicit-only");
+  fs.writeFileSync(path.join(cwd, "late.bin"), "x".repeat(8200) + "\0trailer");
+  fs.writeFileSync(path.join(cwd, "bad.dat"), Buffer.from([255, 254, 65]));
+  const invalid = await pack.packGitDiff({ cwd, include_untracked: "false" });
+  assert.match(invalid.summary.error ?? "", /include_untracked/);
+  assert.equal(invalid.markdown, "");
+  const packed = await pack.packGitDiff({ cwd, include_untracked: true });
+  assert.equal(packed.summary.untracked_files, 1);
+  assert.equal(packed.summary.skipped, 2);
+  assert.doesNotMatch(packed.markdown, /late\.bin|bad\.dat/);
+});
+
+test("single-task handleTaskStart and handleAsk enforce result_check and status skips loading tabs safely", async () => {
+  process.env.GEMINI_BROWSER_PORT = "0";
+  const api = await import("../index.mjs?v311");
+
+  // Preflight rejects verified_review without review_structured before creating tasks.
+  const beforeCount = (await api.handleTaskStatus()).tasks.length;
+  await assert.rejects(
+    api.handleTaskStart({ prompt: "check", result_check: "verified_review" }),
+    /INVALID_RESULT_CHECK/
+  );
+  await assert.rejects(
+    api.handleAsk({ prompt: "check", mode: "sync", result_check: "other" }),
+    /INVALID_RESULT_CHECK/
+  );
+  assert.equal((await api.handleTaskStatus()).tasks.length, beforeCount);
+
+  // Sync handleAsk enforces json_object and retains partial_response on failure.
+  const badSync = await api.handleAsk(
+    { prompt: "return json", mode: "sync", result_check: "json_object" },
+    (prepared) => api.runGeminiRequest(prepared, async () => ({ ok: true, response: "not json", response_chars: 8 }))
+  );
+  assert.equal(badSync.ok, false);
+  assert.equal(badSync.error, "RESULT_CHECK_FAILED");
+  assert.equal(badSync.partial_response, "not json");
+
+  const okSync = await api.handleAsk(
+    { prompt: "return json", mode: "sync", result_check: "json_object" },
+    (prepared) => api.runGeminiRequest(prepared, async () => ({ ok: true, response: '{"ok":1}', response_chars: 8 }))
+  );
+  assert.equal(okSync.ok, true);
+  assert.equal(okSync.response, '{"ok":1}');
+
+  // Multi-tab status selection skips loading tab for ready tab, but never bypasses login gate.
+  const mkPage = (url, dom) => ({ url: () => url, title: async () => "", isClosed: () => false, evaluate: async () => dom });
+  const loadingTab = mkPage(home, {});
+  const readyTab = mkPage(home + "/ready1", { hasEditor: true });
+  const loginTab = mkPage(home, { isLoggedOut: true });
+  const pickedReady = await edge.selectStatusPage([loadingTab, readyTab]);
+  assert.equal(pickedReady.page, readyTab);
+  assert.equal(pickedReady.state.ready, true);
+  const pickedLogin = await edge.selectStatusPage([loginTab, readyTab]);
+  assert.equal(pickedLogin.page, loginTab);
+  assert.equal(pickedLogin.state.logged_in, false);
+});

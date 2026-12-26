@@ -173,6 +173,7 @@ export function createTask(meta = {}, batch) {
     task_id: id,
     status: "queued",
     phase: batch?.depends_on.length ? "waiting_dependencies" : "queued",
+    ...(meta.result_check ? { result_check: meta.result_check } : {}),
     ...batch,
     priority: meta.priority || "normal",
     queue_position: null,
@@ -258,7 +259,8 @@ export function serializeTask(t, { includeResponse = true, includeDetails = true
   const out = {
     task_id: t.task_id,
     ...(t.batch_id && { batch_id: t.batch_id, batch_index: t.batch_index, batch_size: t.batch_size,
-      item_id: t.item_id, depends_on: t.depends_on, result_check: t.result_check }),
+      item_id: t.item_id, depends_on: t.depends_on }),
+    ...(t.result_check && { result_check: t.result_check }),
     status: t.status,
     created_at: t.created_at,
     updated_at: t.updated_at,

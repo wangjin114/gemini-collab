@@ -434,6 +434,12 @@ async function idleGuard(page, mode, token) {
         el.getClientRects().length && getComputedStyle(el).visibility !== "hidden");
       const editors = visible(selectors.editors.join(","));
       const last = document.querySelectorAll(selectors.responses);
+      // A research job can run without a stop button. Keep its live tab and
+      // unconfirmed plan available for the next explicit operation.
+      if (document.querySelector('[data-testid="deep-research-in-progress-banner"], [data-test-id="deep-research-in-progress-banner"]') ||
+          last[last.length - 1]?.querySelector('[data-testid="deep-research-confirmation"], [data-test-id="deep-research-confirmation"]')) {
+        return false;
+      }
       return editors.length === 1 && !editors[0].textContent &&
         !editors[0].querySelector("img, [contenteditable=false]") &&
         !visible(selectors.attachments).length && !visible(selectors.stop).length &&
@@ -485,19 +491,21 @@ export async function reclaimIdleTabs(browser) {
   return closed;
 }
 
-export async function acquireGeminiTab(browser, { targetUrl, dedicatedTab = false } = {}) {
+export async function acquireGeminiTab(browser, { targetUrl, dedicatedTab = false, existingOnly = false, research = false } = {}) {
   return withTabAllocLock(async () => {
     if (targetUrl) requireGemini(targetUrl);
     if (activeTabLocks.size >= MAX_PARALLEL_TABS) throw new Error("TAB_BUSY");
     const context = browser.contexts()[0];
     if (!context) throw new Error("No default browser context found in dedicated Edge.");
-    await reclaimIdleTabs(browser);
+    if (!existingOnly && !research) await reclaimIdleTabs(browser);
 
     const pages = context.pages().filter(p => !p.isClosed() && geminiPath(p.url()));
     const owned = pages.filter(p => ownedPages.has(p));
     const matches = targetUrl
       ? pages.filter(p => geminiPath(p.url()) === geminiPath(targetUrl))
       : dedicatedTab ? [] : pages.filter(p => !abandonedDrafts.has(p));
+    if (existingOnly && !matches.length) throw new Error("RESEARCH_PANEL_NOT_OPEN");
+    if ((existingOnly || research) && matches.length > 1) throw new Error("RESEARCH_TAB_AMBIGUOUS");
     const recycle = !matches.length && owned.length >= MAX_PARALLEL_TABS;
     const candidates = matches.length ? matches : recycle ? owned : [null];
     let failure = "NO_SAFE_TAB";
@@ -572,7 +580,7 @@ function outermost(selector) {
   return group + ":not(" + group + " " + group + ")";
 }
 
-const domSelectors = {
+export const domSelectors = {
   editors: [
     'rich-textarea div.ql-editor[contenteditable="true"]',
     'div.ql-editor[role="textbox"][contenteditable="true"]',
@@ -810,15 +818,19 @@ export async function inspectPageState(page) {
   };
 }
 
-export async function inspectDoctorPages(pages) {
+export async function selectStatusPage(pages) {
   let loading = null;
   for (const page of pages) {
     if (page.isClosed() || !geminiPath(page.url())) continue;
     const state = await inspectPageState(page);
-    if (state.state !== "loading_or_unrecognized") return state;
-    loading ??= state;
+    if (state.state !== "loading_or_unrecognized") return { page, state };
+    loading ??= { page, state };
   }
   return loading;
+}
+
+export async function inspectDoctorPages(pages) {
+  return (await selectStatusPage(pages))?.state ?? null;
 }
 
 // A cold tab can exist several seconds before its editor. Do not retry a
@@ -1202,6 +1214,49 @@ export async function attachFilesToPage(page, filePaths = [], check = () => requ
   throw new Error("Could not locate Gemini Web file upload input or button.");
 }
 
+// An open report can obscure the composer. Never grant send readiness here,
+// click a card, or infer that an ordinary completion message is the report.
+export async function readResearchReport(page, targetUrl) {
+  requireGemini(page.url(), targetUrl);
+  const state = await inspectPageState(page);
+  if (!state.ready && state.state !== "loading_or_unrecognized") {
+    return { ok: false, error: state.state.toUpperCase() };
+  }
+  const result = await page.evaluate(({ responses }) => {
+    const panels = [...document.querySelectorAll('[data-testid="side-panel-deep-research-content"]')]
+      .filter(el => el.getClientRects().length && getComputedStyle(el).visibility === "visible");
+    if (panels.length !== 1) return { ok: false, error: "RESEARCH_PANEL_NOT_OPEN" };
+    const panel = panels[0];
+    const title = panel.querySelector('[data-testid="deep-research-report-title"]')?.innerText.trim();
+    const turns = [...document.querySelectorAll(responses)];
+    const cards = '[data-test-id="canvas-artifact-title"], [data-testid="canvas-artifact-title"]';
+    const matching = turns.flatMap(turn => [...turn.querySelectorAll(cards)])
+      .filter(card => card.textContent.trim() === title);
+    if (!title || matching.length !== 1 || !turns.at(-1)?.contains(matching[0])) {
+      return { ok: false, error: "RESEARCH_REPORT_MISMATCH" };
+    }
+    const banner = panel.querySelector('[data-testid="deep-research-in-progress-banner"], [data-test-id="deep-research-in-progress-banner"]');
+    if (banner || panel.querySelector('[data-testid="deep-research-thinking-skeleton"], [aria-busy="true"]')) {
+      const label = banner?.textContent || "";
+      return {
+        ok: false, error: "RESEARCH_IN_PROGRESS", title,
+        stage: /撰写|writing|drafting/i.test(label) ? "writing"
+          : /搜索|研究|searching|researching/i.test(label) ? "searching" : "in_progress",
+        source_count: panel.querySelectorAll('a[data-testid^="source-card-"][href^="https://"]').length,
+      };
+    }
+    const bodies = panel.querySelectorAll(":scope > [data-inline-copy-host]");
+    const response = bodies.length === 1 && bodies[0].innerText.trim();
+    if (!response) return { ok: false, error: "RESEARCH_REPORT_NOT_READY" };
+    const sources = [...panel.querySelectorAll('a[data-testid^="source-card-"][href]')]
+      .filter(a => a.protocol === "https:" && !a.username && !a.password)
+      .map(a => a.href);
+    return { ok: true, title, response, sources };
+  }, domSelectors);
+  requireGemini(page.url(), targetUrl);
+  return { ...result, conversation_url: page.url() };
+}
+
 export async function extractTurns(page, { maxTurns = 1 } = {}) {
   return await page.evaluate(({ limit, selectors }) => {
     const isVisible = (el) => {
@@ -1212,6 +1267,9 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
       return style.visibility !== "hidden" && style.display !== "none";
     };
 
+    // The app puts disclaimer paragraphs after its toolbar. Do not filter
+    // identical text quoted inside the actual answer.
+    const footer = selectors.actions + " ~ p";
     function nodeToMarkdown(node) {
       if (!node) return "";
       if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
@@ -1224,6 +1282,7 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
         tag === "svg" ||
         tag === "style" ||
         tag === "script" ||
+        (tag === "p" && node.matches(footer)) ||
         node.classList?.contains("katex-html") ||
         node.matches?.(
           '.code-block-decoration, .header-formatted, .response-footer, message-actions, .thought-header, model-thoughts, .thoughts-container, [data-test-id="thoughts-content"], [data-testid="chat-thought-card"], [data-testid="spark-thinking-steps"], [data-testid="spark-thinking-steps-header"], [data-testid="spark-thinking-steps-window"], [data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], [data-testid="elicitation"], [data-testid="chat-response-action-bar"], [data-testid="response-language-live-region"]'
@@ -1358,6 +1417,7 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
         .trim();
       if (!md) {
         const clone = contentRoot.cloneNode(true);
+        clone.querySelectorAll(footer).forEach(n => n.remove());
         clone
           .querySelectorAll(
             'button, svg, mat-icon, model-thoughts, .thoughts-container, [data-test-id="thoughts-content"], [data-testid="chat-thought-card"], [data-testid="spark-thinking-steps"], [data-testid="spark-thinking-steps-header"], [data-testid="spark-thinking-steps-window"], [data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], [data-testid="elicitation"], [data-testid="chat-response-action-bar"], [data-testid="response-language-live-region"]'
@@ -1412,7 +1472,8 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
     }
     function extractUserQuery(queryEl) {
       if (!queryEl) return null;
-      const body = queryEl.querySelector?.('[data-test-id="query-text"], [data-testid="query-text"], .query-text') || queryEl;
+      const body = queryEl.querySelector?.('[data-testid="user-prompt-content"], [data-test-id="user-prompt-content"]') ||
+        queryEl.querySelector?.('[data-test-id="query-text"], [data-testid="query-text"], .query-text') || queryEl;
       return userText(body).trim() || null;
     }
 
@@ -1699,6 +1760,7 @@ async function waitForTurnChange(page, beforeCount, ms) {
 export async function executePromptOnPage({
   page,
   prompt,
+  researchMode,
   preparePrompt,
   attachments = [],
   uiMode = DEFAULT_UI_MODE,
@@ -1775,6 +1837,13 @@ export async function executePromptOnPage({
     const before = await extractTurns(page, { maxTurns: 1 });
     check();
     if (before.isGenerating) throw new Error("GENERATION_IN_PROGRESS");
+    if (researchMode) {
+      if (!fresh || before.count || before.userCount || uiModeInfo.applied_ui_mode === "task") {
+        throw new Error("RESEARCH_REQUIRES_FRESH_CHAT");
+      }
+      await researchMode.activate(page, check);
+      check();
+    }
     const modelReady = Date.now();
     if (preparePrompt) {
       onStage("context_pack");
@@ -1816,6 +1885,7 @@ export async function executePromptOnPage({
       const state = await inspectDraft(editor, { focus: true, allowFiles, expected: normalized });
       check();
       if (state !== "match") throw new Error("PROMPT_INPUT_MISMATCH");
+      if (researchMode) await researchMode.verify(page);
       onPhase("submitting");
     });
     const submitted = Date.now();
@@ -1966,6 +2036,12 @@ export async function executePromptOnPage({
       const generating = Boolean(snap.isGenerating);
       const matched = newTurn && snap.userCount === snap.count && submittedText &&
         latestUser === submittedText && isChat(url);
+      // Only wait for a verified receipt. A plan or a long research job is
+      // subsequently observed by URL, without holding an admission slot.
+      if (researchMode) {
+        if (matched) return { ok: true, conversation_url: url };
+        if (now >= deadline) return { ok: false, error: "SUBMISSION_UNCONFIRMED" };
+      }
       if (matched) turnSeenAt ??= now;
       if (matched && generating && !snap.completionReady) sawGeneration = true;
       if (generating || text !== lastText) lastActive = now;
@@ -2033,7 +2109,7 @@ export async function executePromptOnPage({
         };
       }
       const verified = readySince && now - readySince >= 800;
-      if (verified || (stableSince && now - stableSince >= 2400)) {
+      if (!researchMode && (verified || (stableSince && now - stableSince >= 2400))) {
         if (latestUser && latestUser !== submittedText) throw new Error("CONVERSATION_MISMATCH");
         return {
           completion_method: verified ? "verified_actions" : "stable_text",

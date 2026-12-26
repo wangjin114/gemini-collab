@@ -12,9 +12,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.10.0"><img src="https://img.shields.io/badge/v3.10.0-111827?style=flat-square&labelColor=090D16" alt="v3.10.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.11.0"><img src="https://img.shields.io/badge/v3.11.0-111827?style=flat-square&labelColor=090D16" alt="v3.11.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
-  <a href="#reference"><img src="https://img.shields.io/badge/14%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="14 MCP Tools" /></a>
+  <a href="#reference"><img src="https://img.shields.io/badge/15%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="15 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v3.10.0** adds snapshot-verified reviews and smart context ranking in `gemini_web_delegate`, project-scoped session privacy in `gemini_web_list_chats`, live `<user-query>` & multi-account URL fixes, safe screenshot path checks, and atomic-lock parity in `uninstall.ps1`. [See all changes](./CHANGELOG.md).
+> **v3.11.0** adds opt-in untracked file packing (`git_diff.include_untracked`) with verified review locations, unified `result_check` on `gemini_web_task_start` & `gemini_web_ask`, multi-tab `gemini_web_status` selection, launcher profile reparse guards, and validation/submission rate metrics. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -135,7 +135,7 @@ flowchart TB
     subgraph LOCAL["Local Control Plane"]
         direction LR
         AGY["Antigravity<br/>Local Writer · Shell · Tests · Git"]
-        MCP["gemini-collab_edge MCP<br/>14 Tools · Singleton CDP"]
+        MCP["gemini-collab_edge MCP<br/>15 Tools · Singleton CDP"]
         PACK["context-packer.mjs<br/>git_diff · Line Slicing · Secret Redactor"]
         STORE["session-store.mjs · task-queue.mjs<br/>Session bindings · Scheduling"]
         AGY <--> MCP
@@ -156,7 +156,7 @@ flowchart TB
 </details>
 
 <details>
-<summary><strong>All 14 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
+<summary><strong>All 15 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
 
 <br />
 
@@ -166,18 +166,28 @@ flowchart TB
 | `gemini_web_metrics` | Anonymous P50/P95 timings, cold vs warm startup, model/task-type breakdowns, slow/timeout rates, failure stages and optional persistence for the last 100 requests | — |
 | `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
 | `gemini_web_launch` | Launch or reuse an isolated Chrome or Edge window | `url`, `browser` (`auto`/`edge`/`chrome`) |
-| `gemini_web_task_start` | **Default entry point**: queue a background task and return `task_id` (or `response` immediately if completed within `wait_seconds`) | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
+| `gemini_web_task_start` | **Default entry point**: queue a background task and return `task_id` (or `response` immediately if completed within `wait_seconds`) | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `result_check`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
 | `gemini_web_delegate` | Plan or run a goal with automatic delegation | `prompt`, `plan_only`, `policy`, `strategy`, `expected_strategy`, `max_calls`, `project_root`, `context_mode`, `context_files`, `git_diff`, `result_check` |
 | `gemini_web_batch_start` | Queue 2–10 tasks with optional dependencies and result checks | `tasks`, `wait_seconds` |
 | `gemini_web_task_status` | Poll a task or a batch for up to 25 seconds, or list recent tasks | `task_id` or `batch_id`, `wait_seconds` |
 | `gemini_web_task_cancel` | Cancel an item or a whole batch | `task_id` or `batch_id` |
 | `gemini_web_ask` | Prompt helper (defaults to `mode: "task"` background task mode; pass `mode: "sync"` only for single-call blocking) | Same as above + `mode` (`task` default / `sync`) |
 | `gemini_web_list_chats` | Search sidebar history + scoped `session_key` entries | `project_root`, `keyword`, `limit` |
-| `gemini_web_read_chat` | Read last N turns by URL or `session_key` as Markdown | `conversation_url`, `session_key`, `project_root`, `max_turns` |
+| `gemini_web_read_chat` | Read last N turns as Markdown. With `research_report: true`, provide a URL or bound session for a single open tab showing the last turn’s completed Deep Research panel. Returns plain text in `response` and HTTPS links in `sources`. Never starts research. | `conversation_url`, `session_key`, `project_root`, `max_turns`, `research_report` |
 | `gemini_web_read_last` | Read the latest reply on the active tab | — |
+| `gemini_web_research` | Request a Deep Research plan, check progress, confirm a plan or retrieve its report | `action`, `topic`, `conversation_url`, `plan_id`, `approved` |
 | `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key`, `project_root` |
 
 Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`.
+
+#### Deep Research
+
+1. Use `{"action":"plan","topic":"Compare MCP task recovery across protocol revisions"}` only for authorized research. It sends up to 4,000 characters to Gemini in a new chat and may use quota. The site can advance independently. Keep the returned `conversation_url`.
+2. Call `status` with that URL. While `planning` or `researching`, check again later. The optional `stage` reflects the page (`searching`, `writing` or `in_progress`). The source count reflects visible links and may stay at zero. Each check releases its queue slot.
+3. Only for `awaiting_confirmation`, inspect the plan. With authorization, call `confirm` with the URL, current `plan_id` and `approved: true`. The ID is single-use, bound to the tab, and expires after ten minutes. `confirmation_sent` records a click. Check status for the outcome.
+4. For `report_card` or `completed`, call `report` with the URL to open the last research card if needed and read `response` and `sources`. For a strictly read-only check of an open panel use `gemini_web_read_chat`.
+
+After a restart use `status` with the original URL. It can reopen a closed chat. Never automatically retry a send or confirmation after a disconnect. If the URL is missing, check Gemini history first. The plugin does not store research contents on disk.
 
 #### Automatic delegation and multi-stage collaboration
 
@@ -236,7 +246,7 @@ Task UI + Neon remains the default (`routing_mode: "manual"`). Pass `routing_mod
 
 - Explicit `ui_mode`, `model` and fixed `thinking_level` arguments always override `routing_mode: "auto"`. Bound sessions lock their existing `ui_mode` (passing a conflicting `ui_mode` without `new_chat: true` returns `UI_MODE_LOCKED_BY_SESSION`) and never persist one-off auto-routed models onto future manual turns.
 - `completion_method` is `verified_actions` after observed generation, a matching prompt and at least 800 ms of stable text and completion controls. Missing signals, attachments and reconnects use `stable_text` with at least 2400 ms of stability. Page changes trigger a fresh check and never resend a prompt.
-- Call `gemini_web_metrics` without arguments. Each finished worker counts once regardless of polling. Beyond overall P50/P95 stage timings and `overhead_ms`, v3.7.0 reports `rates` (`slow_response_rate`, `first_text_timeout_rate`), `startup` (`cold` vs `warm`), `breakdowns` (`by_model`, `by_thinking`, `by_ui_mode`, `by_task_type`) and `failures` (`by_stage`, `by_cause`, `by_error`).
+- Call `gemini_web_metrics` without arguments. Each finished worker counts once regardless of polling. Beyond overall P50/P95 stage timings and `overhead_ms`, metrics report `rates` (`slow_response_rate`, `first_text_timeout_rate`, `result_check_failure_rate`, `submission_unconfirmed_rate`), `startup` (`cold` vs `warm`), `breakdowns` (`by_model`, `by_thinking`, `by_ui_mode`, `by_task_type`) and `failures` (`by_stage`, `by_cause`, `by_error`).
 - Queue failures count toward total failures and are excluded from cold and warm startup groups. Statistics stay in memory by default. Set `GEMINI_METRICS_FILE` to persist the bounded 100-record anonymous ring buffer across restarts and concurrent MCP processes (only numbers and fixed allowlisted enum codes are ever written).
 
 #### Project reviews in v3.5.0
@@ -261,7 +271,7 @@ Pass these arguments to `gemini_web_task_start` or `gemini_web_ask`. Replace the
 - `project_root` isolates sessions by checkout, branch (commit for detached HEAD) and `session_key` (default `default`). Use the same arguments for reading or resetting the chat. Omit `conversation_url`. Keep files and attachments inside the worktree and point `git_diff.cwd` at its root. A branch switch while queued returns `PROJECT_CHANGED`.
 - Check `included_files`, `reused_files`, `skipped_files` and `context_chars` under `context_packing` on the individual task. A valid review includes `review.summary` and `review.findings` with `severity`, `file`, `line`, `issue` and `fix`. If validation fails, read the original response and `review_warning: "INVALID_REVIEW_FORMAT"`. A format error does not imply a clean review.
 - Ranges are 1-based and inclusive. Reversed, out-of-bounds and empty slices appear in `skipped_files`.
-- `review.findings[].location_verified` checks the supplied complete or reused ranges and new-side hunks of complete diffs. A null line checks the file only. Unmatched locations return `UNVERIFIED_REVIEW_LOCATION` and keep the original reply. Verify each proposed fix separately.
+- `review.findings[].location_verified` checks the supplied complete or reused ranges and new-side hunks of complete diffs (including non-ignored untracked text files when `git_diff.include_untracked: true` is passed in `unstaged` or `all` mode). A null line checks the file only. Unmatched locations return `UNVERIFIED_REVIEW_LOCATION` (or `RESULT_CHECK_FAILED` when `result_check: "verified_review"` is enabled) and keep the original reply. Verify each proposed fix separately.
 - `custom_template` accepts up to 4,000 characters of inline instructions with the same redaction as the prompt. Only supply content approved for sharing with Gemini.
 
 #### Queue and restart behavior

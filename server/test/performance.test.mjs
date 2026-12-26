@@ -272,4 +272,31 @@ test("metrics track cold vs warm, task breakdowns, slow/timeout rates, failure s
   fs.writeFileSync(corrupt, "{not-json");
   const mCorrupt = new RequestMetrics({ persistFile: corrupt });
   assert.equal(mCorrupt.snapshot().persistence.warning, "METRICS_READ_FAILED");
+
+  // Track result_check_failures and submission_unconfirmed rates across persistence, and block ancestor junctions.
+  const rateFile = path.join(dir, "rates.json");
+  const mr = new RequestMetrics({ persistFile: rateFile, capacity: 10 });
+  mr.record({ ok: false, error: "RESULT_CHECK_FAILED", failure: { stage: "finalizing", cause: "reported_error" } });
+  mr.record({ ok: false, error: "SUBMISSION_UNCONFIRMED", failure: { stage: "waiting", cause: "reported_error" } });
+  mr.record({ ok: true, active_model: "neon", timing: { first_text_ms: 100, generation_ms: 50, total_ms: 200 } });
+  await mr.flush();
+  const mrReload = new RequestMetrics({ persistFile: rateFile, capacity: 10 }).snapshot();
+  assert.equal(mrReload.rates.result_check_failures, 1);
+  assert.equal(mrReload.rates.result_check_failure_rate, 1 / 3);
+  assert.equal(mrReload.rates.submission_unconfirmed_requests, 1);
+  assert.equal(mrReload.rates.submission_unconfirmed_rate, 1 / 3);
+
+  const realTarget = path.join(dir, "real-metrics-dir");
+  const junctionParent = path.join(dir, "junction-metrics-dir");
+  fs.mkdirSync(realTarget, { recursive: true });
+  fs.symlinkSync(realTarget, junctionParent, "junction");
+  const mj = new RequestMetrics({ persistFile: path.join(junctionParent, "nested", "m.json") });
+  mj.record({ ok: true, active_model: "neon" });
+  const flushRes = await mj.flush();
+  assert.equal(flushRes.ok, false);
+  assert.equal(flushRes.warning, "METRICS_WRITE_FAILED");
+  assert.deepEqual(fs.readdirSync(realTarget), [], "lock acquisition must not create directories through junctions");
+  fs.copyFileSync(rateFile, path.join(realTarget, "other.json"));
+  const viaLink = new RequestMetrics({ persistFile: path.join(junctionParent, "other.json") });
+  assert.equal(viaLink.snapshot().persistence.warning, "METRICS_READ_FAILED");
 });

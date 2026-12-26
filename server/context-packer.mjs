@@ -420,6 +420,21 @@ export async function packGitDiff(gitDiffOpts, projectRoot) {
   }
 
   const mode = String(gitDiffOpts.mode || "unstaged").toLowerCase();
+  const { include_untracked: includeUntracked = false } = gitDiffOpts;
+  if (typeof includeUntracked !== "boolean" || (includeUntracked && !String(gitDiffOpts.cwd || "").trim())) {
+    return { markdown: "", summary: { error: "git_diff.include_untracked requires a boolean and explicit cwd." }, redactions: 0 };
+  }
+  if (includeUntracked && mode !== "unstaged" && mode !== "all") {
+    return {
+      markdown: "",
+      summary: {
+        cwd,
+        mode,
+        error: "git_diff.include_untracked is only supported for 'unstaged' or 'all' modes.",
+      },
+      redactions: 0,
+    };
+  }
   const maxChars = Math.min(
     Math.max(Number(gitDiffOpts.max_chars) || 36000, 2000),
     60000
@@ -481,8 +496,66 @@ export async function packGitDiff(gitDiffOpts, projectRoot) {
         allowed.push(...names);
       }
     }
+    const untrackedAllowed = [];
+    const untrackedPatches = [];
+    const untrackedStats = [];
+    let untrackedOverflow = false;
+    if (includeUntracked) {
+      const rawUntracked = await runGit([
+        "-C", root, "--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--",
+      ]);
+      const untrackedEntries = rawUntracked.split("\0").filter(Boolean);
+      const MAX_UNTRACKED_FILES = 40;
+      const slice = untrackedEntries.slice(0, MAX_UNTRACKED_FILES);
+      if (untrackedEntries.length > MAX_UNTRACKED_FILES) untrackedOverflow = true;
+      for (const relRaw of slice) {
+        const rel = relRaw.replaceAll("\\", "/");
+        if (!rel || /[\r\n\t\uFFFD]/.test(rel)) {
+          skipped++;
+          continue;
+        }
+        const file = path.resolve(root, rel);
+        if (!inProject(root, file) || isBlockedNameOrDir(file) || !fs.existsSync(file)) {
+          skipped++;
+          continue;
+        }
+        const lst = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (!lst || lst.isSymbolicLink() || !lst.isFile()) {
+          skipped++;
+          continue;
+        }
+        const safe = validateSafeFilePath(file, root);
+        if (!safe.safe || safe.size > 256 * 1024 || path.relative(file, safe.resolved)) {
+          skipped++;
+          continue;
+        }
+        const bytes = fs.readFileSync(safe.resolved);
+        const text = bytes.toString("utf8");
+        if (bytes.includes(0) || bytes.length > 256 * 1024 || !Buffer.from(text).equals(bytes)) {
+          skipped++;
+          continue;
+        }
+        const rawContent = text.replace(/\r\n/g, "\n");
+        const hasTrailingNewline = rawContent.endsWith("\n");
+        const contentLines = rawContent === ""
+          ? []
+          : (hasTrailingNewline ? rawContent.slice(0, -1) : rawContent).split("\n");
+        const lineCount = contentLines.length;
+        const hunkHeader = lineCount ? `@@ -0,0 +1,${lineCount} @@\n` : "";
+        const hunkBody = lineCount
+          ? contentLines.map(l => `+${l}`).join("\n") + (hasTrailingNewline ? "" : "\n\\ No newline at end of file")
+          : "";
+        untrackedAllowed.push(rel);
+        untrackedStats.push(` ${rel} | ${lineCount} ${"+".repeat(Math.min(lineCount, 32))} (untracked)`);
+        untrackedPatches.push(
+          `diff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}` +
+          (lineCount ? `\n${hunkHeader}${hunkBody}` : "")
+        );
+      }
+    }
+
     // No pathspec would request every file. Never run an unfiltered second pass.
-    if (!allowed.length && skipped) {
+    if (!allowed.length && !untrackedAllowed.length && skipped) {
       return {
         markdown: "",
         summary: { cwd, mode, skipped, error: "All changed files were excluded by path checks." },
@@ -492,13 +565,18 @@ export async function packGitDiff(gitDiffOpts, projectRoot) {
     const render = (...options) => allowed.length
       ? runGit(["-C", root, ...base, "--no-renames", ...options, "--", ...allowed])
       : "";
-    const stat = redactSecrets((await render("--stat")).trim());
+    const trackedStat = (await render("--stat")).trim();
+    const stat = redactSecrets([trackedStat, ...untrackedStats].filter(Boolean).join("\n"));
     const statText = stat.text;
-    const rawDiff = await render();
-    if (!rawDiff.trim()) {
+    const trackedDiff = await render();
+    const rawDiff = [trackedDiff.trimEnd(), ...untrackedPatches].filter(Boolean).join("\n");
+    if (!rawDiff.trim() && !untrackedOverflow) {
       return {
         markdown: `--- Git Diff (${mode}, ${displayRoot}) ---\n(No changes found for mode '${mode}')`,
-        summary: { cwd, mode, chars: 0, truncated: false, empty: true, skipped },
+        summary: {
+          cwd, mode, chars: 0, truncated: false, empty: true, skipped,
+          ...(includeUntracked ? { untracked_files: 0 } : {}),
+        },
         redactions: 0,
       };
     }
@@ -506,7 +584,7 @@ export async function packGitDiff(gitDiffOpts, projectRoot) {
     const redacted = redactSecrets(rawDiff);
     redacted.redaction_count += stat.redaction_count;
     let body = redacted.text;
-    let truncated = false;
+    let truncated = untrackedOverflow;
     if (body.length > maxChars) {
       body = body.slice(0, maxChars) + "\n... [diff truncated to fit budget]";
       truncated = true;
@@ -520,19 +598,21 @@ export async function packGitDiff(gitDiffOpts, projectRoot) {
       .filter(Boolean)
       .join("\n\n");
 
-    const changed = new Set(allowed.map(name => path.resolve(root, name)));
+    const allNames = [...allowed, ...untrackedAllowed];
+    const changed = new Set(allNames.map(name => path.resolve(root, name)));
     if (cwd !== canonicalCwd && !path.relative(root, canonicalCwd)) {
-      for (const name of allowed) changed.add(path.resolve(cwd, name));
+      for (const name of allNames) changed.add(path.resolve(cwd, name));
     }
     return {
       markdown,
-      locations: truncated ? [] : diffLocations(body, allowed),
+      locations: truncated ? [] : diffLocations(body, allNames),
       changed,
       summary: {
         cwd,
         mode,
         ref: gitDiffOpts.ref || null,
         skipped,
+        ...(includeUntracked ? { untracked_files: untrackedAllowed.length } : {}),
         chars: body.length,
         truncated,
         redactions: redacted.redaction_count,

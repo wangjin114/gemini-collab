@@ -534,6 +534,7 @@ function sanitizePersistedRow(raw) {
 function readPersistedFile(filePath, capacity) {
   let stat;
   try {
+    assertPlainMetricsPath(filePath);
     stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
   } catch {
     return { rows: [], warning: "METRICS_READ_FAILED" };
@@ -576,18 +577,33 @@ function mergeRows(diskRows, memRows, capacity) {
   return merged.length > capacity ? merged.slice(-capacity) : merged;
 }
 
-function writeFileAtomicSync(filePath, payload) {
-  const existing = fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
-    throw new Error("METRICS_WRITE_FAILED");
+function assertPlainMetricsPath(filePath) {
+  const resolved = path.resolve(filePath);
+  const parsed = path.parse(resolved);
+  const parts = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  let current = parsed.root;
+  for (let i = 0; i < parts.length; i++) {
+    current = path.join(current, parts[i]);
+    const st = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!st) continue;
+    if (st.isSymbolicLink()) throw new Error("METRICS_WRITE_FAILED");
+    const isTarget = i === parts.length - 1;
+    if (isTarget ? !st.isFile() : !st.isDirectory()) {
+      throw new Error("METRICS_WRITE_FAILED");
+    }
   }
-  const dir = path.dirname(filePath);
+  return resolved;
+}
+
+function writeFileAtomicSync(filePath, payload) {
+  const resolved = assertPlainMetricsPath(filePath);
+  const dir = path.dirname(resolved);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (fs.lstatSync(dir).isSymbolicLink()) throw new Error("METRICS_WRITE_FAILED");
-  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  assertPlainMetricsPath(resolved);
+  const tmpPath = `${resolved}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
   fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });
   try {
-    fs.renameSync(tmpPath, filePath);
+    fs.renameSync(tmpPath, resolved);
   } catch (err) {
     fs.rmSync(tmpPath, { force: true });
     throw err;
@@ -729,6 +745,8 @@ export class RequestMetrics {
     const lockDir = `${this.#persistFile}.lock`;
     let release = null;
     try {
+      // The lock itself creates its parent directories, before the atomic write.
+      assertPlainMetricsPath(this.#persistFile);
       release = await acquireDirectoryLock(lockDir, LOCK_WAIT_MS);
       if (!release) {
         this.#warning = "METRICS_WRITE_FAILED";
@@ -776,6 +794,8 @@ export class RequestMetrics {
 
     const slowResponseRequests = nonCancelled.filter((r) => r.slow_response).length;
     const firstTextTimeoutRequests = nonCancelled.filter((r) => r.first_text_timeout).length;
+    const resultCheckFailures = failedRows.filter((r) => r.error_code === "RESULT_CHECK_FAILED").length;
+    const submissionUnconfirmedRequests = failedRows.filter((r) => r.error_code === "SUBMISSION_UNCONFIRMED").length;
 
     return {
       ok: true,
@@ -803,6 +823,10 @@ export class RequestMetrics {
         slow_response_rate: ratio(slowResponseRequests, nonCancelled.length),
         first_text_timeout_requests: firstTextTimeoutRequests,
         first_text_timeout_rate: ratio(firstTextTimeoutRequests, nonCancelled.length),
+        result_check_failures: resultCheckFailures,
+        result_check_failure_rate: ratio(resultCheckFailures, nonCancelled.length),
+        submission_unconfirmed_requests: submissionUnconfirmedRequests,
+        submission_unconfirmed_rate: ratio(submissionUnconfirmedRequests, nonCancelled.length),
       },
       startup: {
         cold: summarizeStartupGroup(startupRows.filter((r) => r.cold_start)),

@@ -9,10 +9,21 @@ param(
   [string]$Url = "https://gemini.google.com/app"
 )
 
+$ErrorActionPreference = "Stop"
+
+function Assert-PlainPath([string]$Path) {
+  for ($item = [IO.DirectoryInfo]::new($Path); $null -ne $item; $item = $item.Parent) {
+    if ((Test-Path -LiteralPath $item.FullName) -and
+        ((Get-Item -Force -LiteralPath $item.FullName).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw "Linked browser profile paths are not supported."
+    }
+  }
+}
+
 $target = [Uri]$Url
 if (-not $target.IsAbsoluteUri -or $target.Scheme -ne "https" -or
     $target.Host -ne "gemini.google.com" -or -not $target.IsDefaultPort -or
-    $target.UserInfo -or $target.AbsolutePath -cnotmatch '^/(u/\d+/)?app(/[\w-]+)?/?$' -or
+    $target.UserInfo -or $target.AbsolutePath -cnotmatch '^/(u/\d+/)?app(/(?!(?i:download)/?$)[\w-]+)?/?$' -or
     $Url -match '[\s"]') {
   throw "Expected an HTTPS Gemini app or conversation URL."
 }
@@ -64,6 +75,9 @@ if (-not $browserExe) {
 if (-not $ProfileDir) {
   $ProfileDir = Join-Path $env:USERPROFILE ".gemini\$selectedBrand-gemini-profile"
 }
+$resolvedProfile = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProfileDir))
+Assert-PlainPath $resolvedProfile
+$ProfileDir = $resolvedProfile
 
 try {
   $existing = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/json/version" -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop

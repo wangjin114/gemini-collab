@@ -105,7 +105,7 @@ try {
       throw "INSTALL_RECOVERY_CONFLICT: Both pending and live directories exist. Inspect both before retrying."
     }
   }
-  Write-Host "Installing Gemini Collab (v3.10.0) to $target (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
+  Write-Host "Installing Gemini Collab (v3.11.0) to $target (Node $nodeVerRaw, Browser: $Browser, CollabMode: $CollabMode)..." -ForegroundColor Cyan
   [void][IO.Directory]::CreateDirectory($stage)
   $snapshot = Get-UpgradeSnapshot $target
   $InstallDir = $stage

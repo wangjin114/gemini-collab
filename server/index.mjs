@@ -15,6 +15,7 @@ import { requireGemini, geminiPath, isChat } from "./browser-safety.mjs";
 import { chooseRoute, classifyTaskType, normalizeModelAlias, RequestMetrics } from "./performance.mjs";
 import { TabLocks } from "./tab-locks.mjs";
 import { TaskQueue } from "./task-queue.mjs";
+import { researchTool, validResearchRequest, runResearch } from "./research.mjs";
 import { checkProject, previousContext, projectSession, rememberContext, scopeRequest } from "./collaboration.mjs";
 
 import {
@@ -40,8 +41,10 @@ import {
   isEdgeConnected,
   launchDedicatedEdge,
   listSidebarChats,
+  readResearchReport,
   resolveBrowserAndProfile,
   runDoctorDiagnostics,
+  selectStatusPage,
   sleep,
   waitForEditorReady,
 } from "./edge-browser.mjs";
@@ -87,6 +90,7 @@ const REQUEST_ERRORS = new Set([
   "UI_MODE_SELECTION_UNCONFIRMED", "INVALID_UI_MODE", "INVALID_CALL_MODE",
   "DEPENDENCY_FAILED", "QUEUE_FULL", "QUEUE_TIMEOUT", "TASK_RECOVERY_WRITE_FAILED", "CANCELLED",
   "UNTRUSTED_GEMINI_URL", "CONVERSATION_MISMATCH", "CONVERSATION_BUSY",
+  "RESEARCH_PANEL_NOT_OPEN", "RESEARCH_TAB_AMBIGUOUS",
   "GENERATION_IN_PROGRESS", "EDITOR_NOT_FOUND", "SEND_NOT_READY",
   "TAB_BUSY", "NO_SAFE_TAB", "TAB_ID_UNAVAILABLE", "TAB_LOCK_FAILED", "DRAFT_PRESENT",
   "NEW_CHAT_FAILED", "BROWSER_BRAND_MISMATCH", "BROWSER_PROFILE_MISMATCH",
@@ -218,7 +222,8 @@ export async function runGeminiRequest(args, run = runSessionRequest, dependenci
     // A late reply cannot pass validation, count as success or unblock children
     // after cancellation was accepted during the worker's final await.
     if (task?.cancelRequested) return finish({ ok: false, error: "CANCELLED", conversation_url: result.conversation_url });
-    if (result.ok && task?.result_check && !passesResultCheck(task.result_check, result)) {
+    const check = task?.result_check ?? args.result_check;
+    if (result.ok && check && !passesResultCheck(check, result)) {
       return finish({ ...result, ok: false, error: "RESULT_CHECK_FAILED",
         partial_response: result.response, failure: failure("reported_error"),
         message: "Reply retained. Inspect the original task before considering another submission." });
@@ -591,11 +596,49 @@ export async function handleStatus({ screenshot_path } = {}) {
     };
   }
 
-  const browser = await connectEdge();
-  const pages = browser.contexts()[0]?.pages().filter((p) => !p.isClosed()) || [];
+  if (!ver._isSupportedBrowser) {
+    return {
+      ok: false,
+      error: "UNSUPPORTED_BROWSER",
+      edge_running: false,
+      browser_running: true,
+      ready: false,
+      browser_brand: ver._browserBrand,
+      browser_version: ver.Browser,
+      available_browsers: browsers,
+      cdp_endpoint: CDP_BASE,
+      profile_dir: resolved.profileDir,
+      saved_sessions: Object.keys(sessions).length,
+      ...taskMetrics(),
+      message: `Port ${EDGE_PORT} is occupied by unsupported process "${ver.Browser}".`,
+    };
+  }
+
+  let browser;
+  try {
+    browser = await connectEdge();
+  } catch (err) {
+    return {
+      ok: false,
+      error: requestError(err, "BROWSER_PROFILE_UNVERIFIED"),
+      edge_running: true,
+      browser_running: true,
+      profile_verified: false,
+      ready: false,
+      browser_brand: ver._browserBrand,
+      browser_version: ver.Browser,
+      available_browsers: browsers,
+      cdp_endpoint: CDP_BASE,
+      profile_dir: resolved.profileDir,
+      saved_sessions: Object.keys(sessions).length,
+      ...taskMetrics(),
+      message: "Could not verify dedicated browser profile ownership. Run gemini_web_doctor.",
+    };
+  }
+  const pages = browser?.contexts()[0]?.pages().filter((p) => !p.isClosed()) || [];
   const geminiPages = pages.filter((p) => Boolean(geminiPath(p.url())));
-  const geminiPage = geminiPages[0];
-  if (!geminiPage) {
+  const selected = await selectStatusPage(geminiPages);
+  if (!selected) {
     return {
       ok: true,
       edge_running: true,
@@ -613,7 +656,7 @@ export async function handleStatus({ screenshot_path } = {}) {
     };
   }
 
-  const pageState = await inspectPageState(geminiPage);
+  const { page: geminiPage, state: pageState } = selected;
   let savedScreenshot = null;
   if (resolvedShot) {
     validateSafeScreenshotPath(resolvedShot);
@@ -686,6 +729,11 @@ async function prepareRequest(args) {
   if (args.thinking_level !== undefined && !["low", "medium", "high", "auto"].includes(args.thinking_level)) {
     throw new Error("INVALID_THINKING_LEVEL");
   }
+  if (args.result_check !== undefined &&
+      (!["json_object", "verified_review"].includes(args.result_check) ||
+        (args.result_check === "verified_review" && args.preset !== "review_structured"))) {
+    throw new Error("INVALID_RESULT_CHECK");
+  }
   const scoped = await scopeRequest(args);
   if (!["full", "smart", "incremental"].includes(args.context_mode ?? "full") ||
       (args.context_mode === "incremental" && (!scoped.storageKey || args.conversation_url)) ||
@@ -708,6 +756,7 @@ function createQueuedTask(args, batch) {
     prompt: redactSecrets(args.prompt).text,
     session_key: args.session_key,
     preset: args.preset,
+    result_check: args.result_check,
     model: args.model || bound?.model || DEFAULT_MODEL,
     thinking_level: args.thinking_level || bound?.thinking_level || DEFAULT_THINKING,
     conversation_url: args.new_chat ? null : args.conversation_url || bound?.conversation_url || null,
@@ -1117,12 +1166,16 @@ export async function handleReadChat({
   conversation_url,
   session_key,
   max_turns = 1,
+  research_report = false,
 } = {}) {
   const targetUrl = conversation_url || (session_key && getSession(session_key)?.conversation_url);
   if (session_key && !conversation_url && !isChat(targetUrl)) {
     return { ok: false, error: "SESSION_NOT_FOUND" };
   }
   if (targetUrl) requireGemini(targetUrl);
+  if (research_report === true && !isChat(targetUrl)) {
+    return { ok: false, error: "RESEARCH_CONVERSATION_REQUIRED" };
+  }
   const { browser } = await ensureEdgeConnected(false);
   if (!browser) {
     return {
@@ -1134,7 +1187,8 @@ export async function handleReadChat({
 
   let lease;
   try {
-    lease = await acquireGeminiTab(browser, { targetUrl: targetUrl || undefined });
+    lease = await acquireGeminiTab(browser, { targetUrl: targetUrl || undefined, existingOnly: research_report === true });
+    if (research_report === true) return await readResearchReport(lease.page, targetUrl);
     if (targetUrl) {
       await waitForEditorReady(lease.page, 6000);
     }
@@ -1247,7 +1301,19 @@ const COMMON_TASK_PROPERTIES = {
         minimum: 2000,
         maximum: 60000,
       },
+      include_untracked: {
+        type: "boolean",
+        default: false,
+        description:
+          "When true (supported for 'unstaged' and 'all' modes), also packs non-ignored untracked text files with secret redaction, binary/symlink filtering, and verified line locations.",
+      },
     },
+  },
+  result_check: {
+    type: "string",
+    enum: ["json_object", "verified_review"],
+    description:
+      "Optional response check: json_object requires a bare JSON object; verified_review requires preset 'review_structured' and all reported finding locations verified.",
   },
   attachments: {
     type: "array",
@@ -1331,12 +1397,13 @@ const delegateInput = delegationSchema(COMMON_TASK_PROPERTIES);
 const planDelegation = delegationPlanner(delegateInput);
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.10.0" },
+  { name: "gemini-edge-mcp", version: "3.11.0" },
   { capabilities: { tools: {} } }
 );
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
+    researchTool,
     {
       name: "gemini_web_status",
       description:
@@ -1514,6 +1581,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           project_root: PROJECT_ROOT,
           session_key: { type: "string" },
           max_turns: { type: "integer", default: 1, minimum: 1, maximum: 20 },
+          research_report: {
+            type: "boolean", default: false,
+            description: "Read only a completed Deep Research panel already open for the last turn. Requires a conversation URL or bound session. Returns plain text and HTTPS sources instead of chat turns. Never starts research.",
+          },
         },
       },
     },
@@ -1547,7 +1618,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args = {} } = request.params;
   try {
     let result;
-    if (name === "gemini_web_status") {
+    if (name === researchTool.name) {
+      if (!validResearchRequest(args)) {
+        result = { ok: false, error: "INVALID_RESEARCH_REQUEST" };
+      } else {
+        result = await withSession(null, async () => {
+          const { browser } = await ensureEdgeConnected(args.action !== "confirm");
+          if (!browser) return { ok: false, error: "EDGE_NOT_RUNNING" };
+          return runResearch(browser, args);
+        }, { target: args.conversation_url });
+      }
+    } else if (name === "gemini_web_status") {
       result = await handleStatus(args);
     } else if (name === "gemini_web_metrics") {
       result = metrics.snapshot();

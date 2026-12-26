@@ -2,6 +2,17 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [3.11.0] - 2026-12-26
+
+- Add `gemini_web_research` with explicit plan, status, confirm and report operations. Reuse the existing queue, draft checks and tab locks. Resume by URL without replaying prompts or confirmation clicks.
+- Read a completed, already-open Deep Research panel with `gemini_web_read_chat` and `research_report: true`. Require a unique conversation tab and matching last-turn title. Return the report text and HTTPS sources separately, without starting a research job.
+- Exclude Gemini disclaimer paragraphs following the response toolbar and prefer the prompt content over surrounding UI labels.
+- Add opt-in `git_diff.include_untracked` (`unstaged` and `all` modes) to pack non-ignored untracked text files alongside tracked diffs with secret redaction, symlink/binary filtering, smart context ranking and verified line locations.
+- Support `result_check` (`json_object` and `verified_review`) directly on `gemini_web_task_start` and `gemini_web_ask` (both `task` and `sync` modes), retaining the raw reply and parsed review diagnostics on `RESULT_CHECK_FAILED`.
+- Align `gemini_web_status` with multi-tab readiness selection (skipping still-loading tabs without bypassing login or verification gates) and return structured diagnostics on unsupported or unverified CDP listeners.
+- Harden `scripts/launch-gemini-browser.ps1` against reparse-point `-ProfileDir` paths and `/app/download` URLs.
+- Walk all ancestor prefixes of `GEMINI_METRICS_FILE` against directory junctions before atomic metric writes, and report `result_check_failures` and `submission_unconfirmed_requests` rates in `gemini_web_metrics`.
+
 ## [3.10.0] - 2026-12-26
 
 - Support `result_check: "verified_review"` and `context_mode: "smart"` in `gemini_web_delegate`. Verify final review findings against the immutable pre-dispatch snapshot while keeping upstream analyses unconstrained, and return single-stage outputs immediately when completed within `wait_seconds`.

@@ -218,4 +218,18 @@ test("Windows install, upgrade, preserved configuration and rollback", { skip: p
   assert.ok(!fs.existsSync(path.join(geminiHome, "edge-gemini-sessions.json.tasks")));
   assert.ok(!fs.existsSync(path.join(geminiHome, "edge-gemini-sessions.json.lock")));
   assert.ok(fs.existsSync(path.join(geminiHome, "edge-gemini-profile")));
+
+  // Verify launch-gemini-browser.ps1 rejects /app/download and junction profile paths without launching a browser.
+  const launcher = path.join(root, "scripts", "launch-gemini-browser.ps1");
+  const profLink = path.join(dir, "profile-junction");
+  fs.symlinkSync(path.join(geminiHome, "edge-gemini-profile"), profLink, "junction");
+  for (const suffix of ["app/download", "u/1/app/download/", "app/Download"]) {
+    const badUrlLaunch = spawnSync(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+      launcher, "-Url", "https://gemini.google.com/" + suffix, "-ProfileDir", profLink], options);
+    assert.notEqual(badUrlLaunch.status, 0);
+    assert.match(badUrlLaunch.stderr, /Expected an HTTPS Gemini/);
+  }
+  const badProfLaunch = spawnSync(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    launcher, "-ProfileDir", profLink, "-Port", "1"], options);
+  assert.notEqual(badProfLaunch.status, 0);
 });

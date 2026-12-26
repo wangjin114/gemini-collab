@@ -12,9 +12,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.10.0"><img src="https://img.shields.io/badge/v3.10.0-111827?style=flat-square&labelColor=090D16" alt="v3.10.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.11.0"><img src="https://img.shields.io/badge/v3.11.0-111827?style=flat-square&labelColor=090D16" alt="v3.11.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
-  <a href="#技术参考"><img src="https://img.shields.io/badge/14%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="14 MCP Tools" /></a>
+  <a href="#技术参考"><img src="https://img.shields.io/badge/15%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="15 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v3.10.0** 为 `gemini_web_delegate` 新增快照级 `verified_review` 位置核验与 `smart` 上下文排序去重，为 `gemini_web_list_chats` 增加 `project_root` 跨项目会话隐私隔离，修复实盘提问节点无障碍前缀与多账号会话链接提取，并为状态截图路径与 `uninstall.ps1` 补齐同级原子安全防护。[查看完整更新](./CHANGELOG.md)
+> **v3.11.0** 新增 `git_diff.include_untracked` 未跟踪新文件脱敏打包与行号核验，为 `gemini_web_task_start` 与 `gemini_web_ask` 补齐统一的 `result_check` 校验，支持 `gemini_web_status` 多标签就绪选择、浏览器启动器重解析点防护以及结果校验/提交未确认率统计。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -135,7 +135,7 @@ flowchart TB
     subgraph LOCAL["本地主控层（Antigravity + MCP）"]
         direction LR
         AGY["Antigravity<br/>本地唯一写手 · 终端 · 测试 · Git"]
-        MCP["gemini-collab_edge MCP<br/>14 个工具 · 单例 CDP 复用"]
+        MCP["gemini-collab_edge MCP<br/>15 个工具 · 单例 CDP 复用"]
         PACK["context-packer.mjs<br/>git_diff · 行切片 · 密钥脱敏"]
         STORE["session-store.mjs · task-queue.mjs<br/>会话绑定 · 任务调度"]
         AGY <--> MCP
@@ -156,7 +156,7 @@ flowchart TB
 </details>
 
 <details>
-<summary><strong>全部 14 个 MCP 工具（<code>gemini-collab_edge</code>）</strong></summary>
+<summary><strong>全部 15 个 MCP 工具（<code>gemini-collab_edge</code>）</strong></summary>
 
 <br />
 
@@ -166,18 +166,28 @@ flowchart TB
 | `gemini_web_metrics` | 最近 100 次请求的匿名耗时分位数、冷热启动对比、模型与任务类型分布、慢响应/首字超时率、失败阶段分布与可选持久化状态 | — |
 | `gemini_web_status` | 检查 Edge 状态、登录态、当前模型、标签数、任务数与可选截图 | `screenshot_path` |
 | `gemini_web_launch` | 拉起或复用专属隔离 Chrome 或 Edge 窗口 | `url`, `browser`（`auto`/`edge`/`chrome`） |
-| `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
+| `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `result_check`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
 | `gemini_web_delegate` | 根据目标制定分工计划，预览或执行协作任务 | `prompt`, `plan_only`, `policy`, `strategy`, `expected_strategy`, `max_calls`, `project_root`, `context_mode`, `context_files`, `git_diff`, `result_check` |
 | `gemini_web_batch_start` | 一次提交 2–10 项任务，可指定依赖和结果校验 | `tasks`, `wait_seconds` |
 | `gemini_web_task_status` | 轮询单项或整批进度，最长等待 25 秒，也可以列出近期任务 | `task_id` 或 `batch_id`, `wait_seconds` |
 | `gemini_web_task_cancel` | 取消单项或整个批次 | `task_id` 或 `batch_id` |
 | `gemini_web_ask` | 提问入口（默认 `mode: "task"` 走非阻塞后台任务模式；仅显式传 `mode: "sync"` 时单次阻塞等待） | 同上 + `mode`（`task` 默认 / `sync`） |
 | `gemini_web_list_chats` | 按关键词检索侧边栏历史对话与当前作用域 `session_key` | `project_root`, `keyword`, `limit` |
-| `gemini_web_read_chat` | 按链接或 `session_key` 回读最近多轮纯净 Markdown | `conversation_url`, `session_key`, `project_root`, `max_turns` |
+| `gemini_web_read_chat` | 回读最近多轮 Markdown。传入 `research_report: true` 和会话链接或已绑定的会话键时，只读该会话唯一标签中已展开的末轮 Deep Research 成稿。`response` 返回纯文本，`sources` 返回 HTTPS 来源，不启动研究。 | `conversation_url`, `session_key`, `project_root`, `max_turns`, `research_report` |
 | `gemini_web_read_last` | 读取当前标签页最新一条回复 | — |
+| `gemini_web_research` | 生成 Deep Research 计划、查询进度、确认执行或提取报告 | `action`, `topic`, `conversation_url`, `plan_id`, `approved` |
 | `gemini_web_new_chat` | 开启新对话并可选清空指定 `session_key` 绑定 | `session_key`, `project_root` |
 
 内置 `preset` 模板包括 `draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`review_structured`、`arch_critique`、`bug_diagnosis`、`multimodal_ui` 和 `generate_image`。
+
+#### Deep Research 深度研究
+
+1. 获得调研授权后，传入 `{"action":"plan","topic":"比较不同版本 MCP 协议的任务恢复机制"}`。插件会在新会话向 Gemini 发送最多 4,000 个字符，可能消耗额度。网页可能自行进入研究阶段。保留返回的 `conversation_url`。
+2. 用 `status` 和原会话链接查询。`planning` 和 `researching` 分别表示拟定计划和研究中。插件根据页面提示返回 `stage`，区分检索（`searching`）、撰写（`writing`）和阶段未明（`in_progress`）。来源数只统计面板已显示的链接，可能暂时为零。每次查询结束即释放队列名额。
+3. 仅在 `awaiting_confirmation` 时核对计划。获得执行授权后，向 `confirm` 传入原链接、当前 `plan_id` 和 `approved: true`。确认码绑定当前标签页，十分钟内单次有效。`confirmation_sent` 表示已点击，需再查状态核实结果。
+4. 遇到 `report_card` 或 `completed` 时，调用 `report`，按需展开末轮研究卡片并读取 `response` 正文与 `sources` 来源。仅读取已打开的面板可使用 `gemini_web_read_chat`。
+
+重启后用原链接调用 `status`，已关闭的会话可以重新打开。断线后不要自动重发选题或重复确认。如果没有拿到会话链接，先核对 Gemini 历史。插件不把研究正文写入本地状态文件。
 
 #### 自动委派与多阶段协作
 
@@ -236,7 +246,7 @@ flowchart TB
 
 - 显式传入的 `ui_mode`、`model` 与固定 `thinking_level` 始终优先于 `routing_mode: "auto"`。已绑定会话保持原有 `ui_mode` 不变（未加 `new_chat: true` 却传入冲突 `ui_mode` 时返回 `UI_MODE_LOCKED_BY_SESSION`），且单次自动路由选中的模型不会污染后续手动轮次的默认偏好。
 - `completion_method` 为 `verified_actions` 时，插件已观察到本轮生成，核对了提问和完成按钮，并等待正文和按钮稳定至少 800 毫秒。信号不足、含附件或重连后使用 `stable_text`，至少等待 2400 毫秒。网页变化只触发复查，不会重发。
-- 无参数调用 `gemini_web_metrics`。每个结束的请求只计一次，轮询不重复计数。除总体阶段 P50/P95 与 `overhead_ms` 外，v3.7.0 新增 `rates`（慢响应率 `slow_response_rate`、首字超时率 `first_text_timeout_rate`）、`startup`（冷启动 `cold` 与热启动 `warm` 分组）、`breakdowns`（按模型、思考等级、界面模式、任务类型聚合）以及 `failures`（失败阶段、原因与错误码分布）。
+- 无参数调用 `gemini_web_metrics`。每个结束的请求只计一次，轮询不重复计数。除总体阶段 P50/P95 与 `overhead_ms` 外，指标还提供 `rates`（慢响应率 `slow_response_rate`、首字超时率 `first_text_timeout_rate`、结果校验失败率 `result_check_failure_rate`、提交未确认率 `submission_unconfirmed_rate`）、`startup`（冷启动 `cold` 与热启动 `warm` 分组）、`breakdowns`（按模型、思考等级、界面模式、任务类型聚合）以及 `failures`（失败阶段、原因与错误码分布）。
 - 排队失败计入失败总数，冷热启动分组均排除这些请求。统计数据默认仅保存在内存中。配置 `GEMINI_METRICS_FILE` 后，可通过跨进程锁将最近 100 条纯数值与白名单枚举记录匿名持久化到磁盘，绝不写入提示词、路径、链接或回复内容。
 
 #### v3.5.0 项目审查
@@ -261,7 +271,7 @@ flowchart TB
 - `project_root` 按工作树、分支和 `session_key`（默认 `default`）隔离会话。分离 HEAD 时按提交区分。回读与重置也要传相同参数。不能同时指定 `conversation_url`。附件和文件必须在项目内，`git_diff.cwd` 必须指向该根目录。排队期间切换分支会触发 `PROJECT_CHANGED`。
 - 在单个任务的 `context_packing` 中核对 `included_files`、`reused_files`、`skipped_files` 和 `context_chars`。审查结果包含 `review.summary` 和 `review.findings`，每条问题有 `severity`、`file`、`line`、`issue` 和 `fix`。格式不合规时保留原文并返回 `review_warning: "INVALID_REVIEW_FORMAT"`，不能据此判定没有问题。
 - 行号从 1 开始，包含首尾。倒序、越界和空片段记入 `skipped_files`。
-- `review.findings[].location_verified` 核对本轮完整发送或复用的文件片段，以及未截断 Git 差异中新文件一侧的行号。行号为 `null` 时只核对文件。无法核对时保留原文并返回 `UNVERIFIED_REVIEW_LOCATION`。位置匹配不能证明问题成立。
+- `review.findings[].location_verified` 核对本轮完整发送或复用的文件片段，以及未截断 Git 差异中新文件一侧的行号（在 `unstaged` 或 `all` 模式下开启 `git_diff.include_untracked: true` 时同样覆盖未忽略的新建文件）。行号为 `null` 时只核对文件。无法核对时保留原文并返回 `UNVERIFIED_REVIEW_LOCATION`（启用 `result_check: "verified_review"` 时标记为 `RESULT_CHECK_FAILED`）。位置匹配不能证明问题成立。
 - `custom_template` 接收最多 4,000 个字符的纯文本指令，使用与提示词相同的脱敏规则。仅提供允许发往 Gemini 的内容。
 
 #### 排队与重启

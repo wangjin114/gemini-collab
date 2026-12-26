@@ -51,6 +51,46 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
   await context.route("**/*", route => route.fulfill({ contentType: "text/html", body: html }));
   const page = await context.newPage();
   await page.goto(home);
+  await page.evaluate(() => document.body.insertAdjacentHTML("beforeend",
+    '<user-query>Label<span data-testid="user-prompt-content">Check JSON</span></user-query>' +
+    '<model-response><p>{"ok":true}</p><div data-testid="chat-response-action-bar"></div>' +
+    '<p>Gemini 是一款 AI 工具，其回答未必正确无误。</p></model-response>'));
+  const snapshot = await edge.extractTurns(page);
+  assert.equal(snapshot.text, '{"ok":true}');
+  assert.equal(snapshot.turns[0].user, "Check JSON");
+  // A completed report hides the editor. Read only the visible, matched
+  // report body, never the plan, progress log or a previous turn's panel.
+  await page.goto(home + "/research");
+  await page.evaluate(() => {
+    document.body.innerHTML = `<model-response><span data-test-id="canvas-artifact-title">Title</span></model-response>
+      <div data-testid="side-panel-deep-research-content">
+        <h1 data-testid="deep-research-report-title">Title</h1>
+        <div data-inline-copy-host><h1>Report</h1><p>Result</p></div>
+        <div data-testid="thought-accordion">progress</div>
+        <a data-testid="source-card-0" href="https://example.org/ref">Source</a>
+        <a data-testid="source-card-1" href="javascript:void(0)">Invalid</a>
+      </div>`;
+  });
+  const readReport = () => edge.readResearchReport(page, home + "/research");
+  const report = await readReport();
+  assert.equal(report.ok, true);
+  assert.match(report.response, /Report\s+Result$/);
+  assert.deepEqual(report.sources, ["https://example.org/ref"]);
+  await page.evaluate(() => document.querySelector("h1").textContent = "Other");
+  assert.equal((await readReport()).error, "RESEARCH_REPORT_MISMATCH");
+  await page.evaluate(() => {
+    document.querySelector("h1").textContent = "Title";
+    document.querySelector("[data-inline-copy-host]").dataset.testid = "deep-research-in-progress-banner";
+  });
+  assert.equal((await readReport()).error, "RESEARCH_IN_PROGRESS");
+  await page.evaluate(() => document.body.insertAdjacentHTML("beforeend", "<button>Sign in</button>"));
+  assert.equal((await readReport()).error, "LOGIN_REQUIRED");
+  await assert.rejects(edge.readResearchReport(page, home + "/other"), /CONVERSATION_MISMATCH/);
+  await assert.rejects(edge.acquireGeminiTab(browser, {
+    targetUrl: home + "/other", existingOnly: true,
+  }), /RESEARCH_PANEL_NOT_OPEN/);
+  assert.equal(context.pages().length, 1);
+  await page.goto(home);
   const editor = page.locator(".ql-editor");
   const prompt = "1 到 100 中有几个数是 3 或 5 的倍数？";
   const run = (value = prompt) => edge.executePromptOnPage({ page, prompt: value,
@@ -153,13 +193,13 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
   fs.mkdirSync(repoDir);
   const { execFileSync } = await import("node:child_process");
   execFileSync("git", ["init", "-q", repoDir], { windowsHide: true });
+  execFileSync("git", ["-C", repoDir, "-c", "user.name=T", "-c", "user.email=t@local", "commit", "--allow-empty", "-qm", "init"], { windowsHide: true });
   fs.writeFileSync(path.join(repoDir, "sample.js"), "export const x = 1;\n");
   const reviewWorkflow = await api.handleDelegate({
-    prompt: "审查 sample.js",
+    prompt: "审查新文件 sample.js",
     policy: "review-only",
     project_root: repoDir,
-    context_mode: "smart",
-    context_files: ["sample.js:1-1", "sample.js:1-1"],
+    git_diff: { cwd: repoDir, mode: "all", include_untracked: true },
     result_check: "verified_review",
     wait_seconds: 20,
   }, send);

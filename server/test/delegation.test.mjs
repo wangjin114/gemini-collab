@@ -405,4 +405,26 @@ test("delegated verified_review validates against the immutable snapshot and sma
   assert.equal(singleDone.response, validFinding);
   assert.equal(singleDone.conversation_url, "https://gemini.google.com/app/single1");
   assert.equal(singleDone.review.findings[0].location_verified, true);
+
+  // Brand-new untracked file reviewed through git_diff.include_untracked=true with verified_review.
+  const untrackedRepo = path.join(dir, "untracked-delegate");
+  fs.mkdirSync(untrackedRepo);
+  execFileSync("git", ["init", "-q", untrackedRepo], { windowsHide: true });
+  execFileSync("git", ["-C", untrackedRepo, "-c", "user.name=T", "-c", "user.email=t@local", "commit", "--allow-empty", "-qm", "init"], { windowsHide: true });
+  fs.writeFileSync(path.join(untrackedRepo, "fresh.js"), "export function parse(v) {\n  return JSON.parse(v);\n}\n");
+  const untrackedFinding = JSON.stringify({
+    summary: "Unhandled JSON.parse throw",
+    findings: [{ severity: "medium", file: "fresh.js", line: 2, issue: "Throws on malformed input", fix: "Wrap in try/catch" }],
+  });
+  const untrackedRun = await handleDelegate({
+    prompt: "审查新模块 fresh.js 的异常处理",
+    policy: "review-only",
+    project_root: untrackedRepo,
+    git_diff: { cwd: untrackedRepo, mode: "all", include_untracked: true },
+    result_check: "verified_review",
+    wait_seconds: 4,
+  }, async ({ taskRef }) => success(taskRef.item_id === "synthesis" ? untrackedFinding : "analysis note"));
+  assert.equal(untrackedRun.status, "completed");
+  const untrackedFinal = await fetchTask(untrackedRun.final_task_id);
+  assert.equal(untrackedFinal.review.findings[0].location_verified, true);
 });
