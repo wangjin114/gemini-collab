@@ -167,25 +167,31 @@ export function validateSafeFilePath(filePath, projectRoot) {
     return { safe: false, reason: `File not found: ${resolved}` };
   }
   let realPath = resolved;
+  let nativeRealPath = resolved;
   try {
-    realPath = fs.realpathSync.native(resolved);
+    realPath = fs.realpathSync(resolved);
+    nativeRealPath = fs.realpathSync.native(resolved);
   } catch {
     return { safe: false, reason: `Unable to resolve real path: ${resolved}` };
   }
-  if (hasGitSegment(realPath)) return { safe: false, reason: "Blocked Git metadata path (resolved target)" };
-  if (realProjectRoot && !inProject(realProjectRoot, realPath)) return { safe: false, reason: "Outside project or Git metadata" };
-  const realBlock = isBlockedNameOrDir(realPath);
+  if (hasGitSegment(realPath) || hasGitSegment(nativeRealPath)) {
+    return { safe: false, reason: "Blocked Git metadata path (resolved target)" };
+  }
+  if (realProjectRoot && !inProject(realProjectRoot, nativeRealPath)) {
+    return { safe: false, reason: "Outside project or Git metadata" };
+  }
+  const realBlock = isBlockedNameOrDir(realPath) || isBlockedNameOrDir(nativeRealPath);
   if (realBlock) {
     return {
       safe: false,
       reason: `${realBlock} (detected via resolved symlink target)`,
     };
   }
-  const stat = fs.statSync(realPath);
+  const stat = fs.statSync(nativeRealPath);
   if (!stat.isFile()) {
     return { safe: false, reason: `Not a regular file: ${realPath}` };
   }
-  return { safe: true, resolved: realPath, size: stat.size };
+  return { safe: true, resolved: realPath, nativeResolved: nativeRealPath, size: stat.size };
 }
 
 export function redactSecrets(input) {
@@ -298,7 +304,7 @@ export function packContextFiles(specs = [], maxTotalChars = 48000, {
       skippedFiles.push({ spec: rawSpec, reason: check.reason });
       continue;
     }
-    const identity = JSON.stringify([check.resolved, startLine, endLine]);
+    const identity = JSON.stringify([check.nativeResolved || check.resolved, startLine, endLine]);
     if (contextMode !== "full" && seen.has(identity)) continue;
     seen.add(identity);
     if (check.size > 512 * 1024) {
@@ -339,7 +345,9 @@ export function packContextFiles(specs = [], maxTotalChars = 48000, {
     const redacted = redactSecrets(content);
     totalRedactions += redacted.redaction_count;
 
-    const label = canonicalRoot ? path.relative(canonicalRoot, check.resolved).split(path.sep).join("/") : check.resolved;
+    const label = canonicalRoot
+      ? path.relative(canonicalRoot, check.nativeResolved || check.resolved).split(path.sep).join("/")
+      : check.resolved;
     const location = { file: label.replaceAll("\\", "/"), start: startLine ?? 1, end: endLine ?? lineCount };
     const prefix = `### File: ${path.basename(check.resolved)}${rangeLabel}\nPath: ${label}\n\`\`\`${guessLang(check.resolved)}\n`;
     const suffix = "\n```";
@@ -633,7 +641,7 @@ export async function packGitDiff(gitDiffOpts, projectRoot) {
           continue;
         }
         const safe = validateSafeFilePath(file, root);
-        if (!safe.safe || safe.size > 256 * 1024 || path.relative(file, safe.resolved)) {
+        if (!safe.safe || safe.size > 256 * 1024 || path.relative(file, safe.nativeResolved || safe.resolved)) {
           skipped++;
           continue;
         }

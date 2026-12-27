@@ -670,9 +670,11 @@ test("validateSafeFilePath blocks global .git access, redactSecrets covers moder
     if (shortDir && fs.existsSync(shortDir)) {
       const checked = pack.validateSafeFilePath("sample.js", shortDir);
       assert.equal(checked.safe, true, checked.reason);
+      assert.equal(checked.resolved, path.join(shortDir, "sample.js"));
       const packed = pack.buildComposedPrompt({ prompt: "check", contextFiles: ["sample.js"], projectRoot: shortDir });
       assert.equal(packed.snapshots.length, 1);
       assert.equal(packed.snapshots[0].file, "sample.js");
+      assert.equal(packed.includedFiles[0].path, path.join(shortDir, "sample.js"));
     }
   }
 });
