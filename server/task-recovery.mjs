@@ -40,7 +40,7 @@ export function ownerExited(pid, { owner, isPidAlive } = {}) {
   return false;
 }
 
-export function probeWindowsLivePids(pids) {
+export function probeWindowsLivePids(pids, timeoutMs = 15000) {
   const unique = [...new Set(pids.filter(pid => Number.isSafeInteger(pid) && pid > 0))];
   const results = new Map();
   if (!unique.length || process.platform !== "win32") return results;
@@ -62,7 +62,7 @@ export function probeWindowsLivePids(pids) {
   ].join("\n");
   try {
     const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-      encoding: "utf8", windowsHide: true, timeout: 5000,
+      encoding: "utf8", windowsHide: true, timeout: timeoutMs,
     });
     if (res.status !== 0 || !res.stdout?.trim()) return results;
     const parsed = JSON.parse(res.stdout.trim());
