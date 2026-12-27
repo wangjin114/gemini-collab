@@ -80,6 +80,51 @@ const FAILURE_CAUSES_SET = new Set([
 ]);
 const ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,40}$/;
 const RECORD_ID_RE = /^[0-9a-f]{12,32}$/;
+const RESEARCH_ACTIONS = Object.freeze(["plan", "status", "confirm", "report"]);
+const RESEARCH_ACTIONS_SET = new Set(RESEARCH_ACTIONS);
+
+function emptyResearchCounters() {
+  return {
+    actions: { plan: 0, status: 0, confirm: 0, report: 0 },
+    completed_reports: 0,
+    errors: {},
+  };
+}
+
+function sanitizeResearchCounters(raw) {
+  const clean = emptyResearchCounters();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return clean;
+  if (raw.actions && typeof raw.actions === "object" && !Array.isArray(raw.actions)) {
+    for (const action of RESEARCH_ACTIONS) {
+      if (isNonNegSafeInt(raw.actions[action])) clean.actions[action] = raw.actions[action];
+    }
+  }
+  if (isNonNegSafeInt(raw.completed_reports)) clean.completed_reports = raw.completed_reports;
+  if (raw.errors && typeof raw.errors === "object" && !Array.isArray(raw.errors)) {
+    for (const [code, count] of Object.entries(raw.errors)) {
+      if (ERROR_CODE_RE.test(code) && isNonNegSafeInt(count) && count > 0) {
+        clean.errors[code] = count;
+      }
+    }
+  }
+  return clean;
+}
+
+function addResearchCounters(base, delta) {
+  const merged = emptyResearchCounters();
+  for (const action of RESEARCH_ACTIONS) {
+    merged.actions[action] = (base.actions[action] || 0) + (delta.actions[action] || 0);
+  }
+  merged.completed_reports = (base.completed_reports || 0) + (delta.completed_reports || 0);
+  for (const source of [base.errors, delta.errors]) {
+    for (const [code, count] of Object.entries(source || {})) {
+      if (ERROR_CODE_RE.test(code) && isNonNegSafeInt(count) && count > 0) {
+        merged.errors[code] = (merged.errors[code] || 0) + count;
+      }
+    }
+  }
+  return merged;
+}
 
 const REVIEW_ARCH_PRESETS = new Set([
   "review_diff",
@@ -88,7 +133,7 @@ const REVIEW_ARCH_PRESETS = new Set([
   "bug_diagnosis",
   "multimodal_ui",
 ]);
-const CODING_PRESETS = new Set(["draft_code", "draft_tests", "draft_docs"]);
+const CODING_PRESETS = new Set(["draft_code", "draft_tests", "draft_docs", "patch_structured"]);
 const HIGH_THINKING_PRESETS = new Set([
   "review_diff",
   "review_structured",
@@ -503,6 +548,8 @@ function sanitizePersistedRow(raw) {
     row.cold_start = Boolean(raw.cold_start);
     row.slow_response = Boolean(raw.slow_response);
     row.first_text_timeout = Boolean(!ok && !cancelled && raw.first_text_timeout);
+    row.rate_limited = Boolean(!ok && !cancelled && raw.rate_limited);
+    row.stream_error = Boolean(!ok && !cancelled && raw.stream_error);
   }
 
   if (ok) {
@@ -537,11 +584,11 @@ function readPersistedFile(filePath, capacity) {
     assertPlainMetricsPath(filePath);
     stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
   } catch {
-    return { rows: [], warning: "METRICS_READ_FAILED" };
+    return { rows: [], research: emptyResearchCounters(), warning: "METRICS_READ_FAILED" };
   }
-  if (!stat) return { rows: [], warning: null };
+  if (!stat) return { rows: [], research: emptyResearchCounters(), warning: null };
   if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_PERSIST_BYTES) {
-    return { rows: [], warning: "METRICS_READ_FAILED" };
+    return { rows: [], research: emptyResearchCounters(), warning: "METRICS_READ_FAILED" };
   }
 
   try {
@@ -551,7 +598,7 @@ function readPersistedFile(filePath, capacity) {
       : parsed && typeof parsed === "object" && Array.isArray(parsed.records)
         ? parsed.records
         : null;
-    if (!list) return { rows: [], warning: "METRICS_READ_FAILED" };
+    if (!list) return { rows: [], research: emptyResearchCounters(), warning: "METRICS_READ_FAILED" };
     const sanitized = [];
     let dropped = false;
     for (const item of list) {
@@ -560,9 +607,12 @@ function readPersistedFile(filePath, capacity) {
       else dropped = true;
     }
     const bounded = sanitized.length > capacity ? sanitized.slice(-capacity) : sanitized;
-    return { rows: bounded, warning: dropped ? "METRICS_READ_FAILED" : null };
+    const research = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? sanitizeResearchCounters(parsed.research)
+      : emptyResearchCounters();
+    return { rows: bounded, research, warning: dropped ? "METRICS_READ_FAILED" : null };
   } catch {
-    return { rows: [], warning: "METRICS_READ_FAILED" };
+    return { rows: [], research: emptyResearchCounters(), warning: "METRICS_READ_FAILED" };
   }
 }
 
@@ -614,6 +664,8 @@ function writeFileAtomicSync(filePath, payload) {
 export class RequestMetrics {
   #rows = [];
   #pendingRows = [];
+  #research = emptyResearchCounters();
+  #pendingResearch = emptyResearchCounters();
   #capacity = DEFAULT_CAPACITY;
   #persistFile = null;
   #persistedCount = 0;
@@ -635,8 +687,26 @@ export class RequestMetrics {
     if (this.#persistFile) {
       const loaded = readPersistedFile(this.#persistFile, this.#capacity);
       this.#rows = loaded.rows;
+      this.#research = loaded.research;
       this.#persistedCount = loaded.rows.length;
       this.#warning = loaded.warning;
+    }
+  }
+
+  recordResearch(action, result = {}) {
+    if (!RESEARCH_ACTIONS_SET.has(action)) return;
+    const completedReport = action === "report" && Boolean(result?.ok) && result?.phase === "completed";
+    const errCode = result?.ok === false ? normalizeErrorCode(result?.error) : null;
+    for (const target of [this.#research, ...(this.#persistFile ? [this.#pendingResearch] : [])]) {
+      target.actions[action] += 1;
+      if (completedReport) target.completed_reports += 1;
+      if (errCode) target.errors[errCode] = (target.errors[errCode] || 0) + 1;
+    }
+    if (this.#persistFile && !this.#flushQueued) {
+      this.#flushQueued = true;
+      queueMicrotask(() => {
+        void this.flush();
+      });
     }
   }
 
@@ -691,6 +761,19 @@ export class RequestMetrics {
           (result?.error === "TIMEOUT" ||
             ((failureStage === "waiting" || failureStage === "reconnecting") &&
               failureCause === "timeout"))
+      );
+      row.rate_limited = Boolean(
+        !ok &&
+          !cancelled &&
+          (result?.wait_reason === "rate_limited" || result?.stream_diagnostics?.rate_limited)
+      );
+      row.stream_error = Boolean(
+        !ok &&
+          !cancelled &&
+          !row.rate_limited &&
+          (result?.wait_reason === "stream_error" ||
+            result?.stream_diagnostics?.state === "http_error" ||
+            result?.stream_diagnostics?.state === "network_failed")
       );
     }
 
@@ -753,17 +836,22 @@ export class RequestMetrics {
         return { ok: false, persisted_records: this.#persistedCount, warning: this.#warning };
       }
       const batch = this.#pendingRows.slice();
+      const researchDelta = sanitizeResearchCounters(this.#pendingResearch);
       const onDisk = readPersistedFile(this.#persistFile, this.#capacity);
       const merged = mergeRows(onDisk.rows, batch, this.#capacity);
+      const mergedResearch = addResearchCounters(onDisk.research, researchDelta);
       const payload = JSON.stringify({
         version: 1,
         capacity: this.#capacity,
         records: merged,
+        research: mergedResearch,
       });
       writeFileAtomicSync(this.#persistFile, payload);
       const flushedIds = new Set(batch.map((r) => r.id));
       this.#pendingRows = this.#pendingRows.filter((r) => !flushedIds.has(r.id));
+      this.#pendingResearch = emptyResearchCounters();
       this.#rows = mergeRows(merged, this.#pendingRows, this.#capacity);
+      this.#research = mergedResearch;
       this.#persistedCount = merged.length;
       this.#warning = onDisk.warning;
       return { ok: true, persisted_records: this.#persistedCount, warning: this.#warning };
@@ -794,6 +882,8 @@ export class RequestMetrics {
 
     const slowResponseRequests = nonCancelled.filter((r) => r.slow_response).length;
     const firstTextTimeoutRequests = nonCancelled.filter((r) => r.first_text_timeout).length;
+    const rateLimitedRequests = nonCancelled.filter((r) => r.rate_limited).length;
+    const streamErrorRequests = nonCancelled.filter((r) => r.stream_error).length;
     const resultCheckFailures = failedRows.filter((r) => r.error_code === "RESULT_CHECK_FAILED").length;
     const submissionUnconfirmedRequests = failedRows.filter((r) => r.error_code === "SUBMISSION_UNCONFIRMED").length;
 
@@ -823,6 +913,10 @@ export class RequestMetrics {
         slow_response_rate: ratio(slowResponseRequests, nonCancelled.length),
         first_text_timeout_requests: firstTextTimeoutRequests,
         first_text_timeout_rate: ratio(firstTextTimeoutRequests, nonCancelled.length),
+        rate_limited_requests: rateLimitedRequests,
+        rate_limited_rate: ratio(rateLimitedRequests, nonCancelled.length),
+        stream_error_requests: streamErrorRequests,
+        stream_error_rate: ratio(streamErrorRequests, nonCancelled.length),
         result_check_failures: resultCheckFailures,
         result_check_failure_rate: ratio(resultCheckFailures, nonCancelled.length),
         submission_unconfirmed_requests: submissionUnconfirmedRequests,
@@ -843,6 +937,7 @@ export class RequestMetrics {
         by_cause: countBy(failedRows, "failure_cause"),
         by_error: countBy(failedRows, "error_code"),
       },
+      research: sanitizeResearchCounters(this.#research),
       persistence: {
         enabled: Boolean(this.#persistFile),
         persisted_records: this.#persistedCount,

@@ -65,7 +65,10 @@ test("research plans, explicit one-shot confirmation, reconnect and report", { s
   assert.notEqual(changed.plan_id, plan.plan_id);
   const button = page.locator('[data-testid="confirm-button"]');
   await button.evaluate(el => el.disabled = true);
-  assert.equal((await confirm(changed.plan_id)).ok, false);
+  const disabledRes = await confirm(changed.plan_id);
+  assert.equal(disabledRes.ok, false);
+  assert.equal(disabledRes.error, "RESEARCH_PLAN_NOT_READY");
+  assert.equal(disabledRes.reason, "confirm_button_disabled");
   await button.evaluate(el => el.disabled = false);
   assert.deepEqual(await counts(), [1, 0]);
   const next = await status();
@@ -120,4 +123,73 @@ test("external confirmation wins, status never starts research, report opens onl
   assert.deepEqual(await page.evaluate(() => [window.sends, window.starts, window.opens]), [1, 0, 0]);
   assert.equal((await action("report")).response, "Recovered");
   assert.deepEqual(await page.evaluate(() => [window.sends, window.starts, window.opens]), [1, 0, 1]);
+});
+
+test("post-confirm startup, single-turn open panel and safe status refresh recover cleanly", { skip: process.env.TEST_EDGE !== "1" }, async t => {
+  const { browser, ctx, runResearch } = await fixture(t);
+  const page = await ctx.newPage();
+  let loads = 0;
+  await ctx.unroute("**/*");
+  await ctx.route("**/*", route => {
+    loads++;
+    const body = loads >= 2
+      ? `<!doctype html><meta charset="utf-8">
+         <div class="ql-editor" contenteditable="true" role="textbox"></div>
+         <script>
+           setTimeout(() => {
+             document.body.insertAdjacentHTML("beforeend", '<user-query>Topic</user-query><model-response><section data-test-id="deep-research-confirmation"><div data-testid="research-steps"><div data-testid="step-description-0">Fresh step</div></div><button data-testid="confirm-button">Start research</button></section></model-response>');
+           }, 250);
+         </script>`
+      : `<!doctype html><meta charset="utf-8">
+         <div class="ql-editor" contenteditable="true" role="textbox"></div>
+         <user-query>Topic</user-query>
+         <model-response><section data-test-id="deep-research-confirmation"><div data-testid="research-steps">Old</div><button data-testid="confirm-button">Start research</button></section></model-response>
+         <user-query>Start research</user-query>
+         <model-response><span data-testid="chat-turn-thinking">...</span></model-response>
+         <button data-testid="stop-button">Stop</button>`;
+    return route.fulfill({ contentType: "text/html", body });
+  });
+  await page.goto(url);
+  // Post-confirm transition before canvas-artifact-card renders must report researching/starting.
+  const starting = await runResearch(browser, { action: "status", conversation_url: url });
+  assert.equal(starting.ok, true);
+  assert.equal(starting.phase, "researching");
+  assert.equal(starting.stage, "starting");
+
+  // Refresh must refuse to reload if a draft is present in the editor.
+  await page.locator(".ql-editor").fill("unsaved draft");
+  const blocked = await runResearch(browser, { action: "status", conversation_url: url, refresh: true });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, "DRAFT_PRESENT");
+  assert.equal(loads, 1);
+
+  // With empty editor, refresh reloads once and exposes the newly rendered plan cleanly.
+  await page.locator(".ql-editor").fill("");
+  const refreshed = await runResearch(browser, { action: "status", conversation_url: url, refresh: true });
+  assert.equal(refreshed.ok, true);
+  assert.equal(refreshed.phase, "awaiting_confirmation");
+  assert.equal(refreshed.refreshed, true);
+  assert.match(refreshed.plan, /Fresh step/);
+  assert.equal(loads, 2);
+
+  // Single-turn direct Deep Research panel (without prior confirmation turn) is recognized when open.
+  await page.evaluate(() => {
+    document.body.innerHTML = `
+      <user-query>Direct topic</user-query>
+      <model-response><div data-test-id="canvas-artifact-card"><span data-test-id="canvas-artifact-title">Direct Report</span></div></model-response>
+      <div data-test-id="side-panel-deep-research-content">
+        <h1 data-test-id="deep-research-report-title">Direct Report</h1>
+        <div data-inline-copy-host><h2>Findings</h2><p>Verified directly.</p></div>
+        <a data-test-id="source-card-0" href="https://example.org/a">A</a>
+        <a data-test-id="source-card-1" href="https://example.org/a">A dup</a>
+      </div>`;
+  });
+  const directStatus = await runResearch(browser, { action: "status", conversation_url: url });
+  assert.equal(directStatus.ok, true);
+  assert.equal(directStatus.phase, "completed");
+  assert.equal(directStatus.source_count, 1);
+  const directReport = await runResearch(browser, { action: "report", conversation_url: url });
+  assert.equal(directReport.ok, true);
+  assert.match(directReport.response, /## Findings/);
+  assert.deepEqual(directReport.sources, ["https://example.org/a"]);
 });

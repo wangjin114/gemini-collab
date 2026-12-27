@@ -17,6 +17,8 @@ import { TabLocks } from "./tab-locks.mjs";
 import { TaskQueue } from "./task-queue.mjs";
 import { researchTool, validResearchRequest, runResearch } from "./research.mjs";
 import { checkProject, previousContext, projectSession, rememberContext, scopeRequest } from "./collaboration.mjs";
+import { verifyStructuredPatch } from "./patch-verifier.mjs";
+import { saveTurnImages, validateSafeAssetDir, validateSafePrefix } from "./asset-extractor.mjs";
 
 import {
   BROWSER_PREFERENCE,
@@ -41,6 +43,7 @@ import {
   isEdgeConnected,
   launchDedicatedEdge,
   listSidebarChats,
+  readCanvasArtifact,
   readResearchReport,
   resolveBrowserAndProfile,
   runDoctorDiagnostics,
@@ -70,6 +73,7 @@ import {
   queueSummary,
   recoverInterruptedTasks,
   serializeTask,
+  subscribeTaskProgress,
   updateTask,
   upsertSession,
 } from "./session-store.mjs";
@@ -82,7 +86,10 @@ const DEFAULT_CALL_MODE =
 
 const REQUEST_ERRORS = new Set([
   "HANDOFF_TOO_LARGE", "EMPTY_HANDOFF", "DELEGATION_CONTEXT_INCOMPLETE", "SENSITIVE_CONTEXT",
-  "INVALID_RESULT_CHECK", "INVALID_SCREENSHOT_PATH",
+  "INVALID_RESULT_CHECK", "INVALID_SCREENSHOT_PATH", "INVALID_BROWSER", "INVALID_PROFILE_DIR",
+  "INVALID_ASSET_DIR", "INVALID_ASSET_PREFIX", "INVALID_READ_OPTIONS",
+  "CANVAS_PANEL_NOT_OPEN", "CANVAS_ARTIFACT_MISMATCH", "CANVAS_ARTIFACT_IN_PROGRESS", "CANVAS_ARTIFACT_NOT_READY",
+  "NO_GENERATED_IMAGES", "NO_VALID_IMAGES_SAVED",
   "INVALID_PROJECT_ROOT", "PROJECT_CHANGED", "PROJECT_URL_CONFLICT", "RESERVED_SESSION_KEY",
   "INVALID_CONTEXT_OPTIONS", "DIFF_FAILED",
   "INVALID_ROUTING_MODE", "UI_MODE_LOCKED_BY_SESSION",
@@ -498,6 +505,13 @@ async function runSessionRequest({
         if (review.findings.some(f => !f.location_verified)) result.review_warning = "UNVERIFIED_REVIEW_LOCATION";
       } else result.review_warning = "INVALID_REVIEW_FORMAT";
     }
+    if (result.ok && preset === "patch_structured") {
+      const patch = verifyStructuredPatch(result.response, composed.snapshots);
+      if (patch) {
+        result.patch = patch;
+        if (patch.warning) result.patch_warning = patch.warning;
+      } else result.patch_warning = "INVALID_PATCH_FORMAT";
+    }
     return {
       ...result,
       requested_thinking: effectiveThinking,
@@ -676,6 +690,7 @@ export async function handleStatus({ screenshot_path } = {}) {
     cdp_endpoint: CDP_BASE,
     profile_dir: resolved.profileDir,
     defaults: {
+      routing_mode: DEFAULT_ROUTING_MODE,
       ui_mode: DEFAULT_UI_MODE,
       model: DEFAULT_MODEL,
       thinking_level: DEFAULT_THINKING,
@@ -690,6 +705,13 @@ export async function handleStatus({ screenshot_path } = {}) {
 }
 
 async function handleLaunch({ url, browser: requestedBrowser } = {}) {
+  if (requestedBrowser !== undefined && !["auto", "edge", "chrome"].includes(requestedBrowser)) {
+    return {
+      ok: false,
+      error: "INVALID_BROWSER",
+      message: "browser must be 'auto', 'edge', or 'chrome'.",
+    };
+  }
   if (url) requireGemini(url);
   const launchInfo = await launchDedicatedEdge(
     url || GEMINI_HOME_URL,
@@ -730,8 +752,9 @@ async function prepareRequest(args) {
     throw new Error("INVALID_THINKING_LEVEL");
   }
   if (args.result_check !== undefined &&
-      (!["json_object", "verified_review"].includes(args.result_check) ||
-        (args.result_check === "verified_review" && args.preset !== "review_structured"))) {
+      (!["json_object", "verified_review", "verified_patch"].includes(args.result_check) ||
+        (args.result_check === "verified_review" && args.preset !== "review_structured") ||
+        (args.result_check === "verified_patch" && args.preset !== "patch_structured"))) {
     throw new Error("INVALID_RESULT_CHECK");
   }
   const scoped = await scopeRequest(args);
@@ -765,14 +788,14 @@ function createQueuedTask(args, batch) {
   }, batch);
 }
 
-async function batchStatus(tasks, seconds) {
+async function batchStatus(tasks, seconds, onProgress) {
   if (!tasks.length) return { ok: false, error: "BATCH_NOT_FOUND" };
   const wait = Math.min(Math.max(Number(seconds) || 0, 0), 25);
-  await Promise.all(tasks.map(t => waitForTask(t, wait)));
+  await Promise.all(tasks.map(t => waitForTask(t, wait, onProgress)));
   return summarizeBatch(tasks);
 }
 
-export async function handleBatchStart(args = {}, run = runSessionRequest) {
+export async function handleBatchStart(args = {}, run = runSessionRequest, onProgress = null) {
   let prepared;
   try {
     const invalid = validateBatch(args);
@@ -784,10 +807,10 @@ export async function handleBatchStart(args = {}, run = runSessionRequest) {
   } catch (err) {
     return { ok: false, error: requestError(err, "INVALID_BATCH") };
   }
-  return dispatchPrepared(prepared, args.wait_seconds, run);
+  return dispatchPrepared(prepared, args.wait_seconds, run, undefined, onProgress);
 }
 
-export async function handleDelegate(args = {}, run = runSessionRequest) {
+export async function handleDelegate(args = {}, run = runSessionRequest, onProgress = null) {
   const preview = planDelegation(args);
   if (!preview.ok || args.plan_only || !preview.plan.calls) return preview;
   const { plan } = preview;
@@ -811,11 +834,11 @@ export async function handleDelegate(args = {}, run = runSessionRequest) {
       queue_timeout_seconds: args.queue_timeout_seconds,
     },
   }));
-  const result = await dispatchPrepared(prepared, args.wait_seconds, run, snapshot);
+  const result = await dispatchPrepared(prepared, args.wait_seconds, run, snapshot, onProgress);
   return { ...result, plan, dispatched: Boolean(result.final_task_id) };
 }
 
-async function dispatchPrepared(prepared, waitSeconds, run, snapshot) {
+async function dispatchPrepared(prepared, waitSeconds, run, snapshot, onProgress = null) {
   const tasks = [];
   const batchId = prepared.length > 1 ? "gwb_" + randomUUID() : null;
   try {
@@ -852,14 +875,23 @@ async function dispatchPrepared(prepared, waitSeconds, run, snapshot) {
               res.review_warning = "INVALID_REVIEW_FORMAT";
             }
           }
+          if (res.ok && task.result_check === "verified_patch") {
+            const patch = verifyStructuredPatch(res.response, snapshot.snapshots);
+            if (patch) {
+              res.patch = patch;
+              if (patch.warning) res.patch_warning = patch.warning;
+            } else {
+              res.patch_warning = "INVALID_PATCH_FORMAT";
+            }
+          }
           return res;
         }
       : run;
     trackResult(task, runGeminiRequest(request, worker, dependencies));
   }
-  if (batchId) return batchStatus(tasks, waitSeconds);
+  if (batchId) return batchStatus(tasks, waitSeconds, onProgress);
   const [task] = tasks;
-  await waitForTask(task, waitSeconds);
+  await waitForTask(task, waitSeconds, onProgress);
   return {
     ok: !["failed", "login_required"].includes(task.status), status: task.status,
     task_id: task.task_id, final_task_id: task.task_id, error: task.error,
@@ -868,6 +900,7 @@ async function dispatchPrepared(prepared, waitSeconds, run, snapshot) {
       response_chars: task.response_chars,
       conversation_url: task.conversation_url,
       ...(task.details?.review ? { review: task.details.review } : {}),
+      ...(task.details?.patch ? { patch: task.details.patch } : {}),
     } : {}),
   };
 }
@@ -877,7 +910,7 @@ function validQueueOptions({ priority = "normal", queue_timeout_seconds = 0 }) {
     Number.isInteger(queue_timeout_seconds) && queue_timeout_seconds >= 0 && queue_timeout_seconds <= 3600;
 }
 
-export async function handleTaskStart(args = {}) {
+export async function handleTaskStart(args = {}, onProgress = null) {
   if (!args.prompt || !String(args.prompt).trim()) {
     return {
       ok: false,
@@ -911,7 +944,7 @@ export async function handleTaskStart(args = {}) {
     dedicated_tab: args.dedicated_tab ?? true,
     taskRef: task,
   }));
-  await waitForTask(task, waitSec);
+  await waitForTask(task, waitSec, onProgress);
   if (task.status === "running" && !task.message) {
     updateTask(task.task_id, {
       message: "Task running in background. Poll gemini_web_task_status with task_id until completed.",
@@ -938,6 +971,9 @@ function trackResult(task, work) {
         requested_thinking: res.requested_thinking ?? task.requested_thinking,
         review: res.review,
         review_warning: res.review_warning,
+        patch: res.patch,
+        patch_warning: res.patch_warning,
+        stream_diagnostics: res.stream_diagnostics,
         context_packing: res.context_packing,
         attachments_summary: res.attachments_summary,
         rejected_attachments: res.rejected_attachments,
@@ -1003,7 +1039,7 @@ function trackResult(task, work) {
 
 // Defaults to non-blocking task mode unless mode="sync" (or a custom test runner) is supplied.
 // In sync mode, a soft deadline hands off the original worker with its existing lease without resending.
-export function handleAsk(args = {}, run = runGeminiRequest) {
+export function handleAsk(args = {}, run = runGeminiRequest, onProgress = null) {
   const effectiveMode = args.mode ?? DEFAULT_CALL_MODE;
   if (effectiveMode !== "task" && effectiveMode !== "sync") {
     return Promise.resolve({
@@ -1013,7 +1049,7 @@ export function handleAsk(args = {}, run = runGeminiRequest) {
     });
   }
   if (run === runGeminiRequest && effectiveMode === "task") {
-    return handleTaskStart(args);
+    return handleTaskStart(args, onProgress);
   }
   if (!validQueueOptions(args)) {
     return Promise.resolve({ ok: false, error: "INVALID_QUEUE_OPTIONS" });
@@ -1046,8 +1082,10 @@ export function handleAsk(args = {}, run = runGeminiRequest) {
   return Promise.race([work, pending]);
 }
 
-async function waitForTask(task, seconds) {
+async function waitForTask(task, seconds, onProgress = null) {
+  if (onProgress && task) onProgress(task, { force: true });
   if (!task.donePromise || task.finished_ms != null || !seconds) return;
+  const unsub = onProgress ? subscribeTaskProgress(task.task_id, t => onProgress(t)) : null;
   let timer;
   try {
     await Promise.race([task.donePromise, new Promise((resolve) => {
@@ -1055,13 +1093,15 @@ async function waitForTask(task, seconds) {
     })]);
   } finally {
     clearTimeout(timer);
+    unsub?.();
+    if (onProgress && task) onProgress(task, { force: true });
   }
 }
 
-export async function handleTaskStatus({ task_id, batch_id, wait_seconds = 0 } = {}) {
+export async function handleTaskStatus({ task_id, batch_id, wait_seconds = 0 } = {}, onProgress = null) {
   if (batch_id !== undefined) {
     if (task_id !== undefined) return { ok: false, error: "AMBIGUOUS_TASK_ID" };
-    return batchStatus(getBatch(batch_id), wait_seconds);
+    return batchStatus(getBatch(batch_id), wait_seconds, onProgress);
   }
   if (!task_id) {
     return {
@@ -1081,7 +1121,7 @@ export async function handleTaskStatus({ task_id, batch_id, wait_seconds = 0 } =
   }
 
   const waitSec = Math.min(Math.max(Number(wait_seconds) || 0, 0), 25);
-  await waitForTask(task, waitSec);
+  await waitForTask(task, waitSec, onProgress);
 
   return {
     ok: !["failed", "login_required", "interrupted", "skipped"].includes(task.status),
@@ -1167,7 +1207,11 @@ export async function handleReadChat({
   session_key,
   max_turns = 1,
   research_report = false,
+  canvas_artifact = false,
 } = {}) {
+  if (research_report === true && canvas_artifact === true) {
+    return { ok: false, error: "INVALID_READ_OPTIONS", message: "Choose either research_report or canvas_artifact, not both." };
+  }
   const targetUrl = conversation_url || (session_key && getSession(session_key)?.conversation_url);
   if (session_key && !conversation_url && !isChat(targetUrl)) {
     return { ok: false, error: "SESSION_NOT_FOUND" };
@@ -1175,6 +1219,9 @@ export async function handleReadChat({
   if (targetUrl) requireGemini(targetUrl);
   if (research_report === true && !isChat(targetUrl)) {
     return { ok: false, error: "RESEARCH_CONVERSATION_REQUIRED" };
+  }
+  if (canvas_artifact === true && !isChat(targetUrl)) {
+    return { ok: false, error: "CANVAS_PANEL_NOT_OPEN", message: "Provide a conversation_url or bound session_key for canvas_artifact." };
   }
   const { browser } = await ensureEdgeConnected(false);
   if (!browser) {
@@ -1187,8 +1234,12 @@ export async function handleReadChat({
 
   let lease;
   try {
-    lease = await acquireGeminiTab(browser, { targetUrl: targetUrl || undefined, existingOnly: research_report === true });
+    lease = await acquireGeminiTab(browser, {
+      targetUrl: targetUrl || undefined,
+      existingOnly: research_report === true || canvas_artifact === true,
+    });
     if (research_report === true) return await readResearchReport(lease.page, targetUrl);
+    if (canvas_artifact === true) return await readCanvasArtifact(lease.page, targetUrl);
     if (targetUrl) {
       await waitForEditorReady(lease.page, 6000);
     }
@@ -1213,6 +1264,40 @@ export async function handleReadChat({
       response: data.text,
       turns: clampedTurns > 1 ? data.turns : undefined,
     };
+  } finally {
+    if (lease) await lease.release();
+  }
+}
+
+async function handleSaveAssets({
+  conversation_url,
+  session_key,
+  output_dir,
+  max_images = 4,
+  prefix = "gemini-image",
+} = {}) {
+  validateSafeAssetDir(output_dir);
+  validateSafePrefix(prefix);
+  const targetUrl = conversation_url || (session_key && getSession(session_key)?.conversation_url);
+  if (session_key && !conversation_url && !isChat(targetUrl)) {
+    return { ok: false, error: "SESSION_NOT_FOUND" };
+  }
+  if (targetUrl) requireGemini(targetUrl);
+  const { browser } = await ensureEdgeConnected(false);
+  if (!browser) {
+    return {
+      ok: false,
+      error: "EDGE_NOT_RUNNING",
+      message: "Dedicated Gemini Edge is not running.",
+    };
+  }
+  let lease;
+  try {
+    lease = await acquireGeminiTab(browser, { targetUrl: targetUrl || undefined });
+    if (targetUrl && lease.navigated) {
+      await waitForEditorReady(lease.page, 6000);
+    }
+    return await saveTurnImages(lease.page, targetUrl, { output_dir, max_images, prefix });
   } finally {
     if (lease) await lease.release();
   }
@@ -1307,13 +1392,21 @@ const COMMON_TASK_PROPERTIES = {
         description:
           "When true (supported for 'unstaged' and 'all' modes), also packs non-ignored untracked text files with secret redaction, binary/symlink filtering, and verified line locations.",
       },
+      paths: {
+        type: "array",
+        minItems: 1,
+        maxItems: 50,
+        items: { type: "string", minLength: 1, maxLength: 260 },
+        description:
+          "Optional relative file or directory paths within the repository to scope the diff (and untracked files when include_untracked is true). Rejects absolute, traversal, magic, .git, and sensitive paths.",
+      },
     },
   },
   result_check: {
     type: "string",
-    enum: ["json_object", "verified_review"],
+    enum: ["json_object", "verified_review", "verified_patch"],
     description:
-      "Optional response check: json_object requires a bare JSON object; verified_review requires preset 'review_structured' and all reported finding locations verified.",
+      "Optional response check: json_object requires a bare JSON object; verified_review requires preset 'review_structured' with verified locations; verified_patch requires preset 'patch_structured' with verified non-overlapping snapshot hunks (never modifies disk).",
   },
   attachments: {
     type: "array",
@@ -1397,9 +1490,50 @@ const delegateInput = delegationSchema(COMMON_TASK_PROPERTIES);
 const planDelegation = delegationPlanner(delegateInput);
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "3.11.0" },
+  { name: "gemini-edge-mcp", version: "4.0.0" },
   { capabilities: { tools: {} } }
 );
+
+const READ_ONLY_ANNOTATIONS = Object.freeze({
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+});
+const SEND_ANNOTATIONS = Object.freeze({
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: true,
+});
+
+function createProgressReporter(extra, request) {
+  const token = extra?._meta?.progressToken ?? request?.params?._meta?.progressToken;
+  if (token === undefined || token === null || typeof extra?.sendNotification !== "function") return null;
+  let seq = 0;
+  let lastSentAt = 0;
+  let lastKey = "";
+  return (task, { force = false } = {}) => {
+    if (!task) return;
+    const key = `${task.status}:${task.phase}:${task.wait_reason ?? ""}:${task.stream_diagnostics?.state ?? ""}:${task.response_chars ?? 0}`;
+    const now = Date.now();
+    if (!force && key === lastKey) return;
+    if (!force && now - lastSentAt < 400 && task.finished_ms == null && key.split(":")[1] === lastKey.split(":")[1]) return;
+    lastKey = key;
+    lastSentAt = now;
+    seq += 1;
+    const parts = [task.phase || task.status];
+    if (task.response_chars > 0) parts.push(`chars=${task.response_chars}`);
+    if (task.wait_reason) parts.push(`wait=${task.wait_reason}`);
+    if (task.stream_diagnostics?.state && task.stream_diagnostics.state !== "idle") {
+      parts.push(`stream=${task.stream_diagnostics.state}`);
+    }
+    void extra.sendNotification({
+      method: "notifications/progress",
+      params: { progressToken: token, progress: seq, message: parts.join(" ") },
+    }).catch(() => {});
+  };
+}
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
@@ -1408,6 +1542,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       name: "gemini_web_status",
       description:
         "Check dedicated Google Chrome or Microsoft Edge CDP status, Gemini Web login state, active model, open tab count, saved session_keys, and running async tasks. Optionally capture a diagnostic PNG screenshot.",
+      annotations: { title: "Gemini Browser Status", ...READ_ONLY_ANNOTATIONS },
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1423,13 +1558,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_metrics",
       description:
-        "Read anonymous statistics for the last 100 finished requests (timings, cold vs warm startup, model/thinking/task-type breakdowns, slow-response & first-text-timeout rates, failure stages, and optional GEMINI_METRICS_FILE persistence status). No browser access.",
+        "Read anonymous statistics for the last 100 finished requests (timings, cold vs warm startup, model/thinking/task-type breakdowns, slow-response, rate-limit & stream-error rates, failure stages, Deep Research counters, and optional GEMINI_METRICS_FILE persistence status). No browser access.",
+      annotations: { title: "Gemini Request Metrics", ...READ_ONLY_ANNOTATIONS },
       inputSchema: { type: "object", additionalProperties: false, properties: {} },
     },
     {
       name: "gemini_web_doctor",
       description:
         "Run a comprehensive self-check and live DOM selector canary: verifies Node >=20, installed Chrome & Edge binaries, CDP port ownership (Chrome/Edge), login state, and live DOM selectors.",
+      annotations: { title: "Gemini Environment Doctor", ...READ_ONLY_ANNOTATIONS },
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1440,6 +1577,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       name: "gemini_web_launch",
       description:
         "Launch (or reuse) a dedicated isolated Google Chrome or Microsoft Edge window on 127.0.0.1 and open gemini.google.com/app.",
+      annotations: {
+        title: "Launch Dedicated Browser",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1458,6 +1602,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       name: "gemini_web_task_start",
       description:
         "Default & recommended way to call Gemini Web (task mode). Queues a background task on an isolated tab from the shared pool, waits briefly (`wait_seconds`), and returns `task_id` (plus `response` immediately if already completed). Poll `gemini_web_task_status` until terminal.",
+      annotations: { title: "Start Gemini Background Task", ...SEND_ANNOTATIONS },
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1485,17 +1630,20 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_delegate",
       description: "Delegate an authorized goal to fresh Gemini Task chats. Preview locally with plan_only. Up to three sends with data-only handoffs. If dispatched is false, do not poll or resubmit. Otherwise poll batch_id if present and fetch final_task_id with gemini_web_task_status. Host verifies recommendations and owns all execution.",
+      annotations: { title: "Delegate Multi-Stage Gemini Workflow", ...SEND_ANNOTATIONS },
       inputSchema: delegateInput,
     },
     {
       name: "gemini_web_batch_start",
       description: "Queue 2–10 tasks. Give each a unique id. depends_on accepts earlier IDs and gates execution without copying responses. Poll batch_id for progress, task_id for a reply.",
+      annotations: { title: "Start Gemini Task Batch", ...SEND_ANNOTATIONS },
       inputSchema: batchInput,
     },
     {
       name: "gemini_web_ask",
       description:
         "Send a prompt to Gemini Web. Defaults to `mode: \"task\"` (non-blocking background task mode: returns `task_id` after `wait_seconds`, then poll `gemini_web_task_status`). Pass `mode: \"sync\"` only when you explicitly want to wait in a single call.",
+      annotations: { title: "Ask Gemini Web", ...SEND_ANNOTATIONS },
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1531,6 +1679,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       name: "gemini_web_task_status",
       description:
         "Poll task_id for a reply or batch_id for summaries (wait_seconds up to 25s). Omit both IDs to list recent tasks. During reconnecting keep polling. On RECONNECT_FAILED check Gemini history before retrying.",
+      annotations: { title: "Poll Gemini Task Status", ...READ_ONLY_ANNOTATIONS },
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1545,6 +1694,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       name: "gemini_web_task_cancel",
       description:
         "Pass either task_id or batch_id. Remove queued tasks and request cancellation of running work.",
+      annotations: {
+        title: "Cancel Gemini Task",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1559,6 +1715,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       name: "gemini_web_list_chats",
       description:
         "List recent Gemini Web conversations from the sidebar (with optional keyword filter) alongside saved `session_key` bindings scoped globally or to `project_root`.",
+      annotations: { title: "List Gemini Conversations", ...READ_ONLY_ANNOTATIONS },
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1572,7 +1729,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "gemini_web_read_chat",
       description:
-        "Read the latest reply or last N turns of the active tab, a specific `conversation_url`, or a bound `session_key` as clean Markdown.",
+        "Read the latest reply or last N turns of the active tab, a specific `conversation_url`, or a bound `session_key` as clean Markdown. Optionally extract an already-open last-turn Deep Research report (`research_report: true`) or Gemini Canvas artifact (`canvas_artifact: true`).",
+      annotations: { title: "Read Gemini Conversation", ...READ_ONLY_ANNOTATIONS },
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1583,7 +1741,42 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           max_turns: { type: "integer", default: 1, minimum: 1, maximum: 20 },
           research_report: {
             type: "boolean", default: false,
-            description: "Read only a completed Deep Research panel already open for the last turn. Requires a conversation URL or bound session. Returns plain text and HTTPS sources instead of chat turns. Never starts research.",
+            description: "Read only a completed Deep Research panel already open for the last turn. Requires a conversation URL or bound session. Returns clean Markdown and deduplicated HTTPS sources. Never starts research.",
+          },
+          canvas_artifact: {
+            type: "boolean", default: false,
+            description: "Read only a Gemini Canvas code or document side panel already open for the last turn. Requires a conversation URL or bound session. Mutually exclusive with research_report.",
+          },
+        },
+      },
+    },
+    {
+      name: "gemini_web_save_assets",
+      description:
+        "Download authenticated full-resolution generated images (>=128x128) from the latest Gemini turn directly to a validated local directory with magic-byte verification, SHA-256 deduplication, and atomic writes. Never sends prompts.",
+      annotations: {
+        title: "Save Generated Gemini Images",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["output_dir"],
+        properties: {
+          output_dir: {
+            type: "string",
+            description: "Plain local directory path outside .git, sensitive folders, symlinks/junctions, and drive roots.",
+          },
+          conversation_url: { type: "string" },
+          project_root: PROJECT_ROOT,
+          session_key: { type: "string" },
+          max_images: { type: "integer", default: 4, minimum: 1, maximum: 8 },
+          prefix: {
+            type: "string", default: "gemini-image",
+            description: "Safe ASCII filename prefix ([A-Za-z0-9][A-Za-z0-9_-]{0,39}).",
           },
         },
       },
@@ -1592,6 +1785,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       name: "gemini_web_read_last",
       description:
         "Read the latest Gemini response and conversation URL from the active Edge tab without sending a new message.",
+      annotations: { title: "Read Latest Gemini Reply", ...READ_ONLY_ANNOTATIONS },
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1602,6 +1796,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       name: "gemini_web_new_chat",
       description:
         "Open a fresh Gemini Web conversation (and optionally clear a bound `session_key`).",
+      annotations: {
+        title: "Open New Gemini Chat",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1614,8 +1815,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   ],
 }));
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const { name, arguments: args = {} } = request.params;
+  const onProgress = createProgressReporter(extra, request);
   try {
     let result;
     if (name === researchTool.name) {
@@ -1627,6 +1829,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           if (!browser) return { ok: false, error: "EDGE_NOT_RUNNING" };
           return runResearch(browser, args);
         }, { target: args.conversation_url });
+        metrics.recordResearch(args.action, result);
       }
     } else if (name === "gemini_web_status") {
       result = await handleStatus(args);
@@ -1635,32 +1838,48 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     } else if (name === "gemini_web_doctor") {
       result = { ...await runDoctorDiagnostics(), ...taskMetrics() };
     } else if (name === "gemini_web_launch") {
-      result = await withSession(null, () => handleLaunch(args), { target: args.url });
+      if (args.browser !== undefined && !["auto", "edge", "chrome"].includes(args.browser)) {
+        result = { ok: false, error: "INVALID_BROWSER", message: "browser must be 'auto', 'edge', or 'chrome'." };
+      } else {
+        result = await withSession(null, () => handleLaunch(args), { target: args.url });
+      }
     } else if (name === "gemini_web_ask") {
-      result = await handleAsk(args);
+      result = await handleAsk(args, runGeminiRequest, onProgress);
     } else if (name === "gemini_web_task_start") {
-      result = await handleTaskStart(args);
+      result = await handleTaskStart(args, onProgress);
     } else if (name === "gemini_web_delegate") {
-      result = await handleDelegate(args);
+      result = await handleDelegate(args, runSessionRequest, onProgress);
     } else if (name === "gemini_web_batch_start") {
-      result = await handleBatchStart(args);
+      result = await handleBatchStart(args, runSessionRequest, onProgress);
     } else if (name === "gemini_web_task_status") {
-      result = await handleTaskStatus(args);
+      result = await handleTaskStatus(args, onProgress);
     } else if (name === "gemini_web_task_cancel") {
       result = await handleTaskCancel(args);
     } else if (name === "gemini_web_list_chats") {
       const project = args.project_root !== undefined ? await projectSession(args.project_root) : null;
       result = await withSession(null, () => handleListChats({ ...args, _project: project }));
-    } else if (name === "gemini_web_read_chat" || name === "gemini_web_new_chat") {
+    } else if (name === "gemini_web_save_assets") {
+      validateSafeAssetDir(args.output_dir);
+      if (args.prefix !== undefined) validateSafePrefix(args.prefix);
       const scoped = await scopeRequest(args);
       result = await withSession(scoped.storageKey, async () => {
         await checkProject(scoped.project, scoped.session_key);
-        const local = { ...args, session_key: scoped.storageKey };
-        if (name === "gemini_web_read_chat") return handleReadChat(local);
-        const opened = await handleNewChat(local);
-        if (opened.cleared_session_key) opened.cleared_session_key = scoped.session_key;
-        return opened;
+        return handleSaveAssets({ ...args, session_key: scoped.storageKey });
       }, { target: args.conversation_url });
+    } else if (name === "gemini_web_read_chat" || name === "gemini_web_new_chat") {
+      if (name === "gemini_web_read_chat" && args.research_report === true && args.canvas_artifact === true) {
+        result = { ok: false, error: "INVALID_READ_OPTIONS", message: "Choose either research_report or canvas_artifact, not both." };
+      } else {
+        const scoped = await scopeRequest(args);
+        result = await withSession(scoped.storageKey, async () => {
+          await checkProject(scoped.project, scoped.session_key);
+          const local = { ...args, session_key: scoped.storageKey };
+          if (name === "gemini_web_read_chat") return handleReadChat(local);
+          const opened = await handleNewChat(local);
+          if (opened.cleared_session_key) opened.cleared_session_key = scoped.session_key;
+          return opened;
+        }, { target: args.conversation_url });
+      }
     } else if (name === "gemini_web_read_last") {
       result = await withSession(null, () => handleReadChat({ max_turns: 1 }));
     } else {

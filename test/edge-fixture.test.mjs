@@ -58,23 +58,42 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
   const snapshot = await edge.extractTurns(page);
   assert.equal(snapshot.text, '{"ok":true}');
   assert.equal(snapshot.turns[0].user, "Check JSON");
+  const canaryState = await edge.inspectPageState(page);
+  assert.equal(canaryState._canary.input_menu_visible, false);
+  await page.evaluate(() => document.body.insertAdjacentHTML("beforeend", '<button aria-label="Upload and tools">+</button>'));
+  assert.equal((await edge.inspectPageState(page))._canary.input_menu_visible, true);
+  await page.locator('button[aria-label="Upload and tools"]').evaluate(el => el.remove());
   // A completed report hides the editor. Read only the visible, matched
   // report body, never the plan, progress log or a previous turn's panel.
   await page.goto(home + "/research");
   await page.evaluate(() => {
     document.body.innerHTML = `<model-response><span data-test-id="canvas-artifact-title">Title</span></model-response>
-      <div data-testid="side-panel-deep-research-content">
-        <h1 data-testid="deep-research-report-title">Title</h1>
-        <div data-inline-copy-host><h1>Report</h1><p>Result</p></div>
+      <div data-test-id="side-panel-deep-research-content">
+        <h1 data-test-id="deep-research-report-title">Title</h1>
+        <div data-inline-copy-host>
+          <h2>Summary</h2>
+          <p>See <a href="https://example.org/doc">Doc</a> and <strong>key <strong><code>v3</code></strong> findings</strong> plus <strong>split </strong><code>code</code><strong> bold</strong>.</p>
+          <table><tr><th>Metric</th><th>Value</th></tr><tr><td>Latency</td><td>12ms</td></tr></table>
+          <pre><code class="language-js">const x = 1;</code></pre>
+          <p>Result</p>
+        </div>
         <div data-testid="thought-accordion">progress</div>
-        <a data-testid="source-card-0" href="https://example.org/ref">Source</a>
-        <a data-testid="source-card-1" href="javascript:void(0)">Invalid</a>
+        <a data-test-id="source-card-0" href="https://example.org/ref">Source</a>
+        <a data-testid="source-card-1" href="https://example.org/ref">Duplicate</a>
+        <a data-testid="source-card-2" href="javascript:void(0)">Invalid</a>
       </div>`;
   });
   const readReport = () => edge.readResearchReport(page, home + "/research");
   const report = await readReport();
   assert.equal(report.ok, true);
-  assert.match(report.response, /Report\s+Result$/);
+  assert.match(report.response, /## Summary/);
+  assert.match(report.response, /\[Doc\]\(https:\/\/example\.org\/doc\)/);
+  assert.match(report.response, /\*\*key `v3` findings\*\*/);
+  assert.match(report.response, /\*\*split\*\* `code` \*\*bold\*\*/);
+  assert.match(report.response, /\| Metric \| Value \|/);
+  assert.match(report.response, /```js\nconst x = 1;\n```/);
+  assert.match(report.response, /Result$/);
+  assert.doesNotMatch(report.response, /progress/);
   assert.deepEqual(report.sources, ["https://example.org/ref"]);
   await page.evaluate(() => document.querySelector("h1").textContent = "Other");
   assert.equal((await readReport()).error, "RESEARCH_REPORT_MISMATCH");
@@ -86,6 +105,61 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
   await page.evaluate(() => document.body.insertAdjacentHTML("beforeend", "<button>Sign in</button>"));
   assert.equal((await readReport()).error, "LOGIN_REQUIRED");
   await assert.rejects(edge.readResearchReport(page, home + "/other"), /CONVERSATION_MISMATCH/);
+
+  // Canvas code artifact extraction & image asset saving inside real Chromium DOM
+  await page.goto(home + "/canvas1");
+  await page.evaluate(() => {
+    document.body.innerHTML = `<model-response><span data-test-id="canvas-artifact-title">server.ts</span></model-response>
+      <div data-testid="canvas-side-panel">
+        <header><h1 data-testid="canvas-panel-title">server.ts</h1><span data-testid="canvas-language">typescript</span></header>
+        <pre><code data-testid="code-content">export const port = 3000;\n</code></pre>
+      </div>`;
+  });
+  const canvasCode = await edge.readCanvasArtifact(page, home + "/canvas1");
+  assert.equal(canvasCode.ok, true);
+  assert.equal(canvasCode.kind, "code");
+  assert.equal(canvasCode.language, "typescript");
+  assert.equal(canvasCode.response, "export const port = 3000;");
+  await page.evaluate(() => { document.querySelector('[data-testid="canvas-panel-title"]').textContent = "wrong.ts"; });
+  assert.equal((await edge.readCanvasArtifact(page, home + "/canvas1")).error, "CANVAS_ARTIFACT_MISMATCH");
+
+  const { saveTurnImages } = await import("../server/asset-extractor.mjs");
+  await page.goto(home + "/images1");
+  await page.evaluate(async () => {
+    const makePngDataUrl = (w, h, color) => {
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const g = c.getContext("2d");
+      g.fillStyle = color; g.fillRect(0, 0, w, h);
+      return c.toDataURL("image/png");
+    };
+    const bigData = makePngDataUrl(160, 160, "#2563eb");
+    const smallAvatar = makePngDataUrl(32, 32, "#ef4444");
+    const blobBytes = await (await fetch(makePngDataUrl(180, 140, "#10b981"))).blob();
+    const blobUrl = URL.createObjectURL(blobBytes);
+    document.body.innerHTML = `
+      <model-response><img id="old" width="160" height="160" /></model-response>
+      <model-response>
+        <img id="avatar" width="32" height="32" />
+        <img id="gen1" width="160" height="160" />
+        <img id="gen2" width="180" height="140" />
+      </model-response>`;
+    document.getElementById("old").src = bigData;
+    document.getElementById("avatar").src = smallAvatar;
+    document.getElementById("gen1").src = bigData;
+    document.getElementById("gen2").src = blobUrl;
+    await Promise.all([...document.querySelectorAll("img")].map(im => im.decode().catch(() => {})));
+  });
+  const savedAssets = await saveTurnImages(page, home + "/images1", {
+    output_dir: path.join(dir, "gen-assets"), prefix: "fx",
+  });
+  assert.equal(savedAssets.ok, true);
+  assert.equal(savedAssets.saved.length, 2);
+  assert.deepEqual(savedAssets.saved.map(s => [s.mime, s.width, s.height]), [
+    ["image/png", 160, 160],
+    ["image/png", 180, 140],
+  ]);
+  for (const item of savedAssets.saved) assert.ok(fs.existsSync(item.path));
   await assert.rejects(edge.acquireGeminiTab(browser, {
     targetUrl: home + "/other", existingOnly: true,
   }), /RESEARCH_PANEL_NOT_OPEN/);
@@ -215,11 +289,16 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
   const managed = next.page;
   for (const markup of ['<button data-test-id="stop-button">Stop</button>',
     '<model-response><span data-testid="chat-turn-thinking">...</span></model-response>',
+    '<model-response><div data-test-id="canvas-artifact-card" aria-busy="true">Working</div></model-response>',
+    '<div data-testid="deep-research-thinking-skeleton">loading</div>',
     '<button aria-label="Remove file">x</button>']) {
     await managed.evaluate(html => document.body.insertAdjacentHTML("beforeend", html), markup);
     await assert.rejects(fresh(), /NO_SAFE_TAB/);
     await managed.evaluate(() => document.body.lastElementChild.remove());
   }
+  await managed.evaluate(() => { window[Symbol.for("gemini-collab.research-submitted")] = true; });
+  await assert.rejects(fresh(), /NO_SAFE_TAB/);
+  await managed.evaluate(() => { delete window[Symbol.for("gemini-collab.research-submitted")]; });
   await lease.page.locator(".ql-editor").fill("do not clear");
   await assert.rejects(fresh(), /NO_SAFE_TAB/);
   assert.equal(await lease.page.locator(".ql-editor").innerText(), "do not clear");

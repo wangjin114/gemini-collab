@@ -12,9 +12,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.11.0"><img src="https://img.shields.io/badge/v3.11.0-111827?style=flat-square&labelColor=090D16" alt="v3.11.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.0.0"><img src="https://img.shields.io/badge/v4.0.0-111827?style=flat-square&labelColor=090D16" alt="v4.0.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
-  <a href="#技术参考"><img src="https://img.shields.io/badge/15%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="15 MCP Tools" /></a>
+  <a href="#技术参考"><img src="https://img.shields.io/badge/16%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="16 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v3.11.0** 新增 `git_diff.include_untracked` 未跟踪新文件脱敏打包与行号核验，为 `gemini_web_task_start` 与 `gemini_web_ask` 补齐统一的 `result_check` 校验，支持 `gemini_web_status` 多标签就绪选择、浏览器启动器重解析点防护以及结果校验/提交未确认率统计。[查看完整更新](./CHANGELOG.md)
+> **v4.0.0** 带来四项突破性升级：零负载 CDP 生成流遥测（实时识别限流、断流与空流完成）、鉴权生图资产直出落地（`gemini_web_save_assets`）、不可变快照确定性补丁校验引擎（`patch_structured` + `verified_patch`），以及全量 MCP 工具安全注解、实时 `notifications/progress` 推送与 Gemini Canvas 成品提取（`canvas_artifact`），并整合 Windows PID 复用修复、Markdown 深度研究安全刷新与 `git_diff.paths` 定向差异审查。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -173,17 +173,18 @@ flowchart TB
 | `gemini_web_task_cancel` | 取消单项或整个批次 | `task_id` 或 `batch_id` |
 | `gemini_web_ask` | 提问入口（默认 `mode: "task"` 走非阻塞后台任务模式；仅显式传 `mode: "sync"` 时单次阻塞等待） | 同上 + `mode`（`task` 默认 / `sync`） |
 | `gemini_web_list_chats` | 按关键词检索侧边栏历史对话与当前作用域 `session_key` | `project_root`, `keyword`, `limit` |
-| `gemini_web_read_chat` | 回读最近多轮 Markdown。传入 `research_report: true` 和会话链接或已绑定的会话键时，只读该会话唯一标签中已展开的末轮 Deep Research 成稿。`response` 返回纯文本，`sources` 返回 HTTPS 来源，不启动研究。 | `conversation_url`, `session_key`, `project_root`, `max_turns`, `research_report` |
+| `gemini_web_read_chat` | 回读最近多轮 Markdown。传 `research_report: true` 读取已展开的末轮 Deep Research 成稿（Markdown + 去重 HTTPS 来源）；传 `canvas_artifact: true` 提取已展开的末轮 Gemini Canvas 代码或文档面板。严格只读。 | `conversation_url`, `session_key`, `project_root`, `max_turns`, `research_report`, `canvas_artifact` |
+| `gemini_web_save_assets` | 通过已登录浏览器上下文直出下载末轮全分辨率生成图片（`>=128x128`）到受校验本地目录，强制魔数检测、SHA-256 去重与原子写入 | `output_dir`, `conversation_url`, `session_key`, `project_root`, `max_images`, `prefix` |
 | `gemini_web_read_last` | 读取当前标签页最新一条回复 | — |
-| `gemini_web_research` | 生成 Deep Research 计划、查询进度、确认执行或提取报告 | `action`, `topic`, `conversation_url`, `plan_id`, `approved` |
+| `gemini_web_research` | 生成 Deep Research 计划、查询进度（可选安全 `refresh`）、确认执行或提取 Markdown 报告 | `action`, `topic`, `conversation_url`, `plan_id`, `approved`, `refresh` |
 | `gemini_web_new_chat` | 开启新对话并可选清空指定 `session_key` 绑定 | `session_key`, `project_root` |
 
-内置 `preset` 模板包括 `draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`review_structured`、`arch_critique`、`bug_diagnosis`、`multimodal_ui` 和 `generate_image`。
+内置 `preset` 模板包括 `draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`review_structured`、`patch_structured`、`arch_critique`、`bug_diagnosis`、`multimodal_ui` 和 `generate_image`。全部 16 个工具均声明标准 MCP 安全注解，并在客户端传入 `_meta.progressToken` 时推送实时进度通知。
 
 #### Deep Research 深度研究
 
 1. 获得调研授权后，传入 `{"action":"plan","topic":"比较不同版本 MCP 协议的任务恢复机制"}`。插件会在新会话向 Gemini 发送最多 4,000 个字符，可能消耗额度。网页可能自行进入研究阶段。保留返回的 `conversation_url`。
-2. 用 `status` 和原会话链接查询。`planning` 和 `researching` 分别表示拟定计划和研究中。插件根据页面提示返回 `stage`，区分检索（`searching`）、撰写（`writing`）和阶段未明（`in_progress`）。来源数只统计面板已显示的链接，可能暂时为零。每次查询结束即释放队列名额。
+2. 用 `status` 和原会话链接查询。`planning` 和 `researching` 分别表示拟定计划和研究中。插件根据页面提示返回 `stage`，区分启动过渡（`starting`）、检索（`searching`）、撰写（`writing`）和阶段未明（`in_progress`）。若前端流疑似停滞，可在 `status` 显式传入 `refresh: true`，仅在输入框无草稿时安全重载当前标签且不重发。来源数统计去重后的面板可见链接，可能暂时为零。每次查询结束即释放队列名额。
 3. 仅在 `awaiting_confirmation` 时核对计划。获得执行授权后，向 `confirm` 传入原链接、当前 `plan_id` 和 `approved: true`。确认码绑定当前标签页，十分钟内单次有效。`confirmation_sent` 表示已点击，需再查状态核实结果。
 4. 遇到 `report_card` 或 `completed` 时，调用 `report`，按需展开末轮研究卡片并读取 `response` 正文与 `sources` 来源。仅读取已打开的面板可使用 `gemini_web_read_chat`。
 

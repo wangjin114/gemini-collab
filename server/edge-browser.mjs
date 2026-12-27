@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { geminiPath, requireGemini, isChat, verifyProfile } from "./browser-safety.mjs";
+import { attachStreamTelemetry } from "./stream-telemetry.mjs";
 export const EDGE_PORT = Number(
   process.env.GEMINI_BROWSER_PORT || process.env.GEMINI_EDGE_PORT || 9333
 );
@@ -227,18 +228,42 @@ export async function fetchCdpVersion() {
   }
 }
 
+export function assertPlainProfileDir(profileDir) {
+  if (typeof profileDir !== "string" || !profileDir.trim()) {
+    throw new Error("INVALID_PROFILE_DIR");
+  }
+  const resolved = path.resolve(profileDir.trim());
+  const parsed = path.parse(resolved);
+  const parts = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  let current = parsed.root;
+  for (const part of parts) {
+    current = path.join(current, part);
+    const st = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!st) continue;
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error("INVALID_PROFILE_DIR");
+    }
+  }
+  return resolved;
+}
+
 function detectProfileHolderOnWindows(profileDir = PROFILE_DIR) {
   if (process.platform !== "win32") return false;
   try {
-    const escaped = profileDir.replace(/'/g, "''");
     const out = execFileSync(
       "powershell",
       [
         "-NoProfile",
+        "-NonInteractive",
         "-Command",
-        `@(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${escaped}*' }).Count`,
+        "@(Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($env:GEMINI_CHECK_PROFILE_DIR, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count",
       ],
-      { encoding: "utf8", timeout: 4000, windowsHide: true }
+      {
+        encoding: "utf8",
+        timeout: 4000,
+        windowsHide: true,
+        env: { ...process.env, GEMINI_CHECK_PROFILE_DIR: String(profileDir) },
+      }
     ).trim();
     return Number(out) > 0;
   } catch {
@@ -276,10 +301,12 @@ export async function launchDedicatedEdge(
     );
   }
 
-  fs.mkdirSync(profileDir, { recursive: true });
+  const safeProfileDir = assertPlainProfileDir(profileDir);
+  fs.mkdirSync(safeProfileDir, { recursive: true });
+  assertPlainProfileDir(safeProfileDir);
 
   const args = [
-    `--user-data-dir=${profileDir}`,
+    `--user-data-dir=${safeProfileDir}`,
     `--remote-debugging-port=${EDGE_PORT}`,
     "--remote-debugging-address=127.0.0.1",
     "--no-first-run",
@@ -434,10 +461,11 @@ async function idleGuard(page, mode, token) {
         el.getClientRects().length && getComputedStyle(el).visibility !== "hidden");
       const editors = visible(selectors.editors.join(","));
       const last = document.querySelectorAll(selectors.responses);
-      // A research job can run without a stop button. Keep its live tab and
-      // unconfirmed plan available for the next explicit operation.
-      if (document.querySelector('[data-testid="deep-research-in-progress-banner"], [data-test-id="deep-research-in-progress-banner"]') ||
-          last[last.length - 1]?.querySelector('[data-testid="deep-research-confirmation"], [data-test-id="deep-research-confirmation"]')) {
+      // A research job can run without a stop button, including when the side
+      // panel is collapsed or right after confirmation before the card renders.
+      if (window[Symbol.for("gemini-collab.research-submitted")] ||
+          document.querySelector('[data-testid="deep-research-in-progress-banner"], [data-test-id="deep-research-in-progress-banner"], [data-testid="deep-research-thinking-skeleton"], [data-test-id="deep-research-thinking-skeleton"]') ||
+          last[last.length - 1]?.querySelector('[data-testid="deep-research-confirmation"], [data-test-id="deep-research-confirmation"], [data-testid="canvas-artifact-card"][aria-busy="true"], [data-test-id="canvas-artifact-card"][aria-busy="true"]')) {
         return false;
       }
       return editors.length === 1 && !editors[0].textContent &&
@@ -583,6 +611,8 @@ function outermost(selector) {
 export const domSelectors = {
   editors: [
     'rich-textarea div.ql-editor[contenteditable="true"]',
+    'div[data-testid="prompt-input"][contenteditable="true"]',
+    'div[data-test-id="prompt-input"][contenteditable="true"]',
     'div.ql-editor[role="textbox"][contenteditable="true"]',
     'div[role="textbox"][contenteditable="true"]:not(.ql-clipboard)',
     'rich-textarea [role="textbox"][contenteditable="plaintext-only"]',
@@ -720,6 +750,11 @@ export async function inspectPageState(page) {
     const stopBtn = Array.from(document.querySelectorAll(selectors.stop)).find(isVisible);
 
     const fileInputCount = document.querySelectorAll('input[type="file"]').length;
+    const hasInputMenu = Array.from(
+      document.querySelectorAll(
+        'button[aria-label*="打开输入菜单"], button[aria-label*="上传和工具"], button[aria-label*="Upload" i], button[aria-label*="Open input menu" i]'
+      )
+    ).some(isVisible);
     const sidebarLinkCount = Array.from(document.querySelectorAll('a[href*="/app/"]'))
       .filter((a) => !/\/app\/download(?:$|[/?#])/i.test(a.getAttribute("href") || "")).length;
     const modeTabs = Array.from(document.querySelectorAll('[role="tab"]')).filter(isVisible);
@@ -751,6 +786,7 @@ export async function inspectPageState(page) {
       sendVisible: Array.from(document.querySelectorAll(selectors.send.join(", "))).some(isVisible),
       isGenerating: Boolean(stopBtn),
       fileInputCount,
+      hasInputMenu,
       sidebarLinkCount,
     };
   }, domSelectors);
@@ -784,6 +820,7 @@ export async function inspectPageState(page) {
     editor_selector: domInfo.matchedEditorSelector || null,
     model_picker_visible: domInfo.hasModelPicker,
     task_mode_tab_present: domInfo.hasTaskModeTab,
+    input_menu_visible: domInfo.hasInputMenu,
     file_inputs_present: domInfo.fileInputCount,
     sidebar_chats_present: domInfo.sidebarLinkCount,
     send_button_visible: domInfo.sendVisible,
@@ -956,7 +993,9 @@ export async function runDoctorDiagnostics() {
     }
     if ((state._canary?.file_inputs_present || 0) === 0) {
       report.recommendations.push(
-        "Direct <input type='file'> not detected; attachment uploads will fall back to input menu filechooser."
+        state._canary?.input_menu_visible
+          ? "Direct <input type='file'> not detected; attachment uploads will fall back to input menu filechooser."
+          : "Neither <input type='file'> nor the input tools menu button was detected; attachment uploads and Deep Research selectors may have changed."
       );
     }
   }
@@ -1223,35 +1262,246 @@ export async function readResearchReport(page, targetUrl) {
     return { ok: false, error: state.state.toUpperCase() };
   }
   const result = await page.evaluate(({ responses }) => {
-    const panels = [...document.querySelectorAll('[data-testid="side-panel-deep-research-content"]')]
+    const byId = name => `[data-testid="${name}"], [data-test-id="${name}"]`;
+    const panels = [...document.querySelectorAll(byId("side-panel-deep-research-content"))]
       .filter(el => el.getClientRects().length && getComputedStyle(el).visibility === "visible");
     if (panels.length !== 1) return { ok: false, error: "RESEARCH_PANEL_NOT_OPEN" };
     const panel = panels[0];
-    const title = panel.querySelector('[data-testid="deep-research-report-title"]')?.innerText.trim();
+    const title = panel.querySelector(byId("deep-research-report-title"))?.innerText.trim();
     const turns = [...document.querySelectorAll(responses)];
-    const cards = '[data-test-id="canvas-artifact-title"], [data-testid="canvas-artifact-title"]';
+    const cards = byId("canvas-artifact-title");
     const matching = turns.flatMap(turn => [...turn.querySelectorAll(cards)])
       .filter(card => card.textContent.trim() === title);
     if (!title || matching.length !== 1 || !turns.at(-1)?.contains(matching[0])) {
       return { ok: false, error: "RESEARCH_REPORT_MISMATCH" };
     }
-    const banner = panel.querySelector('[data-testid="deep-research-in-progress-banner"], [data-test-id="deep-research-in-progress-banner"]');
-    if (banner || panel.querySelector('[data-testid="deep-research-thinking-skeleton"], [aria-busy="true"]')) {
+    const collectSources = () => {
+      const seen = new Set();
+      const urls = [];
+      for (const a of panel.querySelectorAll('a[data-testid^="source-card-"][href], a[data-test-id^="source-card-"][href]')) {
+        if (a.protocol !== "https:" || a.username || a.password) continue;
+        if (seen.has(a.href)) continue;
+        seen.add(a.href);
+        urls.push(a.href);
+      }
+      return urls;
+    };
+    const banner = panel.querySelector(byId("deep-research-in-progress-banner"));
+    if (banner || panel.querySelector(`${byId("deep-research-thinking-skeleton")}, [aria-busy="true"]`)) {
       const label = banner?.textContent || "";
       return {
         ok: false, error: "RESEARCH_IN_PROGRESS", title,
         stage: /撰写|writing|drafting/i.test(label) ? "writing"
           : /搜索|研究|searching|researching/i.test(label) ? "searching" : "in_progress",
-        source_count: panel.querySelectorAll('a[data-testid^="source-card-"][href^="https://"]').length,
+        source_count: collectSources().length,
       };
     }
     const bodies = panel.querySelectorAll(":scope > [data-inline-copy-host]");
-    const response = bodies.length === 1 && bodies[0].innerText.trim();
+    if (bodies.length !== 1) return { ok: false, error: "RESEARCH_REPORT_NOT_READY" };
+
+    function reportNodeToMarkdown(node) {
+      if (!node) return "";
+      if (node.nodeType === Node.TEXT_NODE) {
+        const raw = node.textContent || "";
+        if (!raw) return "";
+        if (/^\s*[\r\n]\s*$/.test(raw)) return "";
+        return raw.replace(/\s*[\r\n]+\s*/g, " ");
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return "";
+      const tag = node.tagName.toLowerCase();
+      if (
+        tag === "button" ||
+        tag === "mat-icon" ||
+        tag === "svg" ||
+        tag === "style" ||
+        tag === "script" ||
+        node.classList?.contains("katex-html") ||
+        node.matches?.(
+          '.code-block-decoration, .header-formatted, .response-footer, message-actions, [data-testid="thought-accordion"], [data-test-id="thought-accordion"], [data-testid="deep-research-in-progress-banner"], [data-test-id="deep-research-in-progress-banner"], [data-testid="chat-response-action-bar"], [data-testid="response-language-live-region"]'
+        )
+      ) {
+        return "";
+      }
+      if (
+        node.matches?.(
+          ".math-block, .math-inline, [data-math], [data-latex], .katex-display, .katex, math"
+        )
+      ) {
+        const tex = (
+          node.getAttribute?.("data-math") ||
+          node.getAttribute?.("data-latex") ||
+          node.querySelector?.('annotation[encoding="application/x-tex"], annotation')?.textContent ||
+          ""
+        ).trim();
+        if (tex) {
+          const isBlock =
+            tag === "div" ||
+            node.classList?.contains("math-block") ||
+            node.classList?.contains("katex-display") ||
+            node.getAttribute?.("display") === "block";
+          return isBlock ? `\n$$\n${tex}\n$$\n\n` : `$${tex}$`;
+        }
+      }
+      if (
+        node.matches?.('[data-testid="code-block"], [data-test-id="code-block"]') ||
+        tag === "code-block" ||
+        tag === "pre"
+      ) {
+        const codeEl =
+          node.querySelector('code[data-testid="code-content"], code[data-test-id="code-content"]') ||
+          node.querySelector("pre code") ||
+          node.querySelector("code") ||
+          node.querySelector("pre") ||
+          node;
+        let lang = "";
+        const langLabel = node.querySelector(
+          '.code-block-decoration span, .language-label, [data-test-id="code-block-language"], [data-testid="code-block-language"]'
+        );
+        if (langLabel?.textContent) {
+          lang = langLabel.textContent.trim().split(/\s+/)[0].toLowerCase();
+        } else if (codeEl.className) {
+          const m = String(codeEl.className).match(/language-([\w+-]+)/i);
+          if (m) lang = m[1].toLowerCase();
+        }
+        const rawCode = codeEl.innerText || codeEl.textContent || "";
+        const codeText = rawCode.replace(/\r\n/g, "\n").replace(/\n$/, "");
+        return `\n\`\`\`${lang}\n${codeText}\n\`\`\`\n\n`;
+      }
+      if (tag === "code") return `\`${node.textContent || ""}\``;
+      if (tag === "br") return "\n";
+      if (tag === "hr") return "\n---\n\n";
+      const childrenText = () => Array.from(node.childNodes).map(reportNodeToMarkdown).join("");
+      if (/^h[1-6]$/.test(tag)) {
+        const level = Number(tag[1]);
+        const text = childrenText().trim();
+        return text ? `\n${"#".repeat(level)} ${text}\n\n` : "";
+      }
+      if (tag === "p") {
+        const text = childrenText().trim();
+        return text ? `${text}\n\n` : "";
+      }
+      if (tag === "li") {
+        const text = childrenText().trim();
+        return text ? `- ${text}\n` : "";
+      }
+      if (tag === "ul" || tag === "ol") {
+        const text = childrenText();
+        return text ? `\n${text}\n` : "";
+      }
+      if (tag === "strong" || tag === "b") {
+        const text = childrenText();
+        if (!text) return "";
+        if (node.parentElement?.closest("strong, b")) return text;
+        const [, lead, core, trail] = text.match(/^(\s*)([\s\S]*?)(\s*)$/);
+        return core ? `${lead}**${core}**${trail}` : text;
+      }
+      if (tag === "em" || tag === "i") {
+        const text = childrenText();
+        if (!text) return "";
+        if (node.parentElement?.closest("em, i")) return text;
+        const [, lead, core, trail] = text.match(/^(\s*)([\s\S]*?)(\s*)$/);
+        return core ? `${lead}*${core}*${trail}` : text;
+      }
+      if (tag === "a") {
+        const href = node.getAttribute("href") || "";
+        const text = childrenText().trim();
+        if (href && text && /^https?:\/\//i.test(href) && !node.username && !node.password) {
+          return `[${text}](${href})`;
+        }
+        return text;
+      }
+      if (tag === "table") {
+        const rows = Array.from(node.querySelectorAll("tr")).map(tr =>
+          Array.from(tr.querySelectorAll("th, td")).map(cell =>
+            (cell.innerText || "").trim().replace(/\s+/g, " ")
+          )
+        );
+        if (!rows.length) return "";
+        const lines = [
+          `| ${rows[0].join(" | ")} |`,
+          `| ${rows[0].map(() => "---").join(" | ")} |`,
+          ...rows.slice(1).map(row => `| ${row.join(" | ")} |`),
+        ];
+        return `\n${lines.join("\n")}\n\n`;
+      }
+      return childrenText();
+    }
+
+    const md = reportNodeToMarkdown(bodies[0])
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    const response = md || bodies[0].innerText.trim();
     if (!response) return { ok: false, error: "RESEARCH_REPORT_NOT_READY" };
-    const sources = [...panel.querySelectorAll('a[data-testid^="source-card-"][href]')]
-      .filter(a => a.protocol === "https:" && !a.username && !a.password)
-      .map(a => a.href);
-    return { ok: true, title, response, sources };
+    return { ok: true, title, response, sources: collectSources() };
+  }, domSelectors);
+  requireGemini(page.url(), targetUrl);
+  return { ...result, conversation_url: page.url() };
+}
+
+// Read-only extraction for Gemini Canvas code or document side panels.
+// Verifies the open panel is not a Deep Research panel and matches the last turn's card title.
+export async function readCanvasArtifact(page, targetUrl) {
+  requireGemini(page.url(), targetUrl);
+  const state = await inspectPageState(page);
+  if (!state.ready && state.state !== "loading_or_unrecognized") {
+    return { ok: false, error: state.state.toUpperCase() };
+  }
+  const result = await page.evaluate(({ responses }) => {
+    const byId = name => `[data-testid="${name}"], [data-test-id="${name}"]`;
+    const isVis = el => el && el.getClientRects().length > 0 && getComputedStyle(el).visibility === "visible";
+    if ([...document.querySelectorAll(byId("side-panel-deep-research-content"))].some(isVis)) {
+      return { ok: false, error: "CANVAS_PANEL_NOT_OPEN" };
+    }
+    const panelSelectors = [
+      byId("canvas-side-panel"),
+      byId("immersive-panel"),
+      byId("code-artifact-panel"),
+      "immersive-panel",
+      "code-immersive-panel",
+      "response-canvas-panel",
+      '[role="complementary"][aria-label*="Canvas" i]',
+      '[role="dialog"][aria-label*="Canvas" i]',
+    ].join(", ");
+    const panels = [...document.querySelectorAll(panelSelectors)].filter(isVis);
+    if (panels.length !== 1) return { ok: false, error: "CANVAS_PANEL_NOT_OPEN" };
+    const panel = panels[0];
+    const titleEl = panel.querySelector(
+      `${byId("canvas-panel-title")}, ${byId("artifact-title")}, ${byId("immersive-title")}, header h1, header h2, [role="heading"]`
+    );
+    const title = (titleEl?.innerText || titleEl?.textContent || "").trim();
+    const turns = [...document.querySelectorAll(responses)];
+    const cards = byId("canvas-artifact-title");
+    const matching = turns.flatMap(turn => [...turn.querySelectorAll(cards)])
+      .filter(card => card.textContent.trim() === title);
+    if (!title || matching.length !== 1 || !turns.at(-1)?.contains(matching[0])) {
+      return { ok: false, error: "CANVAS_ARTIFACT_MISMATCH" };
+    }
+    if (panel.querySelector('[aria-busy="true"]')) {
+      return { ok: false, error: "CANVAS_ARTIFACT_IN_PROGRESS", title };
+    }
+    const codeRoot = panel.querySelector(
+      `${byId("code-content")}, .cm-content, .monaco-editor .view-lines, pre code, code-editor textarea, pre`
+    );
+    if (codeRoot) {
+      const langEl = panel.querySelector(
+        `${byId("code-block-language")}, ${byId("canvas-language")}, .language-label, [data-language]`
+      );
+      const language = (
+        langEl?.getAttribute?.("data-language") ||
+        langEl?.textContent ||
+        String(codeRoot.className || "").match(/language-([\w+#.-]+)/i)?.[1] ||
+        ""
+      ).trim().split(/\s+/)[0].toLowerCase() || null;
+      const rawCode = (codeRoot.tagName === "TEXTAREA" ? codeRoot.value : (codeRoot.innerText || codeRoot.textContent || ""))
+        .replace(/\r\n/g, "\n").replace(/\n$/, "");
+      if (!rawCode.trim()) return { ok: false, error: "CANVAS_ARTIFACT_NOT_READY" };
+      return { ok: true, title, kind: "code", language, response: rawCode };
+    }
+    const docRoot = panel.querySelector('[data-inline-copy-host], .markdown, [contenteditable="true"], article') || panel;
+    const text = (docRoot.innerText || docRoot.textContent || "").replace(/\r\n/g, "\n").trim();
+    if (!text) return { ok: false, error: "CANVAS_ARTIFACT_NOT_READY" };
+    return { ok: true, title, kind: "document", language: null, response: text };
   }, domSelectors);
   requireGemini(page.url(), targetUrl);
   return { ...result, conversation_url: page.url() };
@@ -1373,16 +1623,22 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
       }
       if (tag === "strong" || tag === "b") {
         const text = childrenText();
-        return text ? `**${text}**` : "";
+        if (!text) return "";
+        if (node.parentElement?.closest("strong, b")) return text;
+        const [, lead, core, trail] = text.match(/^(\s*)([\s\S]*?)(\s*)$/);
+        return core ? `${lead}**${core}**${trail}` : text;
       }
       if (tag === "em" || tag === "i") {
         const text = childrenText();
-        return text ? `*${text}*` : "";
+        if (!text) return "";
+        if (node.parentElement?.closest("em, i")) return text;
+        const [, lead, core, trail] = text.match(/^(\s*)([\s\S]*?)(\s*)$/);
+        return core ? `${lead}*${core}*${trail}` : text;
       }
       if (tag === "a") {
         const href = node.getAttribute("href") || "";
         const text = childrenText().trim();
-        if (href && text && /^https?:\/\//i.test(href)) {
+        if (href && text && /^https?:\/\//i.test(href) && !node.username && !node.password) {
           return `[${text}](${href})`;
         }
         return text;
@@ -1563,6 +1819,8 @@ export async function listSidebarChats(page, { keyword = "", limit = 20 } = {}) 
 
 const primaryEditorGroup = [
   'rich-textarea div.ql-editor[contenteditable="true"]:visible',
+  'div[data-testid="prompt-input"][contenteditable="true"]:visible',
+  'div[data-test-id="prompt-input"][contenteditable="true"]:visible',
   'div.ql-editor[role="textbox"][contenteditable="true"]:visible',
   'rich-textarea [role="textbox"][contenteditable="plaintext-only"]:visible',
 ].join(", ");
@@ -1791,6 +2049,7 @@ export async function executePromptOnPage({
   let reconnectAttempts = 0;
   let reconnectCount = 0;
   let sent = false;
+  let telemetry = null;
   let expected = page.url();
   const initialPath = requireGemini(expected);
   const fresh = !isChat(expected);
@@ -1880,6 +2139,7 @@ export async function executePromptOnPage({
     const inputMethod = await typePrompt(page, editor, normalized, check, allowFiles);
     check();
     const submitStarted = Date.now();
+    telemetry = attachStreamTelemetry(page, submitStarted);
     await clickSendButton(page, editor, check, async () => {
       check();
       const state = await inspectDraft(editor, { focus: true, allowFiles, expected: normalized });
@@ -1923,6 +2183,7 @@ export async function executePromptOnPage({
     let lastUrl = expected;
     let lastText = "";
     let lastActive = submitted;
+    let lastTextChangeAt = submitted;
     let provisional;
     let replaced = false;
     let verifiedUrl = fresh ? null : expected;
@@ -2044,6 +2305,7 @@ export async function executePromptOnPage({
       }
       if (matched) turnSeenAt ??= now;
       if (matched && generating && !snap.completionReady) sawGeneration = true;
+      if (text !== lastText) lastTextChangeAt = now;
       if (generating || text !== lastText) lastActive = now;
       const elapsed = now - submitted;
       const timeoutReached = now >= deadline;
@@ -2085,7 +2347,12 @@ export async function executePromptOnPage({
         if (checkRetainedDraft) retainedSince ??= now;
       }
       const retained = checkRetainedDraft && retainedSince !== null;
+      const stream = telemetry ? telemetry.snapshot(now) : null;
+      const streamInfo = stream && stream.requests_seen > 0 ? { stream_diagnostics: stream } : {};
       const reason = text ? null
+        : stream?.state === "rate_limited" ? "rate_limited"
+        : (stream?.state === "http_error" || stream?.state === "network_failed") && stream.active_streams === 0 ? "stream_error"
+        : stream?.state === "completed" && stream.active_streams === 0 && !generating && !snap.thinkingActive && newTurn ? "stream_closed_no_text"
         : newTurn && snap.thinkingActive ? "thinking"
         : generating ? "generating"
         : retained ? "draft_retained"
@@ -2093,16 +2360,17 @@ export async function executePromptOnPage({
         : slow ? "page_stalled" : "awaiting_response";
       onProgress({
         ...settings, timing, reconnect_count: reconnectCount,
-        waiting_ms: elapsed, is_generating: generating, response_chars: text.length,
+        waiting_ms: elapsed, no_text_change_ms: now - lastTextChangeAt,
+        is_generating: generating, response_chars: text.length,
         timeout_reached: timeoutReached, conversation_url: verifiedUrl,
         effective_model: modelInfo.applied_model, fallback_used: fallbackUsed,
-        slow_response: slow, wait_reason: reason,
+        slow_response: slow, wait_reason: reason, ...streamInfo,
       });
 
       if (retained && now - retainedSince >= 6000) {
         abandonedDrafts.add(page);
         return {
-          ok: false, error: "SUBMISSION_UNCONFIRMED", wait_reason: reason,
+          ok: false, error: "SUBMISSION_UNCONFIRMED", wait_reason: reason, ...streamInfo,
           conversation_url: verifiedUrl, ...settings, timing, is_generating: false,
           active_model: modelInfo.applied_model, fallback_used: fallbackUsed,
           message: "The prompt is still in the editor. Check the draft and Gemini history before retrying. No automatic resend.",
@@ -2114,7 +2382,7 @@ export async function executePromptOnPage({
         return {
           completion_method: verified ? "verified_actions" : "stable_text",
           ok: true, conversation_url: url, ...settings, timing, reconnect_count: reconnectCount,
-          had_slow_response: sawSlowResponse,
+          had_slow_response: sawSlowResponse, ...streamInfo,
           active_model: modelInfo.applied_model,
           fallback_used: fallbackUsed, response_count: snap.count, response_chars: text.length,
           duration_ms: now - startedAt, response: text,
@@ -2125,7 +2393,7 @@ export async function executePromptOnPage({
       // A soft deadline never stops a live generation or discards settling output.
       if (timeoutReached && !generating && now - lastActive >= 10000) {
         return {
-          ok: false, error: "TIMEOUT", wait_reason: reason, conversation_url: verifiedUrl,
+          ok: false, error: "TIMEOUT", wait_reason: reason, ...streamInfo, conversation_url: verifiedUrl,
           slow_response: sawSlowResponse,
           active_model: modelInfo.applied_model, ...settings, timing,
           is_generating: false, partial_response: text,
@@ -2137,5 +2405,7 @@ export async function executePromptOnPage({
     if (!isCancelled()) throw err;
     await stop();
     return { ok: false, error: "CANCELLED", message: "Task cancelled." };
+  } finally {
+    telemetry?.detach();
   }
 }

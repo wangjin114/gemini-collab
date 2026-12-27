@@ -571,3 +571,87 @@ test("single-task handleTaskStart and handleAsk enforce result_check and status 
   assert.equal(pickedLogin.page, loginTab);
   assert.equal(pickedLogin.state.logged_in, false);
 });
+
+test("packGitDiff paths filters tracked and untracked changes, rejects invalid specs and unknown modes", async t => {
+  const { cwd, git } = temporaryRepo(t);
+  fs.mkdirSync(path.join(cwd, "src"));
+  fs.mkdirSync(path.join(cwd, "docs"));
+  fs.writeFileSync(path.join(cwd, "src", "app.js"), "export const v = 1;\n");
+  fs.writeFileSync(path.join(cwd, "docs", "guide.md"), "# Guide\n");
+  git("add", "src/app.js", "docs/guide.md");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
+
+  fs.writeFileSync(path.join(cwd, "src", "app.js"), "export const v = 2;\n");
+  fs.writeFileSync(path.join(cwd, "src", "new.js"), "export const n = 3;\n");
+  fs.writeFileSync(path.join(cwd, "docs", "guide.md"), "# Updated Guide\n");
+  fs.writeFileSync(path.join(cwd, "docs", "extra.md"), "Extra\n");
+
+  const scoped = await pack.packGitDiff({ cwd, mode: "all", include_untracked: true, paths: ["src/"] });
+  assert.equal(scoped.summary.error, undefined);
+  assert.deepEqual(scoped.summary.paths, ["src"]);
+  assert.equal(scoped.summary.untracked_files, 1);
+  assert.match(scoped.markdown, /src\/app\.js/);
+  assert.match(scoped.markdown, /src\/new\.js/);
+  assert.doesNotMatch(scoped.markdown, /docs\/guide\.md|docs\/extra\.md/);
+  assert.deepEqual(scoped.locations.map(l => l.file).sort(), ["src/app.js", "src/new.js"]);
+
+  // Unknown mode fails closed instead of silently falling back to unstaged.
+  const badMode = await pack.packGitDiff({ cwd, mode: "working_tree" });
+  assert.match(badMode.summary.error ?? "", /mode/i);
+  assert.equal(badMode.markdown, "");
+
+  // Unsafe or malformed path filters are rejected before running git.
+  for (const badPaths of [
+    "src/app.js",
+    [],
+    ["../outside.js"],
+    ["/abs/path.js"],
+    ["C:/abs/path.js"],
+    [":(glob)src/*.js"],
+    ["-p"],
+    [".git/config"],
+    [".env"],
+    ["src/\0bad.js"],
+    Array.from({ length: 51 }, (_, i) => `f${i}.js`),
+  ]) {
+    const res = await pack.packGitDiff({ cwd, mode: "all", paths: badPaths });
+    assert.match(res.summary.error ?? "", /paths/i, `expected error for ${JSON.stringify(badPaths)}`);
+    assert.equal(res.markdown, "");
+  }
+});
+
+test("validateSafeFilePath blocks global .git access, redactSecrets covers modern tokens, and profile dir rejects junctions", t => {
+  const { cwd } = temporaryRepo(t);
+  const gitConfig = path.join(cwd, ".git", "config");
+  assert.equal(fs.existsSync(gitConfig), true);
+  assert.equal(pack.validateSafeFilePath(gitConfig).safe, false);
+
+  const npmTok = "npm_" + "a".repeat(36);
+  const hfTok = "hf_" + "b".repeat(30);
+  const pypiTok = "pypi-" + "c".repeat(40);
+  const stripeTok = "sk_live_" + "d".repeat(24);
+  const sample = [
+    `NPM=${npmTok}`,
+    `HF=${hfTok}`,
+    `PYPI=${pypiTok}`,
+    `STRIPE=${stripeTok}`,
+    "CLONE=https://alice:supersecret99@github.com/org/repo.git",
+    "SAFE_HANDLE=https://example.com/@author/post",
+    "SAFE_PLACEHOLDER=https://alice:REDACTED@github.com/org/repo.git",
+  ].join("\n");
+  const redacted = pack.redactSecrets(sample);
+  assert.equal(redacted.redaction_count, 5);
+  assert.doesNotMatch(redacted.text, new RegExp([npmTok, hfTok, pypiTok, stripeTok, "supersecret99"].join("|")));
+  assert.match(redacted.text, /https:\/\/\[REDACTED_HTTP_BASIC_AUTH\]@github\.com\/org\/repo\.git/);
+  assert.match(redacted.text, /https:\/\/example\.com\/@author\/post/);
+  assert.match(redacted.text, /https:\/\/alice:REDACTED@github\.com\/org\/repo\.git/);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collab-profile-link-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const realDir = path.join(dir, "real");
+  const linkDir = path.join(dir, "link");
+  fs.mkdirSync(realDir);
+  fs.symlinkSync(realDir, linkDir, "junction");
+  assert.throws(() => edge.assertPlainProfileDir(path.join(linkDir, "profile")), /INVALID_PROFILE_DIR/);
+  assert.equal(edge.assertPlainProfileDir(path.join(realDir, "plain-profile")), path.resolve(realDir, "plain-profile"));
+});

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { TaskRecovery } from "../task-recovery.mjs";
+import { TaskRecovery, probeWindowsLivePids, PROCESS_STARTED_MS } from "../task-recovery.mjs";
 import { summarizeBatch } from "../batch.mjs";
 import { randomUUID } from "node:crypto";
 
@@ -103,4 +103,70 @@ test("interrupted groups retain their order, survive missing siblings and never 
   write(5, { batch_id, batch_index: 1, batch_size: 2 });
   write(6, { batch_id, batch_index: 1, batch_size: 2 });
   assert.ok(recovery.interrupted(30).every(t => !t.batch_id));
+});
+
+test("Windows PID reuse recovers dead predecessor markers without reclaiming live or unknown owners", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collab-pid-reuse-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const recovery = new TaskRecovery(path.join(dir, "sessions.json"));
+  fs.mkdirSync(recovery.dir, { recursive: true });
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const pastMs = nowMs - 10000;
+  const past = new Date(pastMs).toISOString();
+
+  // 1. Live marker written by this process must stay live.
+  recovery.save({ task_id: "gw_selflive_000001", phase: "waiting", created_at: now, updated_at: now, started_at: now });
+
+  // 2. Dead predecessor whose PID was recycled to this exact process (different owner token).
+  const writeRaw = (task_id, fields) => {
+    const file = path.join(recovery.dir, task_id + ".json");
+    fs.writeFileSync(file, JSON.stringify({
+      task_id, phase: "queued", created_at: past, updated_at: past, started_at: null, ...fields,
+    }));
+    fs.utimesSync(file, new Date(pastMs), new Date(pastMs));
+  };
+  writeRaw("gw_selfdead_000002", { pid: process.pid, owner: "deadbeef01234567", pid_started_ms: pastMs - 500 });
+
+  // 3. Foreign live PIDs probed as: non-node recycled process, newer node process, same node process (even under NTP jump), and access-denied unknown process.
+  const foreignPids = new Map([
+    [900001, { state: "alive", name: "git", startMs: pastMs - 1000 }],
+    [900002, { state: "alive", name: "node", startMs: nowMs }],
+    [900003, { state: "alive", name: "node", startMs: pastMs - 500 }],
+    [900004, { state: "unknown" }],
+    [900005, { state: "exited" }],
+  ]);
+  writeRaw("gw_nonnode_000003", { pid: 900001, owner: "1111111111111111", pid_started_ms: pastMs - 1000 });
+  writeRaw("gw_newnode_000004", { pid: 900002, owner: "2222222222222222", pid_started_ms: pastMs - 1000 });
+  // Simulate NTP jumping updated_at backwards while pid_started_ms still matches kernel startMs.
+  const ntpBack = new Date(pastMs - 5000).toISOString();
+  const ntpFile = path.join(recovery.dir, "gw_ntpnode_000005.json");
+  fs.writeFileSync(ntpFile, JSON.stringify({
+    task_id: "gw_ntpnode_000005", pid: 900003, owner: "3333333333333333",
+    pid_started_ms: pastMs - 480, phase: "waiting", created_at: ntpBack, updated_at: ntpBack, started_at: ntpBack,
+  }));
+  fs.utimesSync(ntpFile, new Date(pastMs - 5000), new Date(pastMs - 5000));
+  writeRaw("gw_unknown_000006", { pid: 900004, owner: "4444444444444444", pid_started_ms: pastMs - 1000 });
+  writeRaw("gw_gone_000007", { pid: 900005, owner: "5555555555555555", pid_started_ms: pastMs - 1000 });
+
+  const recovered = recovery.interrupted(30, {
+    platform: "win32",
+    isPidAlive: () => true,
+    probeLivePids: (pids) => new Map(pids.map(pid => [pid, foreignPids.get(pid)])),
+  });
+  assert.deepEqual(
+    recovered.map(r => r.task_id).sort(),
+    ["gw_gone_000007", "gw_newnode_000004", "gw_nonnode_000003", "gw_selfdead_000002"],
+  );
+});
+
+test("Windows live PID probe reports current node process name and accurate start time", { skip: process.platform !== "win32" }, () => {
+  const probed = probeWindowsLivePids([process.pid, 2147483640]);
+  const self = probed.get(process.pid);
+  assert.ok(self, "expected live info for current PID");
+  assert.equal(self.state, "alive");
+  assert.equal(self.name.toLowerCase(), "node");
+  assert.ok(Number.isSafeInteger(self.startMs));
+  assert.ok(Math.abs(PROCESS_STARTED_MS - self.startMs) < 5000, `unexpected startMs drift: ${PROCESS_STARTED_MS - self.startMs}`);
+  assert.equal(probed.get(2147483640)?.state, "exited");
 });

@@ -87,4 +87,30 @@ test("a live writer keeps its lock, and malformed lock contents are never remove
   await assert.rejects(store.clearSession("waiting"), /SESSION_WRITE_FAILED/);
   assert.equal(fs.readFileSync(foreign, "utf8"), "retain");
   assert.equal(store.getSession("waiting").turns, 1);
+  fs.unlinkSync(foreign);
+  fs.rmdirSync(lock);
+});
+
+test("self-PID recycled predecessor lock is reaped without bypassing empty legacy locks or active self locks", async () => {
+  const { PROCESS_OWNER_ID } = await import("../task-recovery.mjs");
+  const lock = file + ".lock";
+  const marker = path.join(lock, process.pid + "-abcdef0123456789");
+  fs.mkdirSync(lock);
+  fs.writeFileSync(marker, "deadbeef01234567");
+  await store.upsertSession("reclaimed", { turns: 4 });
+  assert.equal(store.getSession("reclaimed").turns, 4);
+  assert.equal(fs.existsSync(lock), false);
+
+  // An active lock holding this process's own owner token must not be reaped prematurely.
+  const ownMarker = path.join(lock, process.pid + "-fedcba9876543210");
+  fs.mkdirSync(lock);
+  fs.writeFileSync(ownMarker, PROCESS_OWNER_ID);
+  const waiting = store.upsertSession("own-lock", { turns: 1 });
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(store.getSession("own-lock"), null);
+  assert.ok(fs.existsSync(ownMarker));
+  fs.unlinkSync(ownMarker);
+  fs.rmdirSync(lock);
+  await waiting;
+  assert.equal(store.getSession("own-lock").turns, 1);
 });

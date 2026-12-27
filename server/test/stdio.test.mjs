@@ -22,6 +22,10 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     request(18, "tools/call", { name: "gemini_web_research", arguments: {
       action: "status", conversation_url: "https://example.org/app/example",
     } }),
+    request(19, "tools/call", { name: "gemini_web_research", arguments: {
+      action: "report", conversation_url: "https://gemini.google.com/app/example", refresh: true,
+    } }),
+    request(20, "tools/call", { name: "gemini_web_launch", arguments: { browser: "safari" } }),
     request(4, "tools/call", { name: "gemini_web_metrics", arguments: {} }),
     request(5, "tools/call", { name: "gemini_web_ask",
       arguments: { prompt: "test", mode: "sync", thinking_level: "other", auto_launch: false } }),
@@ -77,16 +81,21 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     assert.equal(JSON.parse(readFileSync(new URL(file, import.meta.url), "utf8")).version, version);
   }
   const tools = replies.get(2).tools;
-  assert.equal(new Set(tools.map((tool) => tool.name)).size, 15);
+  assert.equal(new Set(tools.map((tool) => tool.name)).size, 16);
+  assert.ok(tools.every(t => t.annotations && typeof t.annotations.readOnlyHint === "boolean"));
+  assert.ok(tools.some(t => t.name === "gemini_web_save_assets"));
   assert.deepEqual(tools.find(t => t.name === "gemini_web_research").inputSchema.properties.action.enum,
     ["plan", "status", "confirm", "report"]);
-  for (const id of [17, 18]) assert.equal(JSON.parse(replies.get(id).content[0].text).error, "INVALID_RESEARCH_REQUEST");
+  assert.equal(tools.find(t => t.name === "gemini_web_research").inputSchema.properties.refresh.type, "boolean");
+  for (const id of [17, 18, 19]) assert.equal(JSON.parse(replies.get(id).content[0].text).error, "INVALID_RESEARCH_REQUEST");
+  assert.equal(replies.get(20).isError, true);
+  assert.equal(JSON.parse(replies.get(20).content[0].text).error, "INVALID_BROWSER");
   const delegate = tools.find(tool => tool.name === "gemini_web_delegate").inputSchema;
   assert.equal(delegate.properties.max_calls.maximum, 3);
   assert.equal(JSON.parse(replies.get(10).content[0].text).plan.strategy, "parallel");
   assert.equal(JSON.parse(replies.get(11).content[0].text).plan.strategy, "local");
   assert.deepEqual(delegate.properties.expected_strategy.enum, ["local", "single", "parallel", "sequential"]);
-  assert.deepEqual(delegate.properties.result_check.enum, ["json_object", "verified_review"]);
+  assert.deepEqual(delegate.properties.result_check.enum, ["json_object", "verified_review", "verified_patch"]);
   assert.deepEqual(delegate.properties.context_mode.enum, ["full", "smart"]);
   const mismatch = JSON.parse(replies.get(12).content[0].text);
   assert.equal(mismatch.error, "STRATEGY_MISMATCH");
@@ -102,7 +111,7 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
   assert.equal(JSON.parse(replies.get(16).content[0].text).error, "INVALID_RESULT_CHECK");
   const batch = tools.find(t => t.name === "gemini_web_batch_start").inputSchema;
   assert.equal(batch.properties.tasks.maxItems, 10);
-  assert.deepEqual(batch.properties.tasks.items.properties.result_check.enum, ["json_object", "verified_review"]);
+  assert.deepEqual(batch.properties.tasks.items.properties.result_check.enum, ["json_object", "verified_review", "verified_patch"]);
   assert.equal(JSON.parse(replies.get(7).content[0].text).error, "INVALID_DEPENDENCY");
   for (const id of [8, 9]) assert.equal(JSON.parse(replies.get(id).content[0].text).error, "BATCH_NOT_FOUND");
   assert.ok(tools.some(tool => tool.name === "gemini_web_metrics"));
@@ -110,6 +119,11 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
   assert.equal(metricsPayload.requests, 0);
   assert.equal(metricsPayload.persistence.enabled, false);
   assert.deepEqual(metricsPayload.startup.warm.requests, 0);
+  assert.deepEqual(metricsPayload.research, {
+    actions: { plan: 0, status: 0, confirm: 0, report: 0 },
+    completed_reports: 0,
+    errors: {},
+  });
   assert.equal(JSON.parse(replies.get(5).content[0].text).error, "INVALID_THINKING_LEVEL");
   assert.equal(JSON.parse(replies.get(6).content[0].text).error, "INVALID_ROUTING_MODE");
   const schema = tools.find((tool) => tool.name === "gemini_web_task_start").inputSchema;
@@ -125,14 +139,17 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
   );
   for (const name of ["gemini_web_task_start", "gemini_web_ask"]) {
     const props = tools.find(t => t.name === name).inputSchema.properties;
-    assert.deepEqual(props.result_check.enum, ["json_object", "verified_review"]);
+    assert.deepEqual(props.result_check.enum, ["json_object", "verified_review", "verified_patch"]);
     assert.equal(props.git_diff.properties.include_untracked.type, "boolean");
+    assert.equal(props.git_diff.properties.paths.type, "array");
+    assert.equal(props.git_diff.properties.paths.maxItems, 50);
     assert.deepEqual(props.thinking_level.enum, ["low", "medium", "high", "auto"]);
     assert.deepEqual(props.routing_mode.enum, ["manual", "auto"]);
     assert.equal(props.routing_mode.default, "manual");
     assert.deepEqual(props.context_mode.enum, ["full", "smart", "incremental"]);
     assert.equal(props.context_mode.default, "full");
     assert.ok(props.preset.enum.includes("review_structured"));
+    assert.ok(props.preset.enum.includes("patch_structured"));
     assert.equal(props.custom_template.maxLength, 4000);
     assert.equal(props.context_budget_chars.maximum, 48000);
     const { timeout_seconds, ui_mode } = tools.find(t => t.name === name).inputSchema.properties;
@@ -141,10 +158,11 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     assert.equal(ui_mode.default, "task");
     assert.deepEqual(ui_mode.enum, ["task", "chat"]);
   }
-  for (const name of ["gemini_web_ask", "gemini_web_task_start", "gemini_web_list_chats", "gemini_web_read_chat", "gemini_web_new_chat"]) {
+  for (const name of ["gemini_web_ask", "gemini_web_task_start", "gemini_web_list_chats", "gemini_web_read_chat", "gemini_web_save_assets", "gemini_web_new_chat"]) {
     assert.equal(tools.find(t => t.name === name).inputSchema.properties.project_root.type, "string");
   }
   assert.equal(tools.find(t => t.name === "gemini_web_read_chat").inputSchema.properties.research_report.type, "boolean");
+  assert.equal(tools.find(t => t.name === "gemini_web_read_chat").inputSchema.properties.canvas_artifact.type, "boolean");
   assert.equal(replies.get(3).isError, true);
   assert.equal(JSON.parse(replies.get(3).content[0].text).error, "UNTRUSTED_GEMINI_URL");
 });

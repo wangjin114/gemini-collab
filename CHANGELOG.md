@@ -2,6 +2,24 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [4.0.0] - 2026-12-28
+
+### Breakthrough Capabilities
+
+- **CDP Real-Time Generation Stream Telemetry (`server/stream-telemetry.mjs`)**: Attach a zero-payload, read-only network observer to Gemini generation endpoints (`StreamGenerate`, `executeGraphqlStream`, `BardFrontendService`) during active turns. Distinguish HTTP 429 rate limits (`wait_reason: "rate_limited"`), HTTP 5xx / QUIC / TCP resets (`wait_reason: "stream_error"`), and completed empty streams (`wait_reason: "stream_closed_no_text"`) in real time without inspecting bodies or cookies, exposing `stream_diagnostics` on task status and `rate_limited_rate` / `stream_error_rate` in `gemini_web_metrics`.
+- **Authenticated Generated-Image Asset Extraction (`gemini_web_save_assets` & `server/asset-extractor.mjs`)**: Add the 16th MCP tool to download full-resolution generated images (`>=128x128`) directly from the authenticated Gemini session to a validated local directory with ancestor symlink/junction guards, `.git`/sensitive-directory rejection, host allowlisting, binary magic-byte sniffing (PNG/JPEG/WebP/GIF), 20 MB cap, SHA-256 deduplication, and atomic writes.
+- **Deterministically Verified Patch Synthesis (`preset: "patch_structured"` + `result_check: "verified_patch"`, `server/patch-verifier.mjs`)**: Verify every model-proposed edit hunk strictly in memory against the immutable pre-dispatch file snapshot across `gemini_web_task_start`, `gemini_web_ask`, `gemini_web_batch_start`, and `gemini_web_delegate` (including sequential `draft → critique → verified_patch revision`). Enforces unique anchor matching, non-overlapping spans, secret detection, exact 1-based line ranges, and unified diff previews without ever modifying local files.
+- **MCP Protocol Modernization & Gemini Canvas Extraction**: Add standard MCP `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) to all 16 tools, stream live non-sensitive `notifications/progress` updates when clients supply `_meta.progressToken`, and add read-only `canvas_artifact: true` extraction to `gemini_web_read_chat` with last-turn title verification for Gemini Canvas code and document panels.
+
+### Reliability, Deep Research & Security Hardening
+
+- Fix Windows PID reuse collisions in `TaskRecovery` and `directory-lock` by recording opaque per-process owner tokens and startup timestamps, immediately recovering self-PID recycled predecessors and safely probing foreign Windows PIDs without reclaiming live or unknown owners.
+- Upgrade Deep Research report extraction (`gemini_web_research` and `gemini_web_read_chat` with `research_report: true`) to preserve CommonMark headings, tables, fenced code blocks, lists, KaTeX math, clean bold/code boundaries, and credential-free HTTPS links, unify `data-testid` / `data-test-id` selectors, and deduplicate `sources`.
+- Add safe `refresh: true` support on `gemini_web_research` (`action: "status"`) to recover from stale frontend streams after checking for unsaved drafts (`DRAFT_PRESENT`), report post-confirmation `researching` (`stage: "starting"`), recognize single-turn open Deep Research panels, report disabled confirmation buttons (`reason: "confirm_button_disabled"`), and surface `LOGIN_REQUIRED` cleanly after session expiry.
+- Add anonymous Deep Research action, completion, and error counters to `gemini_web_metrics` (with cross-process merge persistence), add `input_menu_visible` and `prompt-input` to `gemini_web_doctor` DOM canary checks, and expose `no_text_change_ms` on running task status.
+- Add opt-in `git_diff.paths` (1–50 repo-relative files or directories) for scoped tracked and untracked diff reviews across single tasks, batches, and delegation; reject unknown `git_diff.mode` values instead of falling back silently.
+- Protect collapsed running and freshly confirmed Deep Research tabs from idle reclamation, guard Node `launchDedicatedEdge` profile directories against symlinks/junctions (`INVALID_PROFILE_DIR`) and PowerShell wildcard paths, reject invalid `gemini_web_launch` `browser` values (`INVALID_BROWSER`), block global `.git` paths in `validateSafeFilePath`, and expand secret redaction for npm, HuggingFace, PyPI, Stripe, and HTTP Basic Auth URL credentials.
+
 ## [3.11.0] - 2026-12-26
 
 - Add `gemini_web_research` with explicit plan, status, confirm and report operations. Reuse the existing queue, draft checks and tab locks. Resume by URL without replaying prompts or confirmation clicks.

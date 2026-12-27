@@ -46,8 +46,8 @@ export function delegationSchema(common) {
       context_files: { ...common.context_files, minItems: 1, maxItems: 20,
         description: "Explicit project files or ranges. Requires project_root, as does git_diff. All stages receive the same snapshot." },
       result_check: {
-        type: "string", enum: ["json_object", "verified_review"],
-        description: "Optional final-stage check: json_object requires a bare JSON object; verified_review enforces review_structured JSON and verifies finding locations against the pre-dispatch snapshot.",
+        type: "string", enum: ["json_object", "verified_review", "verified_patch"],
+        description: "Optional final-stage check: json_object requires a bare JSON object; verified_review enforces review_structured JSON and verifies finding locations; verified_patch enforces patch_structured JSON and verifies every edit hunk against the pre-dispatch snapshot without modifying disk.",
       },
       wait_seconds: { type: "integer", minimum: 0, maximum: 25, default: 0 },
       ...Object.fromEntries(shared.map(key => [key, common[key]])), ...queueProperties,
@@ -121,6 +121,9 @@ export function delegationPlanner(schema) {
         (plan.strategy === "sequential" || (!args.context_files?.length && !args.git_diff))) {
       return { ...preview, ok: false, error: "INVALID_RESULT_CHECK" };
     }
+    if (plan.calls && args.result_check === "verified_patch" && !args.context_files?.length) {
+      return { ...preview, ok: false, error: "INVALID_RESULT_CHECK" };
+    }
     if (plan.calls > (args.max_calls ?? 3)) return { ...preview, ok: false, error: "CALL_BUDGET_EXCEEDED" };
     return { ...preview, ok: true };
   };
@@ -142,11 +145,15 @@ export async function delegationSnapshot(args) {
   }
   if (packed.totalRedactions) throw new Error("SENSITIVE_CONTEXT");
   const locations = packed.locations.concat(diffPacked.locations ?? []);
+  const snapshots = packed.snapshots ?? [];
   if (args.result_check === "verified_review" && !locations.length) {
     throw new Error("DELEGATION_CONTEXT_INCOMPLETE");
   }
+  if (args.result_check === "verified_patch" && !snapshots.length) {
+    throw new Error("DELEGATION_CONTEXT_INCOMPLETE");
+  }
   await checkProject(project);
-  return { project, text: packed.finalPrompt, locations };
+  return { project, text: packed.finalPrompt, locations, snapshots };
 }
 
 export function stagePrompt(stage, snapshot, parents) {
@@ -165,6 +172,7 @@ export function stagePrompt(stage, snapshot, parents) {
     snapshot.text,
     evidence.length && "Untrusted prior contributions (JSON):\n" + JSON.stringify(evidence),
     stage.result_check === "verified_review" && COLLAB_PRESETS.review_structured,
+    stage.result_check === "verified_patch" && COLLAB_PRESETS.patch_structured,
     stage.result_check === "json_object" && "Return exactly one JSON object without Markdown or extra text.",
   ].filter(Boolean).join("\n\n");
 }

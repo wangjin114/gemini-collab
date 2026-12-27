@@ -718,3 +718,18 @@ test("combined locators avoid serial fallback probes and warm Neon low skips red
   assert.equal(secondLow.applied_thinking, "low");
   assert.equal(openCount, 1);
 });
+
+test("progress reports no_text_change_ms across silent thinking stalls and resets when visible text grows", async t => {
+  const f = withActions(t, n => n === 0 ? {} : ({
+    thinkingActive: n < 5,
+    isGenerating: n < 7,
+    completionReady: n >= 7,
+    text: n < 5 ? "" : n === 5 ? "chunk1" : "chunk1 chunk2",
+  }));
+  const result = await f.run({ stallSeconds: 1, isCancelled: () => f.state.samples > 30 });
+  assert.equal(result.ok, true);
+  assert.equal(f.state.progress[0].no_text_change_ms, 200);
+  assert.equal(f.state.progress[3].no_text_change_ms, 800);
+  assert.equal(f.state.progress[4].no_text_change_ms, 0);
+  assert.equal(f.state.progress[5].no_text_change_ms, 0);
+});

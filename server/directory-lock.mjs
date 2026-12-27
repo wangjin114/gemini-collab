@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { ownerExited } from "./task-recovery.mjs";
+import { ownerExited, PROCESS_OWNER_ID } from "./task-recovery.mjs";
 
 // Publish a nonempty directory atomically. A contender can only remove the
 // exact dead owner's marker, never a successor's lock or arbitrary contents.
@@ -43,7 +43,20 @@ function reapDeadWriter(lockDir) {
   if (!entries.length) { fs.rmdirSync(lockDir); return true; }
   const match = /^([1-9]\d*)-[0-9a-f]{16}$/.exec(entries[0]);
   if (!match || entries.length !== 1) throw new Error("LOCK_FAILED");
-  if (!ownerExited(Number(match[1]))) return false;
+  const pid = Number(match[1]);
+  let ownerToken;
+  if (pid === process.pid) {
+    try {
+      const file = path.join(lockDir, entries[0]);
+      const st = fs.lstatSync(file);
+      if (st.isFile() && st.size > 0 && st.size <= 64) {
+        ownerToken = fs.readFileSync(file, "utf8").trim();
+      }
+    } catch {
+      // Fall back to standard PID liveness when the marker disappears or cannot be read.
+    }
+  }
+  if (!ownerExited(pid, { owner: ownerToken })) return false;
   removeOwner(lockDir, entries[0]);
   return true;
 }
@@ -58,7 +71,7 @@ export async function acquireDirectoryLock(lockDir, waitMs = 0) {
     if (!fs.lstatSync(path.dirname(lockDir)).isDirectory()) throw new Error("LOCK_FAILED");
     fs.mkdirSync(staged, { mode: 0o700 });
     stagedCreated = true;
-    fs.writeFileSync(path.join(staged, owner), "", { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(path.join(staged, owner), PROCESS_OWNER_ID, { flag: "wx", mode: 0o600 });
     const deadline = Date.now() + waitMs;
     let retries = 0;
     for (;;) {

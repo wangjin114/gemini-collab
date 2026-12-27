@@ -28,8 +28,8 @@ export function batchSchema(common) {
               description: "IDs of earlier items that must succeed first. No text is copied.",
             },
             result_check: {
-              type: "string", enum: ["json_object", "verified_review"],
-              description: "Optional strict JSON object or parsed review_structured with verified locations.",
+              type: "string", enum: ["json_object", "verified_review", "verified_patch"],
+              description: "Optional strict JSON object, parsed review_structured with verified locations, or parsed patch_structured with verified snapshot hunks.",
             },
             ...common, ...queueProperties,
           },
@@ -60,6 +60,9 @@ export function batchValidator(schema) {
       if (item.result_check === "verified_review" && item.preset !== "review_structured") {
         return invalid("INVALID_RESULT_CHECK");
       }
+      if (item.result_check === "verified_patch" && item.preset !== "patch_structured") {
+        return invalid("INVALID_RESULT_CHECK");
+      }
       seen.add(item.id);
     }
     return null;
@@ -70,6 +73,10 @@ export function passesResultCheck(check, result) {
   if (check === "verified_review") {
     return !result.review_warning && Array.isArray(result.review?.findings) &&
       result.review.findings.every(f => f.location_verified === true);
+  }
+  if (check === "verified_patch") {
+    return !result.patch_warning && result.patch?.verified === true &&
+      Array.isArray(result.patch?.edits) && result.patch.edits.length > 0;
   }
   if (check === "json_object") {
     try {
@@ -102,6 +109,7 @@ export function summarizeBatch(tasks) {
       queue_position: t.queue_position, wait_reason: t.wait_reason ?? null,
       response_chars: t.response_chars, error: t.error, result_check: t.result_check,
       session_warning: t.details?.session_warning, review_warning: t.details?.review_warning,
+      patch_warning: t.details?.patch_warning,
     };
   });
   const status = counts.running || counts.queued ? "running"

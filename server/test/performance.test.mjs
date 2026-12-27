@@ -299,4 +299,23 @@ test("metrics track cold vs warm, task breakdowns, slow/timeout rates, failure s
   fs.copyFileSync(rateFile, path.join(realTarget, "other.json"));
   const viaLink = new RequestMetrics({ persistFile: path.join(junctionParent, "other.json") });
   assert.equal(viaLink.snapshot().persistence.warning, "METRICS_READ_FAILED");
+
+  // Anonymous Deep Research counters persist cleanly without leaking topics, titles, or URLs.
+  const researchFile = path.join(dir, "research-metrics.json");
+  const r1 = new RequestMetrics({ persistFile: researchFile, capacity: 10 });
+  r1.recordResearch("plan", { ok: true, phase: "awaiting_confirmation", topic: "SECRET_RESEARCH_TOPIC" });
+  r1.recordResearch("status", { ok: true, phase: "researching", conversation_url: "https://gemini.google.com/app/secret_chat" });
+  r1.recordResearch("confirm", { ok: false, error: "RESEARCH_PLAN_CHANGED" });
+  r1.recordResearch("report", { ok: true, phase: "completed", title: "SECRET_REPORT_TITLE", response: "SECRET_BODY" });
+  await r1.flush();
+  const r2 = new RequestMetrics({ persistFile: researchFile, capacity: 10 });
+  const rSnap = r2.snapshot();
+  assert.deepEqual(rSnap.research, {
+    actions: { plan: 1, status: 1, confirm: 1, report: 1 },
+    completed_reports: 1,
+    errors: { RESEARCH_PLAN_CHANGED: 1 },
+  });
+  const rawResearchDisk = fs.readFileSync(researchFile, "utf8");
+  assert.doesNotMatch(rawResearchDisk, /SECRET_RESEARCH_TOPIC|secret_chat|SECRET_REPORT_TITLE|SECRET_BODY/);
+  assert.doesNotMatch(JSON.stringify(rSnap), /SECRET_RESEARCH_TOPIC|secret_chat|SECRET_REPORT_TITLE|SECRET_BODY/);
 });

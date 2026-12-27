@@ -12,9 +12,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v3.11.0"><img src="https://img.shields.io/badge/v3.11.0-111827?style=flat-square&labelColor=090D16" alt="v3.11.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.0.0"><img src="https://img.shields.io/badge/v4.0.0-111827?style=flat-square&labelColor=090D16" alt="v4.0.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
-  <a href="#reference"><img src="https://img.shields.io/badge/15%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="15 MCP Tools" /></a>
+  <a href="#reference"><img src="https://img.shields.io/badge/16%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="16 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v3.11.0** adds opt-in untracked file packing (`git_diff.include_untracked`) with verified review locations, unified `result_check` on `gemini_web_task_start` & `gemini_web_ask`, multi-tab `gemini_web_status` selection, launcher profile reparse guards, and validation/submission rate metrics. [See all changes](./CHANGELOG.md).
+> **v4.0.0** introduces four breakthrough upgrades: zero-payload CDP generation stream telemetry (`rate_limited` / `stream_error` / `stream_closed_no_text`), authenticated generated-image asset extraction (`gemini_web_save_assets`), deterministically verified multi-file patch synthesis (`patch_structured` + `verified_patch`), and modern MCP tool annotations, live `notifications/progress`, and Gemini Canvas extraction (`canvas_artifact`), alongside Windows PID-reuse fixes, Markdown Deep Research reports with safe `refresh`, and `git_diff.paths` scoped reviews. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -173,17 +173,18 @@ flowchart TB
 | `gemini_web_task_cancel` | Cancel an item or a whole batch | `task_id` or `batch_id` |
 | `gemini_web_ask` | Prompt helper (defaults to `mode: "task"` background task mode; pass `mode: "sync"` only for single-call blocking) | Same as above + `mode` (`task` default / `sync`) |
 | `gemini_web_list_chats` | Search sidebar history + scoped `session_key` entries | `project_root`, `keyword`, `limit` |
-| `gemini_web_read_chat` | Read last N turns as Markdown. With `research_report: true`, provide a URL or bound session for a single open tab showing the last turn’s completed Deep Research panel. Returns plain text in `response` and HTTPS links in `sources`. Never starts research. | `conversation_url`, `session_key`, `project_root`, `max_turns`, `research_report` |
+| `gemini_web_read_chat` | Read last N turns as Markdown. With `research_report: true`, read an already-open last-turn Deep Research panel as Markdown + deduplicated HTTPS `sources`. With `canvas_artifact: true`, extract an already-open last-turn Gemini Canvas code or document panel. Strictly read-only. | `conversation_url`, `session_key`, `project_root`, `max_turns`, `research_report`, `canvas_artifact` |
+| `gemini_web_save_assets` | Download authenticated full-resolution generated images (`>=128x128`) from the latest Gemini turn to a validated local directory with magic-byte sniffing, SHA-256 dedup, and atomic writes | `output_dir`, `conversation_url`, `session_key`, `project_root`, `max_images`, `prefix` |
 | `gemini_web_read_last` | Read the latest reply on the active tab | — |
-| `gemini_web_research` | Request a Deep Research plan, check progress, confirm a plan or retrieve its report | `action`, `topic`, `conversation_url`, `plan_id`, `approved` |
+| `gemini_web_research` | Request a Deep Research plan, check progress (with optional safe `refresh`), confirm a plan or retrieve its Markdown report | `action`, `topic`, `conversation_url`, `plan_id`, `approved`, `refresh` |
 | `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key`, `project_root` |
 
-Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`.
+Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `patch_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`. All 16 tools declare MCP safety `annotations` (`readOnlyHint`, `openWorldHint`, etc.), and task/batch/delegation waits stream live `notifications/progress` when `_meta.progressToken` is provided.
 
 #### Deep Research
 
 1. Use `{"action":"plan","topic":"Compare MCP task recovery across protocol revisions"}` only for authorized research. It sends up to 4,000 characters to Gemini in a new chat and may use quota. The site can advance independently. Keep the returned `conversation_url`.
-2. Call `status` with that URL. While `planning` or `researching`, check again later. The optional `stage` reflects the page (`searching`, `writing` or `in_progress`). The source count reflects visible links and may stay at zero. Each check releases its queue slot.
+2. Call `status` with that URL. While `planning` or `researching`, check again later. The optional `stage` reflects the page (`starting`, `searching`, `writing` or `in_progress`). Pass `refresh: true` on `status` if the tab looks stuck on a stale stream; it reloads only when no draft is present and never sends or confirms. The source count reflects deduplicated visible links and may stay at zero. Each check releases its queue slot.
 3. Only for `awaiting_confirmation`, inspect the plan. With authorization, call `confirm` with the URL, current `plan_id` and `approved: true`. The ID is single-use, bound to the tab, and expires after ten minutes. `confirmation_sent` records a click. Check status for the outcome.
 4. For `report_card` or `completed`, call `report` with the URL to open the last research card if needed and read `response` and `sources`. For a strictly read-only check of an open panel use `gemini_web_read_chat`.
 

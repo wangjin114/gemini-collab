@@ -11,8 +11,32 @@ const SESSIONS_FILE =
 
 const MAX_TASKS_RETAINED = 30;
 const tasks = new Map();
+const taskListeners = new Map();
 const recovery = new TaskRecovery(SESSIONS_FILE);
 let recoveryWarning = null;
+
+export function subscribeTaskProgress(taskId, listener) {
+  if (!taskId || typeof listener !== "function") return () => {};
+  let set = taskListeners.get(taskId);
+  if (!set) {
+    set = new Set();
+    taskListeners.set(taskId, set);
+  }
+  set.add(listener);
+  return () => {
+    set.delete(listener);
+    if (!set.size) taskListeners.delete(taskId);
+  };
+}
+
+function notifyTaskListeners(task) {
+  const set = taskListeners.get(task.task_id);
+  if (!set?.size) return;
+  for (const listener of [...set]) {
+    try { listener(task); } catch {}
+  }
+  if (task.finished_ms != null) taskListeners.delete(task.task_id);
+}
 
 export function recoverInterruptedTasks() {
   try {
@@ -219,6 +243,7 @@ export function updateTask(taskId, patch) {
     if (t.status === "completed" || t.status === "cancelled") {
       t.wait_reason = null;
       t.slow_response = false;
+      t.no_text_change_ms = 0;
     }
     t.finished_ms = Date.now();
     t.queue_position = null;
@@ -233,6 +258,7 @@ export function updateTask(taskId, patch) {
       t.recovery_warning = "TASK_RECOVERY_WRITE_FAILED";
     }
   }
+  notifyTaskListeners(t);
   return t;
 }
 
@@ -286,10 +312,12 @@ export function serializeTask(t, { includeResponse = true, includeDetails = true
     prompt_preview: t.prompt_preview,
     response_chars: t.response_chars,
     waiting_ms: t.waiting_ms ?? 0,
+    no_text_change_ms: t.no_text_change_ms ?? 0,
     is_generating: Boolean(t.is_generating),
     timeout_reached: Boolean(t.timeout_reached),
     slow_response: Boolean(t.slow_response),
     wait_reason: t.wait_reason ?? null,
+    ...(t.stream_diagnostics ? { stream_diagnostics: t.stream_diagnostics } : {}),
     error: t.error,
     message: t.message,
   };
