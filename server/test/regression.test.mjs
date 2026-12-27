@@ -654,4 +654,25 @@ test("validateSafeFilePath blocks global .git access, redactSecrets covers moder
   fs.symlinkSync(realDir, linkDir, "junction");
   assert.throws(() => edge.assertPlainProfileDir(path.join(linkDir, "profile")), /INVALID_PROFILE_DIR/);
   assert.equal(edge.assertPlainProfileDir(path.join(realDir, "plain-profile")), path.resolve(realDir, "plain-profile"));
+
+  // Windows 8.3 short-path projectRoot must still match native realpath cleanly.
+  if (process.platform === "win32") {
+    const longDir = path.join(dir, "long project directory name");
+    fs.mkdirSync(longDir);
+    fs.writeFileSync(path.join(longDir, "sample.js"), "export const ok = 1;\n");
+    const shortDir = execFileSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-Command",
+      "(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:TEST_LONG_DIR).ShortPath",
+    ], {
+      encoding: "utf8", windowsHide: true,
+      env: { ...process.env, TEST_LONG_DIR: longDir },
+    }).trim();
+    if (shortDir && fs.existsSync(shortDir)) {
+      const checked = pack.validateSafeFilePath("sample.js", shortDir);
+      assert.equal(checked.safe, true, checked.reason);
+      const packed = pack.buildComposedPrompt({ prompt: "check", contextFiles: ["sample.js"], projectRoot: shortDir });
+      assert.equal(packed.snapshots.length, 1);
+      assert.equal(packed.snapshots[0].file, "sample.js");
+    }
+  }
 });

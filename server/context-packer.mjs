@@ -148,6 +148,14 @@ export function validateSafeFilePath(filePath, projectRoot) {
   if (!filePath || typeof filePath !== "string") {
     return { safe: false, reason: "Empty file path" };
   }
+  let realProjectRoot = null;
+  if (projectRoot) {
+    try {
+      realProjectRoot = fs.realpathSync.native(projectRoot);
+    } catch {
+      return { safe: false, reason: "Invalid project root" };
+    }
+  }
   const resolved = projectRoot ? path.resolve(projectRoot, filePath) : path.resolve(filePath);
   if (hasGitSegment(resolved)) return { safe: false, reason: "Blocked Git metadata path" };
   if (projectRoot && !inProject(projectRoot, resolved)) return { safe: false, reason: "Outside project or Git metadata" };
@@ -165,7 +173,7 @@ export function validateSafeFilePath(filePath, projectRoot) {
     return { safe: false, reason: `Unable to resolve real path: ${resolved}` };
   }
   if (hasGitSegment(realPath)) return { safe: false, reason: "Blocked Git metadata path (resolved target)" };
-  if (projectRoot && !inProject(projectRoot, realPath)) return { safe: false, reason: "Outside project or Git metadata" };
+  if (realProjectRoot && !inProject(realProjectRoot, realPath)) return { safe: false, reason: "Outside project or Git metadata" };
   const realBlock = isBlockedNameOrDir(realPath);
   if (realBlock) {
     return {
@@ -267,13 +275,19 @@ export function packContextFiles(specs = [], maxTotalChars = 48000, {
   let totalChars = header.length;
   let totalRedactions = 0;
 
+  let canonicalRoot = null;
+  if (projectRoot) {
+    try { canonicalRoot = fs.realpathSync.native(projectRoot); }
+    catch { canonicalRoot = path.resolve(projectRoot); }
+  }
   const query = prompt.toLowerCase();
   const candidates = specs.map(rawSpec => {
     const spec = parseFileSpec(rawSpec);
-    const file = path.resolve(projectRoot || "", spec.filePath);
+    const file = path.resolve(canonicalRoot || projectRoot || "", spec.filePath);
+    const rawFile = path.resolve(projectRoot || "", spec.filePath);
     const name = path.basename(file).toLowerCase();
     const tokens = name.split(/[^a-z0-9\u4e00-\u9fff]+/).filter(token => token.length >= 3);
-    const score = (query.includes(name) ? 8 : 0) + (changed.has(file) ? 4 : 0)
+    const score = (query.includes(name) ? 8 : 0) + (changed.has(file) || changed.has(rawFile) ? 4 : 0)
       + (tokens.some(token => query.includes(token)) ? 1 : 0);
     return { ...spec, rawSpec, score };
   });
@@ -325,7 +339,7 @@ export function packContextFiles(specs = [], maxTotalChars = 48000, {
     const redacted = redactSecrets(content);
     totalRedactions += redacted.redaction_count;
 
-    const label = projectRoot ? path.relative(projectRoot, check.resolved).split(path.sep).join("/") : check.resolved;
+    const label = canonicalRoot ? path.relative(canonicalRoot, check.resolved).split(path.sep).join("/") : check.resolved;
     const location = { file: label.replaceAll("\\", "/"), start: startLine ?? 1, end: endLine ?? lineCount };
     const prefix = `### File: ${path.basename(check.resolved)}${rangeLabel}\nPath: ${label}\n\`\`\`${guessLang(check.resolved)}\n`;
     const suffix = "\n```";
