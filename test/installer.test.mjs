@@ -43,6 +43,7 @@ test("Windows install, upgrade, preserved configuration and rollback", { skip: p
     fs.realpathSync.native(path.join(target, "server", "index.mjs")));
   cfg.mcpServers.extra = { args: ["one"], nested: { a: { b: { c: { d: [1] } } } } };
   cfg.mcpServers.edge.env.EXTRA = "自定义";
+  cfg.mcpServers.edge.env.GEMINI_ACCOUNTS = "work:9444:edge,study:9445:chrome";
   cfg.mcpServers.edge.disabled = true;
   cfg.custom = false;
   fs.writeFileSync(config, JSON.stringify(cfg));

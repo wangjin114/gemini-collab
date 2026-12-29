@@ -12,9 +12,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.0.0"><img src="https://img.shields.io/badge/v4.0.0-111827?style=flat-square&labelColor=090D16" alt="v4.0.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.1.0"><img src="https://img.shields.io/badge/v4.1.0-111827?style=flat-square&labelColor=090D16" alt="v4.1.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
-  <a href="#reference"><img src="https://img.shields.io/badge/16%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="16 MCP Tools" /></a>
+  <a href="#reference"><img src="https://img.shields.io/badge/17%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="17 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v4.0.0** introduces four breakthrough upgrades: zero-payload CDP generation stream telemetry (`rate_limited` / `stream_error` / `stream_closed_no_text`), authenticated generated-image asset extraction (`gemini_web_save_assets`), deterministically verified multi-file patch synthesis (`patch_structured` + `verified_patch`), and modern MCP tool annotations, live `notifications/progress`, and Gemini Canvas extraction (`canvas_artifact`), alongside Windows PID-reuse fixes, Markdown Deep Research reports with safe `refresh`, and `git_diff.paths` scoped reviews. [See all changes](./CHANGELOG.md).
+> **v4.1.0** runs multiple Gemini accounts concurrently. Select a separate signed-in browser with `account` and reuse session names independently. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -101,6 +101,25 @@ Run gemini_web_doctor to verify my Gemini Collab Chrome/Edge connection, login s
 
 <br />
 
+## Run two accounts together
+
+1. Call `gemini_web_accounts` with `{}`. The standard ports are 9333 for `default` and 9334–9336 for `account2`, `account3` and `account4`. An omitted `account` keeps the original profile and session file.
+2. Call `gemini_web_launch` with `{"account":"account2"}`. Sign in to the second Google account in that window. Keep one identity per profile. The alias identifies the browser profile, so check the signed-in identity yourself. The PowerShell launcher in Quick Start opens the default profile.
+3. Use `gemini_web_accounts` with `{"probe":true}` to check readiness without launching browsers. Then issue these two independent `gemini_web_task_start` calls without waiting for the first answer.
+
+```json
+{"account":"default","session_key":"review","prompt":"Check the reasoning behind this estimate."}
+```
+```json
+{"account":"account2","session_key":"review","prompt":"List assumptions to test in a cost estimate."}
+```
+
+Keep the same `account` when polling or cancelling by ID, continuing a session, reading an artifact or confirming research. Each batch and delegation uses one top-level account. Separate calls can run in parallel, each with its own queue and `GEMINI_MAX_TABS` limit. Unknown accounts fail without sending. On interruption, inspect that account's history before retrying.
+
+Optional **GEMINI_ACCOUNTS** replaces the extra slots. Set it in the MCP server environment, for example `work:9444:edge,study:9445:chrome`, then reload the server. Use up to seven unique lowercase aliases (letter first, then letters, digits, underscores or hyphens, 32 characters maximum) and distinct ports 1024–65535. Omit the last field to inherit the resolved browser. Without a custom list, extra ports follow the configured default port when available.
+
+Each extra account uses `~/.gemini/collab-accounts/<alias>/<browser>/` for its profile, session bindings, task markers and optional metrics. Reuse the same alias and browser to reconnect. The uninstaller retains these directories even with the default-profile cleanup flags. Protect them like your browser data.
+
 ## Division of Labor (Customizable)
 
 Bundled default rules ([`rules/AGENTS.md`](./rules/AGENTS.md)) and runbook ([`skills/gemini-collab/SKILL.md`](./skills/gemini-collab/SKILL.md)) keep responsibilities clean out of the box—and you can tailor the split to match your own quota and workflow:
@@ -135,7 +154,7 @@ flowchart TB
     subgraph LOCAL["Local Control Plane"]
         direction LR
         AGY["Antigravity<br/>Local Writer · Shell · Tests · Git"]
-        MCP["gemini-collab_edge MCP<br/>15 Tools · Singleton CDP"]
+        MCP["gemini-collab_edge MCP<br/>17 Tools · CDP per account"]
         PACK["context-packer.mjs<br/>git_diff · Line Slicing · Secret Redactor"]
         STORE["session-store.mjs · task-queue.mjs<br/>Session bindings · Scheduling"]
         AGY <--> MCP
@@ -143,7 +162,7 @@ flowchart TB
         MCP --> STORE
     end
 
-    subgraph EDGE["Isolated Chrome / Edge Runtime (127.0.0.1:9333)"]
+    subgraph EDGE["Isolated Chrome / Edge Runtime per account (loopback)"]
         direction LR
         POOL["Shared tab pool<br/>Idle tab cleanup"]
         WEB["gemini.google.com<br/>Neon High · Vision Upload · Markdown Extractor"]
@@ -156,12 +175,13 @@ flowchart TB
 </details>
 
 <details>
-<summary><strong>All 15 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
+<summary><strong>All 17 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
 
 <br />
 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
+| `gemini_web_accounts` | List accounts and optionally probe readiness in parallel | `probe` |
 | `gemini_web_doctor` | Environment self-check & live DOM selector canary | — |
 | `gemini_web_metrics` | Anonymous P50/P95 timings, cold vs warm startup, model/task-type breakdowns, slow/timeout rates, failure stages and optional persistence for the last 100 requests | — |
 | `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
@@ -179,7 +199,7 @@ flowchart TB
 | `gemini_web_research` | Request a Deep Research plan, check progress (with optional safe `refresh`), confirm a plan or retrieve its Markdown report | `action`, `topic`, `conversation_url`, `plan_id`, `approved`, `refresh` |
 | `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key`, `project_root` |
 
-Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `patch_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`. All 16 tools declare MCP safety `annotations` (`readOnlyHint`, `openWorldHint`, etc.), and task/batch/delegation waits stream live `notifications/progress` when `_meta.progressToken` is provided.
+Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `patch_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`. All 17 tools declare MCP safety `annotations` (`readOnlyHint`, `openWorldHint`, etc.), and task/batch/delegation waits stream live `notifications/progress` when `_meta.progressToken` is provided.
 
 #### Deep Research
 
@@ -326,6 +346,7 @@ Use `wait_seconds: 0` to get a task ID immediately. Poll `gemini_web_task_status
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `GEMINI_BROWSER` | `auto` | Preferred browser (`auto` / `edge` / `chrome`) |
+| `GEMINI_ACCOUNTS` | optional | Additional accounts, e.g. `work:9444,study:9445` |
 | `GEMINI_EDGE_PORT` | `9333` | Loopback CDP port (`127.0.0.1` only; also `GEMINI_BROWSER_PORT`) |
 | `GEMINI_EDGE_PROFILE` | `~/.gemini/<brand>-gemini-profile` | Optional explicit profile path (auto-isolated per browser brand) |
 | `GEMINI_DEFAULT_UI_MODE` | `task` | Default Gemini Web composer tab on new chats (`task` selects the "任务" tab / `chat` selects "对话") |

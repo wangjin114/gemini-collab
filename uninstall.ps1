@@ -123,4 +123,7 @@ if ($RemoveSessions) {
   }
 }
 
+if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE ".gemini\collab-accounts")) {
+  Write-Host "Named account profiles and sessions under .gemini\collab-accounts were retained." -ForegroundColor Cyan
+}
 Write-Host "Uninstall complete. Restart Antigravity to unload the MCP server." -ForegroundColor Green

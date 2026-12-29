@@ -2,6 +2,12 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [4.1.0] - 2026-12-29
+
+- Add `gemini_web_accounts` and an optional top-level `account` on the other 16 tools. Check readiness across profiles without launching browsers or submitting prompts.
+- Run extra accounts in separate on-demand processes with dedicated browser profiles, loopback ports, queues, sessions, task recovery, research approvals and metrics. Keep the existing default account unchanged.
+- Reject unknown aliases, duplicate ports, linked storage and mismatched browser profiles. Never replay requests after worker interruption.
+
 ## [4.0.0] - 2026-12-28
 
 ### Breakthrough Capabilities

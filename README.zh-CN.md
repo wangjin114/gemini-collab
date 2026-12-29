@@ -12,9 +12,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.0.0"><img src="https://img.shields.io/badge/v4.0.0-111827?style=flat-square&labelColor=090D16" alt="v4.0.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.1.0"><img src="https://img.shields.io/badge/v4.1.0-111827?style=flat-square&labelColor=090D16" alt="v4.1.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
-  <a href="#技术参考"><img src="https://img.shields.io/badge/16%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="16 MCP Tools" /></a>
+  <a href="#技术参考"><img src="https://img.shields.io/badge/17%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="17 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v4.0.0** 带来四项突破性升级：零负载 CDP 生成流遥测（实时识别限流、断流与空流完成）、鉴权生图资产直出落地（`gemini_web_save_assets`）、不可变快照确定性补丁校验引擎（`patch_structured` + `verified_patch`），以及全量 MCP 工具安全注解、实时 `notifications/progress` 推送与 Gemini Canvas 成品提取（`canvas_artifact`），并整合 Windows PID 复用修复、Markdown 深度研究安全刷新与 `git_diff.paths` 定向差异审查。[查看完整更新](./CHANGELOG.md)
+> **v4.1.0** 支持多账号并行。通过 `account` 指定独立登录窗口，相同会话名也能分别续聊。[查看完整更新](./CHANGELOG.md)
 
 <br />
 
@@ -101,6 +101,25 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugin
 
 <br />
 
+## 同时使用两个账号
+
+1. 调用 `gemini_web_accounts`，参数为 `{}`。默认提供 `default`、`account2`、`account3`、`account4`，依次使用 9333–9336 端口。省略 `account` 会沿用原来的浏览器配置和会话文件。
+2. 调用 `gemini_web_launch`，传入 `{"account":"account2"}`，在新窗口登录第二个 Google 账号。每个配置只登录一个账号。别名对应浏览器配置，登录身份需在窗口内核对。快速开始中的 PowerShell 脚本用于默认账号。
+3. 调用 `gemini_web_accounts`，传入 `{"probe":true}` 检查就绪状态。检查不会启动浏览器。接着分别调用两次 `gemini_web_task_start`，无需等待前一个账号回答。
+
+```json
+{"account":"default","session_key":"review","prompt":"列出成本估算中容易遗漏的项目。"}
+```
+```json
+{"account":"account2","session_key":"review","prompt":"列出验证成本估算假设的方法。"}
+```
+
+两个 `review` 会话相互独立。查询进度、取消任务、续聊、读取文件或确认研究时，继续传入原来的 `account`。每个批次或多阶段委派只在顶层指定一个账号。不同账号可并行调用，分别使用自己的队列和 `GEMINI_MAX_TABS` 上限。未知账号会在发送前被拒绝。进程中断后，请先检查对应账号的会话历史再决定是否重试。
+
+需要自定义名称时，在 MCP 服务环境变量中设置 **GEMINI_ACCOUNTS**，例如 `work:9444:edge,study:9445:chrome`，再重载服务。此设置会替换额外的预设账号，保留 `default`。最多配置 7 个额外账号，名称以小写字母开头，可含小写字母、数字、下划线和连字符，长度不超过 32。端口取 1024–65535 且不能重复。省略最后一段时沿用默认账号选定的浏览器。未自定义时，额外端口从默认端口依次递增，超出范围的会跳过。
+
+额外账号的浏览器配置、会话绑定、任务标记和可选指标保存在 `~/.gemini/collab-accounts/<别名>/<浏览器>/`。恢复时请使用原别名和浏览器。卸载脚本的默认账号清理参数会保留这些目录，请妥善保管其中的登录数据。
+
 ## 双端实质分工（支持用户自定义）
 
 插件自带默认规则 [`rules/AGENTS.md`](./rules/AGENTS.md) 与操作手册 [`skills/gemini-collab/SKILL.md`](./skills/gemini-collab/SKILL.md)，开箱即用，同时允许按你的额度与习惯自由调整分工：
@@ -135,7 +154,7 @@ flowchart TB
     subgraph LOCAL["本地主控层（Antigravity + MCP）"]
         direction LR
         AGY["Antigravity<br/>本地唯一写手 · 终端 · 测试 · Git"]
-        MCP["gemini-collab_edge MCP<br/>15 个工具 · 单例 CDP 复用"]
+        MCP["gemini-collab_edge MCP<br/>17 个工具 · 各账号独立连接"]
         PACK["context-packer.mjs<br/>git_diff · 行切片 · 密钥脱敏"]
         STORE["session-store.mjs · task-queue.mjs<br/>会话绑定 · 任务调度"]
         AGY <--> MCP
@@ -143,7 +162,7 @@ flowchart TB
         MCP --> STORE
     end
 
-    subgraph EDGE["隔离 Chrome / Edge 运行层（127.0.0.1:9333）"]
+    subgraph EDGE["隔离 Chrome / Edge 运行层（每个账号独立回环端口）"]
         direction LR
         POOL["共享标签池<br/>空闲标签自动回收"]
         WEB["gemini.google.com<br/>Neon 高思考 · 附件直传 · Markdown 提取"]
@@ -156,12 +175,13 @@ flowchart TB
 </details>
 
 <details>
-<summary><strong>全部 15 个 MCP 工具（<code>gemini-collab_edge</code>）</strong></summary>
+<summary><strong>全部 17 个 MCP 工具（<code>gemini-collab_edge</code>）</strong></summary>
 
 <br />
 
 | 工具名 | 核心用途 | 关键参数 |
 | :--- | :--- | :--- |
+| `gemini_web_accounts` | 列出可用账号及端口，可同时检查各自状态 | `probe` |
 | `gemini_web_doctor` | 一键环境自检与实时 DOM 选择器金丝雀检测 | — |
 | `gemini_web_metrics` | 最近 100 次请求的匿名耗时分位数、冷热启动对比、模型与任务类型分布、慢响应/首字超时率、失败阶段分布与可选持久化状态 | — |
 | `gemini_web_status` | 检查 Edge 状态、登录态、当前模型、标签数、任务数与可选截图 | `screenshot_path` |
@@ -179,7 +199,7 @@ flowchart TB
 | `gemini_web_research` | 生成 Deep Research 计划、查询进度（可选安全 `refresh`）、确认执行或提取 Markdown 报告 | `action`, `topic`, `conversation_url`, `plan_id`, `approved`, `refresh` |
 | `gemini_web_new_chat` | 开启新对话并可选清空指定 `session_key` 绑定 | `session_key`, `project_root` |
 
-内置 `preset` 模板包括 `draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`review_structured`、`patch_structured`、`arch_critique`、`bug_diagnosis`、`multimodal_ui` 和 `generate_image`。全部 16 个工具均声明标准 MCP 安全注解，并在客户端传入 `_meta.progressToken` 时推送实时进度通知。
+内置 `preset` 模板包括 `draft_code`、`draft_tests`、`draft_docs`、`review_diff`、`review_structured`、`patch_structured`、`arch_critique`、`bug_diagnosis`、`multimodal_ui` 和 `generate_image`。全部 17 个工具均声明标准 MCP 安全注解，并在客户端传入 `_meta.progressToken` 时推送实时进度通知。
 
 #### Deep Research 深度研究
 
@@ -326,6 +346,7 @@ flowchart TB
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `GEMINI_BROWSER` | `auto` | 首选浏览器（`auto` / `edge` / `chrome`） |
+| `GEMINI_ACCOUNTS` | 可选 | 配置额外账号，例如 `work:9444,study:9445` |
 | `GEMINI_EDGE_PORT` | `9333` | 本机回环调试端口（严格绑定 `127.0.0.1`，也支持 `GEMINI_BROWSER_PORT`） |
 | `GEMINI_EDGE_PROFILE` | `~/.gemini/<brand>-gemini-profile` | 可选自定义配置目录（默认按 Chrome/Edge 自动隔离） |
 | `GEMINI_DEFAULT_UI_MODE` | `task` | Gemini 网页新建会话默认标签模式（`task` 自动选中网页「任务」模式 / `chat`「对话」模式） |

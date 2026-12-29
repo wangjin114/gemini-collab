@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collab-batch-"));
-test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+test.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
 process.env.USERPROFILE = process.env.HOME = dir;
 process.env.GEMINI_EDGE_SESSIONS_FILE = path.join(dir, "sessions.json");
 process.env.GEMINI_BROWSER_PORT = "0";

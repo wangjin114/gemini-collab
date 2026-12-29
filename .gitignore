@@ -8,6 +8,7 @@ server/node_modules/
 Thumbs.db
 edge-gemini-profile/
 chrome-gemini-profile/
+collab-accounts/
 edge-gemini-sessions.json
 edge-gemini-sessions.json.tasks/
 rules/AGENTS.local.md

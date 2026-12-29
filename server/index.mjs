@@ -9,6 +9,7 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { accountCatalog, AccountRouter, isAccountWorker, serveAccountWorker } from "./accounts.mjs";
 import { batchSchema, batchValidator, queueProperties, passesResultCheck, summarizeBatch } from "./batch.mjs";
 import { delegationSchema, delegationPlanner, delegationSnapshot, stagePrompt } from "./delegation.mjs";
 import { requireGemini, geminiPath, isChat } from "./browser-safety.mjs";
@@ -1490,7 +1491,7 @@ const delegateInput = delegationSchema(COMMON_TASK_PROPERTIES);
 const planDelegation = delegationPlanner(delegateInput);
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "4.0.0" },
+  { name: "gemini-edge-mcp", version: "4.1.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -1507,9 +1508,8 @@ const SEND_ANNOTATIONS = Object.freeze({
   openWorldHint: true,
 });
 
-function createProgressReporter(extra, request) {
-  const token = extra?._meta?.progressToken ?? request?.params?._meta?.progressToken;
-  if (token === undefined || token === null || typeof extra?.sendNotification !== "function") return null;
+function createProgressReporter(token, notify) {
+  if (token === undefined || token === null || typeof notify !== "function") return null;
   let seq = 0;
   let lastSentAt = 0;
   let lastKey = "";
@@ -1528,15 +1528,29 @@ function createProgressReporter(extra, request) {
     if (task.stream_diagnostics?.state && task.stream_diagnostics.state !== "idle") {
       parts.push(`stream=${task.stream_diagnostics.state}`);
     }
-    void extra.sendNotification({
+    void notify({
       method: "notifications/progress",
       params: { progressToken: token, progress: seq, message: parts.join(" ") },
     }).catch(() => {});
   };
 }
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: [
+const catalog = accountCatalog(EDGE_PORT, resolveBrowserAndProfile().brand || "edge");
+const router = new AccountRouter(catalog, callLocalTool);
+const accountProperty = {
+  type: "string", enum: catalog.accounts.map(a => a.account), default: "default",
+  description: "Isolated Gemini account. Use the same account for follow-up calls, task polling, cancellation and research. Omit for the original profile.",
+};
+const accountsTool = {
+  name: "gemini_web_accounts",
+  description: "List account names, browser brands and loopback ports. Set probe to check readiness concurrently without launching browsers or sending prompts.",
+  annotations: { title: "List Gemini Accounts", ...READ_ONLY_ANNOTATIONS },
+  inputSchema: { type: "object", additionalProperties: false, properties: {
+    probe: { type: "boolean", default: false },
+  } },
+};
+
+const localTools = [
     researchTool,
     {
       name: "gemini_web_status",
@@ -1812,12 +1826,29 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
       },
     },
-  ],
+  ];
+
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: [accountsTool, ...localTools.map(tool => ({
+    ...tool, inputSchema: { ...tool.inputSchema, properties: { account: accountProperty, ...tool.inputSchema.properties } },
+  }))],
 }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const { name, arguments: args = {} } = request.params;
-  const onProgress = createProgressReporter(extra, request);
+  if (name !== accountsTool.name && !localTools.some(tool => tool.name === name)) {
+    return { isError: true, content: [{ type: "text", text: `Unknown tool: ${name}` }] };
+  }
+  const token = extra?._meta?.progressToken ?? request.params._meta?.progressToken;
+  const result = await router.call(name, args, token, extra?.sendNotification);
+  return {
+    isError: result?.ok === false,
+    content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+  };
+});
+
+async function callLocalTool(name, args, token, notify) {
+  const onProgress = createProgressReporter(token, notify);
   try {
     let result;
     if (name === researchTool.name) {
@@ -1883,41 +1914,24 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     } else if (name === "gemini_web_read_last") {
       result = await withSession(null, () => handleReadChat({ max_turns: 1 }));
     } else {
-      return {
-        isError: true,
-        content: [{ type: "text", text: `Unknown tool: ${name}` }],
-      };
+      return { ok: false, error: "UNKNOWN_TOOL" };
     }
 
-    return {
-      isError: result?.ok === false,
-      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-    };
+    return result;
   } catch (err) {
     return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(
-            {
-              ok: false,
-              error: requestError(err, "MCP_INTERNAL_ERROR"),
-              message: err?.message || String(err),
-            },
-            null,
-            2
-          ),
-        },
-      ],
+      ok: false,
+      error: requestError(err, "MCP_INTERNAL_ERROR"),
+      message: err?.message || String(err),
     };
   }
-});
+}
 
 async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   tabQueue.stop();
+  await router.close();
   await metrics.flush().catch(() => {});
   await disconnectSharedBrowser().catch(() => {});
   process.exit(0);
@@ -1926,6 +1940,7 @@ async function shutdown() {
 async function main() {
   recoverInterruptedTasks();
   for (const sig of ["SIGINT", "SIGTERM"]) process.once(sig, shutdown);
+  if (isAccountWorker) return serveAccountWorker(callLocalTool, shutdown);
   process.stdin.once("end", shutdown);
   const transport = new StdioServerTransport();
   await server.connect(transport);

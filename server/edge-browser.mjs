@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { TabLocks } from "./tab-locks.mjs";
+import { isAccountWorker } from "./accounts.mjs";
 import { chromium } from "playwright-core";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -295,6 +296,8 @@ export async function launchDedicatedEdge(
 
   const { brand, executable, profileDir } =
     resolveBrowserAndProfile(preferredBrowser);
+  // Never let the legacy cross-brand fallback open a named account's profile.
+  if (isAccountWorker && brand !== BROWSER_PREFERENCE) throw new Error("BROWSER_BRAND_MISMATCH");
   if (!executable) {
     throw new Error(
       "Neither Microsoft Edge nor Google Chrome was found. Install Edge or Chrome, or set GEMINI_BROWSER_PATH in mcp_config.json."
@@ -360,7 +363,7 @@ export async function launchDedicatedEdge(
 function verifiedEndpoint(ver, preferred = BROWSER_PREFERENCE) {
   if (!ver._isSupportedBrowser) throw new Error("UNSUPPORTED_BROWSER");
   if (preferred !== "auto" && preferred !== ver._browserBrand &&
-      resolveBrowserAndProfile(preferred).brand !== ver._browserBrand) {
+      (isAccountWorker || resolveBrowserAndProfile(preferred).brand !== ver._browserBrand)) {
     throw new Error("BROWSER_BRAND_MISMATCH");
   }
   return verifyProfile(EDGE_PORT, ver._browserBrand, EXPLICIT_PROFILE_DIR);
