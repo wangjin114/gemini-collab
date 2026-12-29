@@ -334,7 +334,7 @@ test("Pillar 3: verified_patch validates hunks strictly against immutable snapsh
   assert.match(fs.readFileSync(mathPath, "utf8"), /return a - b;/);
 });
 
-test("Pillar 4: MCP server exposes 17 annotated tools, emits notifications/progress on progressToken, and validates canvas_artifact", async t => {
+test("Pillar 4: MCP server exposes 18 annotated tools, emits notifications/progress on progressToken, and validates canvas_artifact", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collab-v4-mcp-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const entry = path.join(serverDir, "index.mjs");
@@ -376,12 +376,12 @@ test("Pillar 4: MCP server exposes 17 annotated tools, emits notifications/progr
   const init = await call(1, "initialize", {
     protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "v4-test", version: "1" },
   });
-  assert.equal(init.result.serverInfo.version, "4.1.0");
+  assert.equal(init.result.serverInfo.version, "4.2.0");
   send({ method: "notifications/initialized", params: {} });
 
   const list = await call(2, "tools/list", {});
   const tools = list.result.tools;
-  assert.equal(tools.length, 17);
+  assert.equal(tools.length, 18);
   for (const tool of tools) {
     assert.ok(tool.annotations && typeof tool.annotations === "object", `${tool.name} missing annotations`);
     assert.equal(typeof tool.annotations.readOnlyHint, "boolean", `${tool.name} missing readOnlyHint`);

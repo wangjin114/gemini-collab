@@ -2,6 +2,8 @@ import { fork } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { validateSafeHtmlPath } from "./context-packer.mjs";
+import { buildQuotaReport, writeQuotaDashboardHtml } from "./quota.mjs";
 
 // Names select fixed profiles, never arbitrary paths, endpoints or credentials.
 const base = path.join(os.homedir(), ".gemini", "collab-accounts");
@@ -186,6 +188,44 @@ export class AccountRouter {
         };
       }));
       return { ok: true, accounts };
+    }
+    if (name === "gemini_web_quota") {
+      const allowed = new Set(["account", "all_accounts", "refresh", "output_html"]);
+      if (
+        Object.keys(input).some(k => !allowed.has(k)) ||
+        (input.all_accounts !== undefined && typeof input.all_accounts !== "boolean") ||
+        (input.refresh !== undefined && typeof input.refresh !== "boolean") ||
+        (input.output_html !== undefined && typeof input.output_html !== "string")
+      ) return fail("INVALID_QUOTA_REQUEST");
+      let htmlPath = null;
+      if (input.output_html !== undefined) {
+        try { htmlPath = validateSafeHtmlPath(input.output_html); }
+        catch { return fail("INVALID_QUOTA_HTML_PATH"); }
+      }
+      if (input.account !== undefined) {
+        if (input.account !== "default" && !this.catalog.ok) return fail("INVALID_ACCOUNT_CONFIG");
+        const entry = this.catalog.accounts.find(a => a.account === input.account);
+        if (!entry) return fail("UNKNOWN_ACCOUNT");
+        const raw = await this.#run(entry, "gemini_web_quota", { refresh: Boolean(input.refresh) }, token, notify);
+        const report = buildQuotaReport([{ ...entry, ...raw, account: entry.account, port: entry.port, browser: entry.browser }]);
+        if (htmlPath) {
+          try { report.html_saved = writeQuotaDashboardHtml(htmlPath, report); }
+          catch { return fail("INVALID_QUOTA_HTML_PATH"); }
+        }
+        return { ...report, account: entry.account };
+      }
+      const targets = input.all_accounts === false ? [this.catalog.accounts[0]] : this.catalog.accounts;
+      const entries = await Promise.all(targets.map(async entry => {
+        const raw = await this.#run(entry, "gemini_web_quota", { refresh: Boolean(input.refresh) }, token, notify);
+        return { ...entry, ...raw, account: entry.account, port: entry.port, browser: entry.browser };
+      }));
+      const report = buildQuotaReport(entries);
+      if (!this.catalog.ok) report.config_warning = "INVALID_ACCOUNT_CONFIG";
+      if (htmlPath) {
+        try { report.html_saved = writeQuotaDashboardHtml(htmlPath, report); }
+        catch { return fail("INVALID_QUOTA_HTML_PATH"); }
+      }
+      return report;
     }
     const { account = "default", ...args } = input;
     if (account !== "default" && !this.catalog.ok) return fail("INVALID_ACCOUNT_CONFIG");

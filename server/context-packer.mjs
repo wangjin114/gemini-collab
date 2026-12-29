@@ -754,14 +754,14 @@ function hasGitSegment(p) {
   return String(p).split(/[\\/]+/).some(seg => seg.toLowerCase() === ".git");
 }
 
-export function validateSafeScreenshotPath(targetPath) {
+function validateSafeOutputPath(targetPath, extRx, minBaseLen, errorCode) {
   if (typeof targetPath !== "string" || !targetPath.trim()) {
-    throw new Error("INVALID_SCREENSHOT_PATH");
+    throw new Error(errorCode);
   }
   const resolved = path.resolve(targetPath.trim());
   const base = path.basename(resolved);
-  if (base.length <= 4 || !/\.png$/i.test(base) || isBlockedNameOrDir(resolved) || hasGitSegment(resolved)) {
-    throw new Error("INVALID_SCREENSHOT_PATH");
+  if (base.length <= minBaseLen || !extRx.test(base) || isBlockedNameOrDir(resolved) || hasGitSegment(resolved)) {
+    throw new Error(errorCode);
   }
   const parsed = path.parse(resolved);
   const rel = resolved.slice(parsed.root.length);
@@ -771,22 +771,30 @@ export function validateSafeScreenshotPath(targetPath) {
     current = path.join(current, parts[i]);
     const st = fs.lstatSync(current, { throwIfNoEntry: false });
     if (!st) continue;
-    if (st.isSymbolicLink()) throw new Error("INVALID_SCREENSHOT_PATH");
+    if (st.isSymbolicLink()) throw new Error(errorCode);
     const isTarget = i === parts.length - 1;
     if (isTarget ? !st.isFile() : !st.isDirectory()) {
-      throw new Error("INVALID_SCREENSHOT_PATH");
+      throw new Error(errorCode);
     }
     let real;
     try {
       real = fs.realpathSync.native(current);
     } catch {
-      throw new Error("INVALID_SCREENSHOT_PATH");
+      throw new Error(errorCode);
     }
     if (isBlockedNameOrDir(real) || hasGitSegment(real)) {
-      throw new Error("INVALID_SCREENSHOT_PATH");
+      throw new Error(errorCode);
     }
   }
   return resolved;
+}
+
+export function validateSafeScreenshotPath(targetPath) {
+  return validateSafeOutputPath(targetPath, /\.png$/i, 4, "INVALID_SCREENSHOT_PATH");
+}
+
+export function validateSafeHtmlPath(targetPath) {
+  return validateSafeOutputPath(targetPath, /\.html$/i, 5, "INVALID_QUOTA_HTML_PATH");
 }
 
 export function validateAttachments(attachmentPaths = [], projectRoot) {

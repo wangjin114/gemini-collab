@@ -20,6 +20,7 @@ import { researchTool, validResearchRequest, runResearch } from "./research.mjs"
 import { checkProject, previousContext, projectSession, rememberContext, scopeRequest } from "./collaboration.mjs";
 import { verifyStructuredPatch } from "./patch-verifier.mjs";
 import { saveTurnImages, validateSafeAssetDir, validateSafePrefix } from "./asset-extractor.mjs";
+import { readGeminiQuotaFromBrowser } from "./quota.mjs";
 
 import {
   BROWSER_PREFERENCE,
@@ -50,6 +51,7 @@ import {
   runDoctorDiagnostics,
   selectStatusPage,
   sleep,
+  waitForComposerControls,
   waitForEditorReady,
 } from "./edge-browser.mjs";
 import {
@@ -87,7 +89,7 @@ const DEFAULT_CALL_MODE =
 
 const REQUEST_ERRORS = new Set([
   "HANDOFF_TOO_LARGE", "EMPTY_HANDOFF", "DELEGATION_CONTEXT_INCOMPLETE", "SENSITIVE_CONTEXT",
-  "INVALID_RESULT_CHECK", "INVALID_SCREENSHOT_PATH", "INVALID_BROWSER", "INVALID_PROFILE_DIR",
+  "INVALID_RESULT_CHECK", "INVALID_SCREENSHOT_PATH", "INVALID_QUOTA_REQUEST", "INVALID_QUOTA_HTML_PATH", "QUOTA_UNAVAILABLE", "INVALID_BROWSER", "INVALID_PROFILE_DIR",
   "INVALID_ASSET_DIR", "INVALID_ASSET_PREFIX", "INVALID_READ_OPTIONS",
   "CANVAS_PANEL_NOT_OPEN", "CANVAS_ARTIFACT_MISMATCH", "CANVAS_ARTIFACT_IN_PROGRESS", "CANVAS_ARTIFACT_NOT_READY",
   "NO_GENERATED_IMAGES", "NO_VALID_IMAGES_SAVED",
@@ -99,7 +101,7 @@ const REQUEST_ERRORS = new Set([
   "DEPENDENCY_FAILED", "QUEUE_FULL", "QUEUE_TIMEOUT", "TASK_RECOVERY_WRITE_FAILED", "CANCELLED",
   "UNTRUSTED_GEMINI_URL", "CONVERSATION_MISMATCH", "CONVERSATION_BUSY",
   "RESEARCH_PANEL_NOT_OPEN", "RESEARCH_TAB_AMBIGUOUS",
-  "GENERATION_IN_PROGRESS", "EDITOR_NOT_FOUND", "SEND_NOT_READY",
+  "GENERATION_IN_PROGRESS", "EDITOR_NOT_FOUND", "SEND_NOT_READY", "CONSENT_REQUIRED",
   "TAB_BUSY", "NO_SAFE_TAB", "TAB_ID_UNAVAILABLE", "TAB_LOCK_FAILED", "DRAFT_PRESENT",
   "NEW_CHAT_FAILED", "BROWSER_BRAND_MISMATCH", "BROWSER_PROFILE_MISMATCH",
   "SESSION_READ_FAILED", "SESSION_WRITE_FAILED", "SESSION_BUSY", "SESSION_CHANGED", "PROMPT_INPUT_MISMATCH",
@@ -567,6 +569,57 @@ function taskMetrics() {
   };
 }
 
+export async function handleQuota({ refresh = false } = {}) {
+  const resolved = resolveBrowserAndProfile();
+  const snap = metrics.snapshot();
+  const metricsSummary = {
+    requests: snap.requests,
+    completed: snap.completed,
+    failed: snap.failed,
+    success_rate: snap.success_rate,
+    rate_limited_requests: snap.rates?.rate_limited_requests ?? 0,
+    rate_limited_rate: snap.rates?.rate_limited_rate ?? 0,
+    by_model: snap.models,
+    research_completed: snap.research?.completed_reports ?? 0,
+  };
+  const { browser } = await ensureEdgeConnected(false);
+  if (!browser) {
+    return {
+      ok: true,
+      browser_running: false,
+      ready: false,
+      logged_in: null,
+      state: "browser_not_running",
+      browser_brand: resolved.brand,
+      cdp_endpoint: CDP_BASE,
+      quota: null,
+      cached: false,
+      ...taskMetrics(),
+      metrics_summary: metricsSummary,
+    };
+  }
+  const res = await readGeminiQuotaFromBrowser(browser, {
+    port: EDGE_PORT,
+    maxSlots: MAX_PARALLEL_TABS,
+    refresh: Boolean(refresh),
+  });
+  return {
+    ok: true,
+    browser_running: true,
+    ready: res.ok === true,
+    logged_in: res.logged_in ?? null,
+    state: res.state,
+    error: res.error || null,
+    browser_brand: resolved.brand,
+    cdp_endpoint: CDP_BASE,
+    quota: res.quota || null,
+    cached: Boolean(res.cached),
+    fetched_at: res.fetched_at || null,
+    ...taskMetrics(),
+    metrics_summary: metricsSummary,
+  };
+}
+
 export async function handleStatus({ screenshot_path } = {}) {
   let resolvedShot = null;
   if (screenshot_path !== undefined) {
@@ -723,6 +776,7 @@ async function handleLaunch({ url, browser: requestedBrowser } = {}) {
   try {
     lease = await acquireGeminiTab(browser, { targetUrl: url || undefined });
     await waitForEditorReady(lease.page, 8000);
+    await waitForComposerControls(lease.page, 10000);
     const pageState = await inspectPageState(lease.page);
     return {
       ok: true,
@@ -1238,6 +1292,7 @@ export async function handleReadChat({
     lease = await acquireGeminiTab(browser, {
       targetUrl: targetUrl || undefined,
       existingOnly: research_report === true || canvas_artifact === true,
+      readOnly: true,
     });
     if (research_report === true) return await readResearchReport(lease.page, targetUrl);
     if (canvas_artifact === true) return await readCanvasArtifact(lease.page, targetUrl);
@@ -1294,7 +1349,7 @@ async function handleSaveAssets({
   }
   let lease;
   try {
-    lease = await acquireGeminiTab(browser, { targetUrl: targetUrl || undefined });
+    lease = await acquireGeminiTab(browser, { targetUrl: targetUrl || undefined, readOnly: true });
     if (targetUrl && lease.navigated) {
       await waitForEditorReady(lease.page, 6000);
     }
@@ -1491,7 +1546,7 @@ const delegateInput = delegationSchema(COMMON_TASK_PROPERTIES);
 const planDelegation = delegationPlanner(delegateInput);
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "4.1.0" },
+  { name: "gemini-edge-mcp", version: "4.2.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -1575,6 +1630,35 @@ const localTools = [
         "Read anonymous statistics for the last 100 finished requests (timings, cold vs warm startup, model/thinking/task-type breakdowns, slow-response, rate-limit & stream-error rates, failure stages, Deep Research counters, and optional GEMINI_METRICS_FILE persistence status). No browser access.",
       annotations: { title: "Gemini Request Metrics", ...READ_ONLY_ANNOTATIONS },
       inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "gemini_web_quota",
+      description:
+        "Fetch official real-time Gemini Web usage limits (5-hour rolling block & weekly ceiling percentages, reset times, and plan tier) from gemini.google.com/usage across one or all running accounts without launching closed browsers. Computes headroom scores, recommends the best account, renders a text bar chart, and optionally exports a self-contained HTML dashboard.",
+      annotations: { title: "Gemini Quota Dashboard", ...READ_ONLY_ANNOTATIONS },
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          all_accounts: {
+            type: "boolean",
+            default: true,
+            description:
+              "When true and account is omitted, aggregates live quota across all configured accounts concurrently without launching closed browsers.",
+          },
+          refresh: {
+            type: "boolean",
+            default: false,
+            description:
+              "Bypass the 60-second in-memory quota cache and fetch fresh usage from gemini.google.com/usage.",
+          },
+          output_html: {
+            type: "string",
+            description:
+              "Optional local .html file path to export a self-contained visual quota dashboard.",
+          },
+        },
+      },
     },
     {
       name: "gemini_web_doctor",
@@ -1866,6 +1950,8 @@ async function callLocalTool(name, args, token, notify) {
       result = await handleStatus(args);
     } else if (name === "gemini_web_metrics") {
       result = metrics.snapshot();
+    } else if (name === "gemini_web_quota") {
+      result = await handleQuota(args);
     } else if (name === "gemini_web_doctor") {
       result = { ...await runDoctorDiagnostics(), ...taskMetrics() };
     } else if (name === "gemini_web_launch") {

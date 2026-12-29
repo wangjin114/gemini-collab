@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { executePromptOnPage, selectGeminiUiMode, switchModelAndThinking } from "../edge-browser.mjs";
+import {
+  cleanModelLabel,
+  dismissDrawerBackdrop,
+  executePromptOnPage,
+  selectGeminiUiMode,
+  switchModelAndThinking,
+} from "../edge-browser.mjs";
 
 const home = "https://gemini.google.com/app";
 function compareDraft(draft, { expected }) {
@@ -732,4 +738,165 @@ test("progress reports no_text_change_ms across silent thinking stalls and reset
   assert.equal(f.state.progress[3].no_text_change_ms, 800);
   assert.equal(f.state.progress[4].no_text_change_ms, 0);
   assert.equal(f.state.progress[5].no_text_change_ms, 0);
+});
+
+test("Lumi UI segmented buttons and inline Thinking level accordion switch Helium to Neon High and confirm Low", async () => {
+  let activeMode = "Chat";
+  let modeClicks = 0;
+  let open = false;
+  let expanded = false;
+  let model = "GeminiHelium";
+  let level = "Low";
+  let highClicks = 0;
+
+  const page = {
+    url: () => home,
+    keyboard: { async press() { open = false; } },
+    locator: (sel) => {
+      if (sel.includes("mat-drawer-backdrop")) {
+        return { first() { return this; }, async count() { return 0; } };
+      }
+      if (sel.includes("remy-plan-pill")) {
+        return { first() { return this; }, async count() { return 0; } };
+      }
+      if (sel === '[role="tab"]') {
+        return {
+          filter() { return this; },
+          first() { return this; },
+          async isVisible() { return false; },
+        };
+      }
+      if (sel === "button.gem-segmented-button-action") {
+        return {
+          filter({ hasText }) {
+            const label = hasText.test("Task") ? "Task" : "Chat";
+            return {
+              first() { return this; },
+              async isVisible() { return true; },
+              async getAttribute(attr) {
+                if (attr === "aria-selected") return null;
+                if (attr === "aria-pressed") return activeMode === label ? "true" : "false";
+                return null;
+              },
+              async click() { modeClicks++; activeMode = label; },
+            };
+          },
+        };
+      }
+      if (sel.includes("mode picker")) {
+        return {
+          first() { return this; },
+          async isVisible() { return true; },
+          async innerText() {
+            if (model === "GeminiNeon" && level === "High") return "NeonHigh";
+            if (model === "GeminiNeon" && level === "Medium") return "NeonMedium";
+            return model;
+          },
+          async click() { open = true; },
+        };
+      }
+      return {
+        first() { return this; },
+        async isVisible() { return open; },
+        async waitFor({ state } = {}) {
+          if (state === "hidden") { open = false; return; }
+          if (!open) throw new Error("closed");
+        },
+        filter({ hasText }) {
+          if (hasText.test("Thinking level")) {
+            return {
+              first() { return this; },
+              async getAttribute(attr) { return attr === "aria-expanded" ? String(expanded) : "false"; },
+              async innerText() {
+                return expanded
+                  ? "Thinking level\nLow\nFast and efficient\nMedium\nBalanced depth\nHigh\nExtra thorough"
+                  : "Thinking level";
+              },
+              async press() { /* Lumi inline accordion ignores ArrowRight */ },
+              async hover() { throw new Error("hover blocked"); },
+              async click() { expanded = true; },
+            };
+          }
+          if (hasText.test("Deeper analysis\nNeon")) {
+            return {
+              first() { return this; },
+              async isVisible() { return open; },
+              async click() { model = "GeminiNeon"; open = false; },
+            };
+          }
+          const choiceName = hasText.test("High\nExtra thorough")
+            ? "High"
+            : hasText.test("Low\nFast and efficient")
+            ? "Low"
+            : null;
+          assert.ok(choiceName, "unexpected option matcher: " + hasText);
+          return {
+            first() { return this; },
+            async isVisible() { return open && expanded; },
+            async waitFor() { if (!open || !expanded) throw new Error("collapsed"); },
+            async getAttribute(attr) { return attr === "aria-checked" ? String(level === choiceName) : null; },
+            async scrollIntoViewIfNeeded() {},
+            async click() {
+              assert.ok(expanded);
+              if (choiceName === "High") highClicks++;
+              level = choiceName;
+              open = false;
+            },
+          };
+        },
+      };
+    },
+  };
+
+  assert.equal(cleanModelLabel("GeminiHelium"), "Gemini Helium");
+  assert.equal(cleanModelLabel("NeonHigh"), "Neon High");
+  assert.equal(cleanModelLabel("Neon高"), "Neon 高");
+
+  // 1) Task mode via segmented button (aria-pressed) switches Helium -> Neon
+  const taskUi = await selectGeminiUiMode(page, "task");
+  assert.equal(taskUi.applied_ui_mode, "task");
+  assert.equal(activeMode, "Task");
+  assert.equal(modeClicks, 1);
+  const taskModel = await switchModelAndThinking(page, "neon", "high", { uiMode: "task" });
+  assert.equal(taskModel.applied_model, "Gemini Neon");
+  assert.equal(taskModel.applied_thinking, "task");
+
+  // 2) Chat mode switches Neon Low -> Neon High even when Thinking accordion starts expanded
+  model = "GeminiHelium";
+  level = "Low";
+  expanded = true;
+  const chatUi = await selectGeminiUiMode(page, "chat");
+  assert.equal(chatUi.applied_ui_mode, "chat");
+  assert.equal(activeMode, "Chat");
+  const chatHigh = await switchModelAndThinking(page, "neon", "high", { uiMode: "chat" });
+  assert.equal(chatHigh.applied_model, "Neon High");
+  assert.equal(chatHigh.applied_thinking, "high");
+  assert.equal(highClicks, 1);
+
+  // 3) Chat mode starting collapsed expands via click (despite blocked hover) and confirms Low via aria-checked
+  expanded = false;
+  level = "Low";
+  const chatLow = await switchModelAndThinking(page, "neon", "low", { uiMode: "chat" });
+  assert.equal(chatLow.applied_model, "Gemini Neon");
+  assert.equal(chatLow.applied_thinking, "low");
+});
+
+test("dismissDrawerBackdrop closes a visible sidebar overlay and falls back to Escape", async () => {
+  let visible = true;
+  let clicks = 0;
+  let escapes = 0;
+  const page = {
+    keyboard: { async press(key) { if (key === "Escape") { escapes++; visible = false; } } },
+    locator: (sel) => ({
+      first() { return this; },
+      async count() { return sel.includes("mat-drawer-backdrop") && visible ? 1 : 0; },
+      async isVisible() { return sel.includes("mat-drawer-backdrop") && visible; },
+      async click() { clicks++; },
+      async waitFor() { if (visible) throw new Error("still visible"); },
+    }),
+  };
+  assert.equal(await dismissDrawerBackdrop(page), true);
+  assert.equal(clicks, 1);
+  assert.equal(escapes, 1);
+  assert.equal(await dismissDrawerBackdrop(page), false);
 });

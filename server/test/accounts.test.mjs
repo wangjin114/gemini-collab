@@ -65,7 +65,7 @@ async function start(t, config = "work:49762,study:49763") {
 test("account discovery and explicit routing isolate sessions, task IDs, cancellation and progress", async t => {
   const { root, call, request, progress, sessions } = await start(t);
   const { tools } = await request("tools/list", {});
-  assert.equal(tools.length, 17);
+  assert.equal(tools.length, 18);
   const ids = ["default", "work", "study"];
   for (const tool of tools.filter(x => x.name !== "gemini_web_accounts")) {
     assert.deepEqual(tool.inputSchema.properties.account.enum, ids, tool.name);
@@ -164,6 +164,7 @@ test("built-in accounts need no setup, linked storage and file export into accou
   assert.equal(validateSafeFilePath(file).safe, false);
   assert.throws(() => validateSafeScreenshotPath(path.join(root, "demo.png")));
   assert.throws(() => validateSafeAssetDir(root));
+  assert.equal((await call("quota", { output_html: path.join(root, "dash.html") })).error, "INVALID_QUOTA_HTML_PATH");
   fs.symlinkSync(path.dirname(root), path.join(root, "account2"), "junction");
   assert.equal((await call("metrics", { account: "account2" })).error, "UNSAFE_ACCOUNT_STORAGE");
 });

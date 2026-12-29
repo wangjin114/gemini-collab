@@ -43,9 +43,15 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
   const browser = await chromium.launch({ channel: "msedge", headless: true });
   t.after(() => browser.close());
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collab-edge-fixture-"));
+  const origEnv = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME, GEMINI_MAX_TABS: process.env.GEMINI_MAX_TABS };
   process.env.USERPROFILE = process.env.HOME = dir;
   process.env.GEMINI_MAX_TABS = "1";
-  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  t.after(() => {
+    for (const [k, v] of Object.entries(origEnv)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
   const edge = await import("../server/edge-browser.mjs");
   const context = await browser.newContext({ serviceWorkers: "block" });
   await context.route("**/*", route => route.fulfill({ contentType: "text/html", body: html }));
@@ -303,4 +309,189 @@ test("isolated Edge composer and tab protections", {skip: process.env.TEST_EDGE 
   await assert.rejects(fresh(), /NO_SAFE_TAB/);
   assert.equal(await lease.page.locator(".ql-editor").innerText(), "do not clear");
   assert.equal(page.url(), home + "/example");
+});
+
+const lumiHtml = `<!doctype html><meta charset="utf-8"><style>
+  .ql-editor{white-space:pre-wrap;min-height:24px}
+  .mat-drawer-backdrop{position:fixed;inset:0;z-index:99;background:rgba(0,0,0,.3);display:none}
+  .mat-drawer-backdrop.mat-drawer-shown{display:block}
+  .send-button-container{opacity:0;pointer-events:none}
+  .send-button-container.ready{opacity:1;pointer-events:auto}
+</style>
+<div class="mat-drawer-backdrop mat-drawer-shown"></div>
+<button class="gem-segmented-button-action" aria-pressed="true">Chat</button>
+<button class="gem-segmented-button-action" aria-pressed="false">Task</button>
+<button id="picker" aria-label="Open mode picker, currently Gemini Helium">GeminiHelium</button>
+<div class="cdk-overlay-pane" id="menu" style="display:none">
+  <gem-menu-item role="menuitemradio" aria-checked="true" data-opt="helium">Everyday help\nHelium</gem-menu-item>
+  <gem-menu-item role="menuitemradio" aria-checked="false" data-opt="neon">Deeper analysis\nNeon</gem-menu-item>
+  <gem-menu-item role="menuitem" id="thinking" aria-expanded="false" aria-haspopup="false">Thinking level</gem-menu-item>
+  <div id="levels" style="display:none">
+    <gem-menu-item role="menuitemradio" aria-checked="true" data-lvl="Low">Low\nFast and efficient</gem-menu-item>
+    <gem-menu-item role="menuitemradio" aria-checked="false" data-lvl="Medium">Medium\nBalanced depth</gem-menu-item>
+    <gem-menu-item role="menuitemradio" aria-checked="false" data-lvl="High">High\nExtra thorough</gem-menu-item>
+  </div>
+</div>
+<rich-textarea><div class="ql-editor" contenteditable="true"><p><br></p></div></rich-textarea>
+<div class="send-button-container"><gem-icon-button class="send-button"><button aria-label="Send message">Send</button></gem-icon-button></div>
+<script>
+  window.sends = 0;
+  let model = "Helium", level = "Low", mode = "Chat";
+  const backdrop = document.querySelector(".mat-drawer-backdrop");
+  backdrop.onclick = () => backdrop.classList.remove("mat-drawer-shown");
+  const picker = document.getElementById("picker");
+  const menu = document.getElementById("menu");
+  const thinking = document.getElementById("thinking");
+  const levels = document.getElementById("levels");
+  const sendBox = document.querySelector(".send-button-container");
+  const editor = document.querySelector(".ql-editor");
+  const syncPicker = () => {
+    picker.textContent = model === "Neon" && mode === "Chat" && level !== "Low" ? "Neon" + level : "Gemini" + model;
+    picker.setAttribute("aria-label", "Open mode picker, currently " + (model === "Neon" && mode === "Chat" && level !== "Low" ? "Neon " + level : "Gemini " + model));
+    thinking.style.display = mode === "Chat" ? "block" : "none";
+  };
+  document.querySelectorAll(".gem-segmented-button-action").forEach(btn => {
+    btn.onclick = () => {
+      mode = btn.textContent.trim();
+      document.querySelectorAll(".gem-segmented-button-action").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+      syncPicker();
+    };
+  });
+  picker.onclick = () => { menu.style.display = menu.style.display === "none" ? "block" : "none"; };
+  thinking.onclick = () => {
+    const open = thinking.getAttribute("aria-expanded") !== "true";
+    thinking.setAttribute("aria-expanded", String(open));
+    levels.style.display = open ? "block" : "none";
+  };
+  menu.querySelectorAll("[data-opt]").forEach(item => {
+    item.onclick = () => {
+      model = item.dataset.opt === "neon" ? "Neon" : "Helium";
+      menu.querySelectorAll("[data-opt]").forEach(x => x.setAttribute("aria-checked", String(x === item)));
+      menu.style.display = "none";
+      syncPicker();
+    };
+  });
+  levels.querySelectorAll("[data-lvl]").forEach(item => {
+    item.onclick = () => {
+      level = item.dataset.lvl;
+      levels.querySelectorAll("[data-lvl]").forEach(x => x.setAttribute("aria-checked", String(x === item)));
+      menu.style.display = "none";
+      syncPicker();
+    };
+  });
+  editor.addEventListener("input", () => {
+    if (editor.innerText.trim()) setTimeout(() => sendBox.classList.add("ready"), 220);
+  });
+  document.querySelector('button[aria-label="Send message"]').onclick = () => {
+    if (!sendBox.classList.contains("ready")) return;
+    window.sends++;
+    const user = document.createElement("user-query");
+    user.innerText = editor.innerText;
+    const response = document.createElement("model-response");
+    response.innerText = mode + ":" + picker.textContent + ":" + editor.innerText;
+    document.body.append(user, response);
+    editor.innerHTML = "<p><br></p>";
+    history.replaceState({}, "", "/app/lumi1");
+  };
+</script>`;
+
+test("Lumi UI real Edge fixture: dismisses drawer backdrop, selects Neon High in Chat and Neon in Task, waits for send enter animation, and allows readOnly read after abandoned draft", { skip: process.env.TEST_EDGE !== "1" }, async t => {
+  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  t.after(() => browser.close());
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collab-lumi-fixture-"));
+  const origEnv = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME, GEMINI_MAX_TABS: process.env.GEMINI_MAX_TABS };
+  process.env.USERPROFILE = process.env.HOME = dir;
+  process.env.GEMINI_MAX_TABS = "2";
+  t.after(() => {
+    for (const [k, v] of Object.entries(origEnv)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const edge = await import("../server/edge-browser.mjs?lumi");
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  await context.route("**/*", route => route.fulfill({ contentType: "text/html", body: lumiHtml }));
+  const page = await context.newPage();
+  await page.goto(home);
+
+  // 1) Chat mode: dismisses mat-drawer-backdrop, switches GeminiHelium -> NeonHigh, waits for sendBox opacity animation
+  const chatRes = await edge.executePromptOnPage({
+    page, prompt: "hello lumi chat", uiMode: "chat", model: "neon", thinkingLevel: "high",
+    timeoutSeconds: 10, sleepFn: ms => page.waitForTimeout(Math.min(100, ms)),
+  });
+  assert.equal(chatRes.ok, true);
+  assert.equal(chatRes.ui_mode, "chat");
+  assert.equal(chatRes.active_model, "Neon High");
+  assert.equal(chatRes.thinking_level, "high");
+  assert.equal(chatRes.response, "Chat:NeonHigh:hello lumi chat");
+  assert.equal(await page.evaluate(() => window.sends), 1);
+
+  // 2) Task mode: simulates delayed Lumi top-bar hydration (mode picker & Task button mount 350ms after editor)
+  await page.goto(home);
+  await page.evaluate(() => {
+    const shell = document.createElement("mat-sidenav-container");
+    document.body.prepend(shell);
+    const picker = document.getElementById("picker");
+    const segs = [...document.querySelectorAll(".gem-segmented-button-action")];
+    picker.style.display = "none";
+    segs.forEach(s => { s.style.display = "none"; });
+    setTimeout(() => {
+      segs.forEach(s => { s.style.display = ""; });
+      picker.style.display = "";
+    }, 350);
+  });
+  const taskRes = await edge.executePromptOnPage({
+    page, prompt: "hello lumi task", uiMode: "task", model: "neon", thinkingLevel: "high",
+    timeoutSeconds: 10, sleepFn: ms => page.waitForTimeout(Math.min(100, ms)),
+  });
+  assert.equal(taskRes.ok, true);
+  assert.equal(taskRes.ui_mode, "task");
+  assert.equal(taskRes.active_model, "Gemini Neon");
+  assert.equal(taskRes.thinking_level, "task");
+  assert.equal(taskRes.response, "Task:GeminiNeon:hello lumi task");
+
+  // 3) Read-only tab acquisition can inspect an abandoned-draft tab while write acquisition still rejects DRAFT_PRESENT
+  await page.goto(home);
+  await page.evaluate(() => {
+    document.querySelector(".mat-drawer-backdrop").classList.remove("mat-drawer-shown");
+    document.querySelector(".send-button-container").classList.add("ready");
+    document.querySelector('button[aria-label="Send message"]').onclick = () => {
+      document.body.insertAdjacentHTML("beforeend",
+        '<div role="dialog"><h2>Hand off tasks to Gemini</h2><p>Google Terms, Use Policy &amp; Gemini Apps Privacy Notice apply</p><button>No thanks</button><button>Continue</button></div>');
+    };
+  });
+  const consent = await edge.executePromptOnPage({ page, prompt: "needs task consent", uiMode: "chat", model: "neon", thinkingLevel: "high", timeoutSeconds: 15 });
+  assert.equal(consent.error, "CONSENT_REQUIRED");
+  assert.equal(consent.wait_reason, "consent_required");
+  await assert.rejects(edge.acquireGeminiTab(browser, { targetUrl: home }), /DRAFT_PRESENT/);
+  const ro = await edge.acquireGeminiTab(browser, { targetUrl: home, readOnly: true });
+  try {
+    assert.equal(ro.page, page);
+  } finally {
+    await ro.release();
+  }
+
+  // 4) Real Edge /usage page extraction: parses official data-testid blocks, ignores Ultra upsell footer, closes temp tab
+  const { readGeminiQuotaFromBrowser, clearQuotaCache } = await import("../server/quota.mjs");
+  clearQuotaCache();
+  await context.route("https://gemini.google.com/usage*", route => route.fulfill({
+    contentType: "text/html",
+    body: `<!doctype html><meta charset="utf-8"><main>
+      <h1>用量限额</h1><span>PRO</span>
+      <p data-testid="usage-updated">刚刚更新</p>
+      <ul>
+        <li data-testid="current-usage"><strong>当前用量</strong><strong>已使用 14%</strong><div><span style="--x-width: 14%;"></span></div><span>重置时间：21:30</span></li>
+        <li data-testid="weekly-usage"><strong>每周限额</strong><span>重置时间：1月2日17:45</span><strong>已使用 6%</strong></li>
+      </ul>
+      <section>使用 AI Ultra，用量限额是原来的 5 倍</section>
+    </main>`,
+  }));
+  const tabsBefore = context.pages().length;
+  const quotaRes = await readGeminiQuotaFromBrowser(browser, { refresh: true });
+  assert.equal(quotaRes.ok, true);
+  assert.equal(quotaRes.quota.plan_tier, "PRO");
+  assert.equal(quotaRes.quota.updated_text, "刚刚更新");
+  assert.deepEqual(quotaRes.quota.current, { used_pct: 14, remaining_pct: 86, reset_text: "21:30" });
+  assert.deepEqual(quotaRes.quota.weekly, { used_pct: 6, remaining_pct: 94, reset_text: "1月2日17:45" });
+  assert.equal(context.pages().length, tabsBefore);
 });

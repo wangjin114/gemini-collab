@@ -81,9 +81,10 @@ test("MCP initialization, tool inventory and rejected destinations", (t) => {
     assert.equal(JSON.parse(readFileSync(new URL(file, import.meta.url), "utf8")).version, version);
   }
   const tools = replies.get(2).tools;
-  assert.equal(new Set(tools.map((tool) => tool.name)).size, 17);
+  assert.equal(new Set(tools.map((tool) => tool.name)).size, 18);
   assert.ok(tools.every(t => t.annotations && typeof t.annotations.readOnlyHint === "boolean"));
   assert.ok(tools.some(t => t.name === "gemini_web_save_assets"));
+  assert.ok(tools.some(t => t.name === "gemini_web_quota"));
   assert.deepEqual(tools.find(t => t.name === "gemini_web_research").inputSchema.properties.action.enum,
     ["plan", "status", "confirm", "report"]);
   assert.equal(tools.find(t => t.name === "gemini_web_research").inputSchema.properties.refresh.type, "boolean");

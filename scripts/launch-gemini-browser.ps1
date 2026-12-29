@@ -93,6 +93,7 @@ $args = @(
   ('"--user-data-dir={0}"' -f [System.IO.Path]::GetFullPath($ProfileDir)),
   "--remote-debugging-port=$Port",
   "--remote-debugging-address=127.0.0.1",
+  "--window-size=1280,900",
   "--no-first-run",
   "--no-default-browser-check",
   "--disable-backgrounding-occluded-windows",

@@ -12,9 +12,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.1.0"><img src="https://img.shields.io/badge/v4.1.0-111827?style=flat-square&labelColor=090D16" alt="v4.1.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.2.0"><img src="https://img.shields.io/badge/v4.2.0-111827?style=flat-square&labelColor=090D16" alt="v4.2.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
-  <a href="#reference"><img src="https://img.shields.io/badge/17%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="17 MCP Tools" /></a>
+  <a href="#reference"><img src="https://img.shields.io/badge/18%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="18 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/MIT%20License-111827?style=flat-square&labelColor=090D16" alt="MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v4.1.0** runs multiple Gemini accounts concurrently. Select a separate signed-in browser with `account` and reuse session names independently. [See all changes](./CHANGELOG.md).
+> **v4.2.0** adds live multi-account Gemini quota visualization (`gemini_web_quota`) from `gemini.google.com/usage` with headroom recommendations & HTML dashboard export, plus full Gemini Lumi UI (`Neon High`, segmented Chat/Task buttons, delayed top-bar hydration, and `CONSENT_REQUIRED` detection) support. [See all changes](./CHANGELOG.md).
 
 <br />
 
@@ -120,6 +120,8 @@ Optional **GEMINI_ACCOUNTS** replaces the extra slots. Set it in the MCP server 
 
 Each extra account uses `~/.gemini/collab-accounts/<alias>/<browser>/` for its profile, session bindings, task markers and optional metrics. Reuse the same alias and browser to reconnect. The uninstaller retains these directories even with the default-profile cleanup flags. Protect them like your browser data.
 
+Call `gemini_web_quota` with `{}` (or `{"output_html":"C:/path/to/quota.html"}`) to inspect official 5-hour rolling and weekly usage percentages, reset times, plan tier, headroom scores and the recommended account across all running browsers without launching closed windows.
+
 ## Division of Labor (Customizable)
 
 Bundled default rules ([`rules/AGENTS.md`](./rules/AGENTS.md)) and runbook ([`skills/gemini-collab/SKILL.md`](./skills/gemini-collab/SKILL.md)) keep responsibilities clean out of the box—and you can tailor the split to match your own quota and workflow:
@@ -154,7 +156,7 @@ flowchart TB
     subgraph LOCAL["Local Control Plane"]
         direction LR
         AGY["Antigravity<br/>Local Writer · Shell · Tests · Git"]
-        MCP["gemini-collab_edge MCP<br/>17 Tools · CDP per account"]
+        MCP["gemini-collab_edge MCP<br/>18 Tools · CDP per account"]
         PACK["context-packer.mjs<br/>git_diff · Line Slicing · Secret Redactor"]
         STORE["session-store.mjs · task-queue.mjs<br/>Session bindings · Scheduling"]
         AGY <--> MCP
@@ -175,13 +177,14 @@ flowchart TB
 </details>
 
 <details>
-<summary><strong>All 17 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
+<summary><strong>All 18 MCP Tools (<code>gemini-collab_edge</code>)</strong></summary>
 
 <br />
 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
 | `gemini_web_accounts` | List accounts and optionally probe readiness in parallel | `probe` |
+| `gemini_web_quota` | Fetch official 5h & weekly usage limits from `gemini.google.com/usage` across one or all running accounts, score headroom, recommend an account, and optionally export a self-contained HTML dashboard | `account`, `all_accounts`, `refresh`, `output_html` |
 | `gemini_web_doctor` | Environment self-check & live DOM selector canary | — |
 | `gemini_web_metrics` | Anonymous P50/P95 timings, cold vs warm startup, model/task-type breakdowns, slow/timeout rates, failure stages and optional persistence for the last 100 requests | — |
 | `gemini_web_status` | Edge CDP status, login state, active model, tabs, tasks, optional PNG capture | `screenshot_path` |
@@ -199,7 +202,7 @@ flowchart TB
 | `gemini_web_research` | Request a Deep Research plan, check progress (with optional safe `refresh`), confirm a plan or retrieve its Markdown report | `action`, `topic`, `conversation_url`, `plan_id`, `approved`, `refresh` |
 | `gemini_web_new_chat` | Open a clean new chat and optionally reset `session_key` | `session_key`, `project_root` |
 
-Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `patch_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`. All 17 tools declare MCP safety `annotations` (`readOnlyHint`, `openWorldHint`, etc.), and task/batch/delegation waits stream live `notifications/progress` when `_meta.progressToken` is provided.
+Built-in presets include `draft_code`, `draft_tests`, `draft_docs`, `review_diff`, `review_structured`, `patch_structured`, `arch_critique`, `bug_diagnosis`, `multimodal_ui` and `generate_image`. All 18 tools declare MCP safety `annotations` (`readOnlyHint`, `openWorldHint`, etc.), and task/batch/delegation waits stream live `notifications/progress` when `_meta.progressToken` is provided.
 
 #### Deep Research
 

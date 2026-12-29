@@ -312,6 +312,7 @@ export async function launchDedicatedEdge(
     `--user-data-dir=${safeProfileDir}`,
     `--remote-debugging-port=${EDGE_PORT}`,
     "--remote-debugging-address=127.0.0.1",
+    "--window-size=1280,900",
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-backgrounding-occluded-windows",
@@ -522,7 +523,7 @@ export async function reclaimIdleTabs(browser) {
   return closed;
 }
 
-export async function acquireGeminiTab(browser, { targetUrl, dedicatedTab = false, existingOnly = false, research = false } = {}) {
+export async function acquireGeminiTab(browser, { targetUrl, dedicatedTab = false, existingOnly = false, research = false, readOnly = false } = {}) {
   return withTabAllocLock(async () => {
     if (targetUrl) requireGemini(targetUrl);
     if (activeTabLocks.size >= MAX_PARALLEL_TABS) throw new Error("TAB_BUSY");
@@ -555,7 +556,7 @@ export async function acquireGeminiTab(browser, { targetUrl, dedicatedTab = fals
         let navigated = false;
         if (candidate && !recycle) {
           requireGemini(url, targetUrl);
-          if (abandonedDrafts.has(page)) throw new Error("DRAFT_PRESENT");
+          if (!readOnly && abandonedDrafts.has(page)) throw new Error("DRAFT_PRESENT");
           await idleGuard(page, "disarm");
         } else {
           if (recycle && !await safeToRecycle(page)) continue;
@@ -621,7 +622,7 @@ export const domSelectors = {
     'rich-textarea [role="textbox"][contenteditable="plaintext-only"]',
   ],
   send: [
-    "button.send-button", 'button[data-test-id="send-button"]', 'button[data-testid="send-button"]',
+    "button.send-button", "gem-icon-button.send-button button", 'button[data-test-id="send-button"]', 'button[data-testid="send-button"]',
     'button[aria-label*="Send" i]', 'button[aria-label*="发送"]', 'button[aria-label*="提交"]',
     'button[mattooltip*="Send" i]', 'button[mattooltip*="发送"]',
   ],
@@ -633,6 +634,80 @@ export const domSelectors = {
   actions: '[data-testid="chat-response-action-bar"]',
   fallback: "message-content",
 };
+
+const modePickerSelector = [
+  'button[data-test-id="bard-mode-menu-button"]:visible',
+  'button[data-test-id*="bard-mode"]:visible',
+  'button[aria-label*="mode picker" i]:visible',
+  'button[aria-label*="模式选择器"]:visible',
+  'button[aria-label*="已选模型"]:visible',
+].join(", ");
+
+export function cleanModelLabel(value) {
+  return String(value || "")
+    .replace(/\b(keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down)\b/gi, "")
+    .replace(/(Gemini)(Neon|Helium|Carbon|Auto)/gi, "$1 $2")
+    .replace(/(Neon|Pro)(Low|Medium|High|低|中|高)/gi, "$1 $2")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export async function dismissDrawerBackdrop(page) {
+  const backdrop = page?.locator?.(".mat-drawer-backdrop.mat-drawer-shown")?.first?.();
+  if (typeof backdrop?.count !== "function") return false;
+  if ((await backdrop.count().catch(() => 0)) === 0) return false;
+  if (!(await backdrop.isVisible?.().catch(() => false))) return false;
+  await backdrop.click({ force: true, timeout: 1500 }).catch(() => {});
+  const hidden = await backdrop.waitFor?.({ state: "hidden", timeout: 800 }).then(() => true, () => false);
+  if (!hidden && (await backdrop.isVisible?.().catch(() => false))) {
+    await page.keyboard?.press?.("Escape").catch(() => {});
+    await backdrop.waitFor?.({ state: "hidden", timeout: 600 }).catch(() => {});
+  }
+  return true;
+}
+
+export async function waitForComposerControls(page, timeoutMs = 15000, isCancelled = () => false) {
+  if (typeof page?.locator !== "function" || typeof page?.mainFrame !== "function") return false;
+  const picker = page.locator(modePickerSelector).first();
+  if (await picker.isVisible().catch(() => false)) return true;
+  const probe = () => page.evaluate(() => ({
+    readyState: document.readyState,
+    hasShell: Boolean(document.querySelector("chat-app, bard-sidenav-container, mat-sidenav-container")),
+  })).catch(() => ({ readyState: "complete", hasShell: false }));
+  const initial = await probe();
+  if (initial.readyState === "complete" && !initial.hasShell) return false;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (isCancelled()) throw new Error("CANCELLED");
+    if (await picker.isVisible().catch(() => false)) return true;
+    await sleep(250);
+  }
+  return await picker.isVisible().catch(() => false);
+}
+
+export async function detectConsentDialog(page) {
+  if (typeof page?.mainFrame !== "function" || typeof page?.evaluate !== "function") return false;
+  return await page.evaluate(() => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return false;
+      const s = getComputedStyle(el);
+      return s.visibility !== "hidden" && s.display !== "none";
+    };
+    const termsRx = /Hand off tasks to Gemini|Google Terms|Use Policy|Privacy Notice|交由 Gemini|服务条款|使用政策|隐私权?声明/i;
+    const actionRx = /^(?:Continue|Accept|Agree|I agree|No thanks|继续|同意|接受|不用了)$/i;
+    for (const dialog of document.querySelectorAll('[role="dialog"], mat-dialog-container')) {
+      if (!isVisible(dialog)) continue;
+      const text = (dialog.innerText || "").trim();
+      if (!termsRx.test(text)) continue;
+      const hasAction = Array.from(dialog.querySelectorAll("button"))
+        .some((b) => isVisible(b) && actionRx.test((b.innerText || "").trim()));
+      if (hasAction) return true;
+    }
+    return false;
+  }).catch(() => false);
+}
 
 export async function waitForEditorReady(page, timeoutMs = 8000) {
   try {
@@ -730,7 +805,7 @@ export async function inspectPageState(page) {
     let activeModel = null;
     let hasModelPicker = false;
     const pickerCandidates = document.querySelectorAll(
-      'button[data-test-id="bard-mode-menu-button"], button[data-test-id*="bard-mode"], button[aria-label*="模式选择器"], button[aria-label*="已选模型"], button[aria-label*="model" i], button[aria-label*="模型"]'
+      'button[data-test-id="bard-mode-menu-button"], button[data-test-id*="bard-mode"], button[aria-label*="mode picker" i], button[aria-label*="模式选择器"], button[aria-label*="已选模型"], button[aria-label*="model" i], button[aria-label*="模型"]'
     );
     for (const el of pickerCandidates) {
       if (isVisible(el)) {
@@ -740,6 +815,8 @@ export async function inspectPageState(page) {
             /\b(keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down)\b/gi,
             ""
           )
+          .replace(/(Gemini)(Neon|Helium|Carbon|Auto)/gi, "$1 $2")
+          .replace(/(Neon|Pro)(Low|Medium|High|低|中|高)/gi, "$1 $2")
           .trim()
           .replace(/\s+/g, " ");
         if (raw && raw.length <= 60) {
@@ -760,8 +837,12 @@ export async function inspectPageState(page) {
     ).some(isVisible);
     const sidebarLinkCount = Array.from(document.querySelectorAll('a[href*="/app/"]'))
       .filter((a) => !/\/app\/download(?:$|[/?#])/i.test(a.getAttribute("href") || "")).length;
-    const modeTabs = Array.from(document.querySelectorAll('[role="tab"]')).filter(isVisible);
-    const selectedModeTab = modeTabs.find((el) => el.getAttribute("aria-selected") === "true");
+    const modeTabs = Array.from(
+      document.querySelectorAll('[role="tab"], button.gem-segmented-button-action')
+    ).filter(isVisible);
+    const selectedModeTab = modeTabs.find(
+      (el) => el.getAttribute("aria-selected") === "true" || el.getAttribute("aria-pressed") === "true"
+    );
     const hasTaskModeTab = modeTabs.some((el) => /^(?:任务|Tasks?)$/i.test((el.innerText || "").trim()));
     const hasRemyPill = Boolean(
       document.querySelector('[data-testid="remy-plan-pill"], [data-test-id="remy-plan-pill"]')
@@ -1017,6 +1098,8 @@ export async function selectGeminiUiMode(page, requestedUiMode = DEFAULT_UI_MODE
     requireGemini(page.url(), initial);
   };
   check();
+  await dismissDrawerBackdrop(page);
+  check();
 
   const remyPill = page
     .locator('[data-testid="remy-plan-pill"], [data-test-id="remy-plan-pill"]')
@@ -1034,10 +1117,23 @@ export async function selectGeminiUiMode(page, requestedUiMode = DEFAULT_UI_MODE
   }
 
   const targetRx = modeKey === "chat" ? /^(?:对话|Chat)$/i : /^(?:任务|Tasks?)$/i;
-  const targetTab = tabs.filter({ hasText: targetRx }).first();
+  let targetTab = tabs.filter({ hasText: targetRx }).first();
   if (!(await targetTab.isVisible().catch(() => false))) {
-    return { applied_ui_mode: isChat(page.url()) ? modeKey : null };
+    const segmented = page.locator("button.gem-segmented-button-action");
+    targetTab = typeof segmented?.filter === "function"
+      ? segmented.filter({ hasText: targetRx }).first()
+      : null;
+    if (!targetTab || !(await targetTab.isVisible().catch(() => false))) {
+      return { applied_ui_mode: isChat(page.url()) ? modeKey : null };
+    }
   }
+
+  const isTabSelected = async () => {
+    const selected = await targetTab.getAttribute("aria-selected", { timeout: 800 });
+    if (selected === "true") return true;
+    if (selected === "false") return false;
+    return (await targetTab.getAttribute("aria-pressed", { timeout: 800 })) === "true";
+  };
 
   // A cold tab can be replaced while a click is pending. Re-read its state
   // before another click, including when the previous click timed out.
@@ -1045,9 +1141,9 @@ export async function selectGeminiUiMode(page, requestedUiMode = DEFAULT_UI_MODE
   for (let attempt = 0; attempt <= 3; attempt++) {
     check();
     try {
-      const selected = await targetTab.getAttribute("aria-selected", { timeout: 800 });
+      const selected = await isTabSelected();
       check();
-      if (selected === "true") return { applied_ui_mode: modeKey };
+      if (selected) return { applied_ui_mode: modeKey };
       if (attempt === 3) break;
       await targetTab.click({ timeout: 2500 });
       timeout = undefined;
@@ -1090,13 +1186,12 @@ export async function switchModelAndThinking(
   const labelRx = level && new RegExp("(?:^|\\s)(?:" + level + ")(?:\\s|$)", "i");
   if (!modelRx) throw new Error("MODEL_UNAVAILABLE");
 
-  const menu = page.locator('button[data-test-id="bard-mode-menu-button"]').first();
+  await dismissDrawerBackdrop(page);
+  const menu = page.locator(modePickerSelector).first();
   if (!(await menu.isVisible().catch(() => false))) {
     return { applied_model: null, applied_thinking: null };
   }
-  const label = async () => (await menu.innerText({ timeout: 2000 }))
-    .replace(/\b(keyboard_arrow_down|keyboard_arrow_up|expand_more)\b/gi, "")
-    .replace(/\s+/g, " ").trim();
+  const label = async () => cleanModelLabel(await menu.innerText({ timeout: 2000 }));
   const matches = (value) => modelRx.test(value) && (!level || labelRx.test(value));
   const applied = (value) => ({
     applied_model: value,
@@ -1164,28 +1259,36 @@ export async function switchModelAndThinking(
         const trigger = page.locator('[role="menuitem"]:visible, [role="menuitemradio"]:visible')
           .filter({ hasText: /思考等级|Thinking/i }).first();
         // Gemini may omit the default low setting from the collapsed button.
-        // The expanded menu still shows the selected level on its own line.
-        const summary = await trigger.innerText?.({ timeout: 1500 });
+        // Only trust the parent menuitem text while collapsed; an expanded
+        // inline accordion contains all child labels (Low, Medium, High).
+        const alreadyExpanded = (await trigger.getAttribute?.("aria-expanded")) === "true";
+        const summary = alreadyExpanded ? null : await trigger.innerText?.({ timeout: 1500 });
         if (summary && labelRx.test(summary)) {
           const currentAfter = await label();
           if (modelRx.test(currentAfter)) return rememberConfirmed(currentAfter);
         }
         // Overlapping exit animations can intercept hover in a background tab.
-        if (await trigger.getAttribute("aria-expanded") !== "true") {
-          await trigger.press("ArrowRight", { timeout: 1500 });
+        if (!alreadyExpanded) {
+          await trigger.press("ArrowRight", { timeout: 1500 }).catch(() => {});
         }
         // "低 快速、高效" also contains 高. Match a complete option title.
         const choice = items.filter({
-          hasText: new RegExp("^(?:\\s*check_small)?\\s*(?:" + level + ")(?=\\s|$|超级详尽|深度适中|快速)", "i"),
+          hasText: new RegExp("^(?:\\s*check_small)?\\s*(?:" + level + ")(?=\\s|$|超级详尽|深度适中|快速|Extra|Balanced|Fast)", "i"),
         }).first();
         if (!(await choice.waitFor({ state: "visible", timeout: 800 }).then(() => true, () => false))) {
           if (await trigger.getAttribute("aria-expanded") !== "true") {
-            await trigger.hover({ timeout: 1500 });
-            if (await trigger.getAttribute("aria-expanded") !== "true" && !(await choice.isVisible())) {
+            await trigger.hover({ timeout: 1500 }).catch(() => {});
+            if (await trigger.getAttribute("aria-expanded") !== "true" && !(await choice.isVisible().catch(() => false))) {
               await trigger.click({ timeout: 1500 });
             }
           }
+          await choice.waitFor({ state: "visible", timeout: 1500 }).catch(() => {});
         }
+        if (await choice.getAttribute?.("aria-checked") === "true") {
+          const currentAfter = await label();
+          if (modelRx.test(currentAfter)) return rememberConfirmed(currentAfter);
+        }
+        await choice.scrollIntoViewIfNeeded?.().catch(() => {});
         await choice.click({ timeout: 2500 });
       }
       for (let i = 0; i < 8; i++) {
@@ -1768,14 +1871,16 @@ export async function listSidebarChats(page, { keyword = "", limit = 20 } = {}) 
   const hasHydratedChats = typeof existing?.count === "function"
     ? (await existing.count().catch(() => 0)) > 0
     : await existing.isVisible().catch(() => false);
+  let openedDrawer = false;
   if (!hasHydratedChats) {
     const menuToggle = page
       .locator(
-        'button[data-test-id="side-nav-menu-button"], button[aria-label*="主菜单"], button[aria-label*="展开边栏"], button[aria-label*="menu" i]'
+        'button[data-test-id="side-nav-menu-button"], button[aria-label*="主菜单"], button[aria-label*="展开边栏"], button[aria-label*="Main menu" i], button[aria-label*="menu" i]'
       )
       .first();
     if (await menuToggle.isVisible().catch(() => false)) {
       await menuToggle.click({ timeout: 2500 }).catch(() => {});
+      openedDrawer = true;
       await sleep(600);
     }
   }
@@ -1783,41 +1888,45 @@ export async function listSidebarChats(page, { keyword = "", limit = 20 } = {}) 
   const kw = String(keyword || "").trim().toLowerCase();
   const maxItems = Math.min(Math.max(Number(limit) || 20, 1), 100);
 
-  return await page.evaluate(
-    ({ kwArg, maxArg }) => {
-      const seen = new Set();
-      const items = [];
-      const baseOrigin = window.location?.origin || "https://gemini.google.com";
-      for (const a of document.querySelectorAll('a[href*="/app/"]')) {
-        if (a.getAttribute("data-test-id") === "desktop-get-app-button") continue;
-        const href = a.getAttribute("href") || "";
-        let parsed;
-        try {
-          parsed = new URL(href, baseOrigin);
-        } catch {
-          continue;
+  try {
+    return await page.evaluate(
+      ({ kwArg, maxArg }) => {
+        const seen = new Set();
+        const items = [];
+        const baseOrigin = window.location?.origin || "https://gemini.google.com";
+        for (const a of document.querySelectorAll('a[href*="/app/"]')) {
+          if (a.getAttribute("data-test-id") === "desktop-get-app-button") continue;
+          const href = a.getAttribute("href") || "";
+          let parsed;
+          try {
+            parsed = new URL(href, baseOrigin);
+          } catch {
+            continue;
+          }
+          if (parsed.origin !== "https://gemini.google.com") continue;
+          const m = parsed.pathname.match(/^\/((?:u\/\d+\/)?app\/([a-zA-Z0-9_-]+))\/?$/);
+          if (!m) continue;
+          const [, routePath, id] = m;
+          if (id.toLowerCase() === "download" || seen.has(routePath)) continue;
+          seen.add(routePath);
+          const titleEl = a.querySelector?.('[data-test-id="conversation-title"], [data-testid="conversation-title"]');
+          const rawTitle = titleEl?.textContent || a.innerText || a.textContent || "";
+          const title = rawTitle.trim().replace(/\s+/g, " ");
+          if (kwArg && !title.toLowerCase().includes(kwArg)) continue;
+          items.push({
+            id,
+            title: title || "(untitled)",
+            conversation_url: `https://gemini.google.com/${routePath}`,
+          });
+          if (items.length >= maxArg) break;
         }
-        if (parsed.origin !== "https://gemini.google.com") continue;
-        const m = parsed.pathname.match(/^\/((?:u\/\d+\/)?app\/([a-zA-Z0-9_-]+))\/?$/);
-        if (!m) continue;
-        const [, routePath, id] = m;
-        if (id.toLowerCase() === "download" || seen.has(routePath)) continue;
-        seen.add(routePath);
-        const titleEl = a.querySelector?.('[data-test-id="conversation-title"], [data-testid="conversation-title"]');
-        const rawTitle = titleEl?.textContent || a.innerText || a.textContent || "";
-        const title = rawTitle.trim().replace(/\s+/g, " ");
-        if (kwArg && !title.toLowerCase().includes(kwArg)) continue;
-        items.push({
-          id,
-          title: title || "(untitled)",
-          conversation_url: `https://gemini.google.com/${routePath}`,
-        });
-        if (items.length >= maxArg) break;
-      }
-      return items;
-    },
-    { kwArg: kw, maxArg: maxItems }
-  );
+        return items;
+      },
+      { kwArg: kw, maxArg: maxItems }
+    );
+  } finally {
+    if (openedDrawer) await dismissDrawerBackdrop(page);
+  }
 }
 
 const primaryEditorGroup = [
@@ -1831,6 +1940,7 @@ const fallbackEditorSelector = 'div[role="textbox"][contenteditable="true"]:not(
 
 const primarySendGroup = [
   'button.send-button:not([disabled]):not([aria-disabled="true"]):visible',
+  'gem-icon-button.send-button button:not([disabled]):not([aria-disabled="true"]):visible',
   'button[data-test-id="send-button"]:not([disabled]):not([aria-disabled="true"]):visible',
   'button[data-testid="send-button"]:not([disabled]):not([aria-disabled="true"]):visible',
 ].join(", ");
@@ -1923,8 +2033,19 @@ async function inspectDraft(editor, options = {}) {
       return document.execCommand("delete");
     }
     const sendReady = () => !opts.sendSelector || Array.from(document.querySelectorAll(opts.sendSelector))
-      .some(b => !b.disabled && b.getAttribute("aria-disabled") !== "true" &&
-        b.getClientRects().length > 0 && getComputedStyle(b).visibility !== "hidden");
+      .some(b => {
+        if (b.disabled || b.getAttribute("aria-disabled") === "true" || !b.getClientRects().length) return false;
+        const style = getComputedStyle(b);
+        if (style.visibility === "hidden" || style.display === "none" ||
+            style.pointerEvents === "none" || parseFloat(style.opacity || "1") <= 0) return false;
+        const host = b.closest?.("gem-icon-button, .send-button-container");
+        if (host) {
+          const hs = getComputedStyle(host);
+          if (hs.visibility === "hidden" || hs.display === "none" ||
+              hs.pointerEvents === "none" || parseFloat(hs.opacity || "1") <= 0) return false;
+        }
+        return true;
+      });
     if (opts.requireSend && !sendReady()) return null;
     if (!opts.settleMs || opts.expected === undefined) return readDraft();
     const deadline = performance.now() + opts.settleMs;
@@ -2075,7 +2196,11 @@ export async function executePromptOnPage({
 
   try {
     check();
+    await dismissDrawerBackdrop(page);
+    check();
     await ensureEmpty(await locateVisibleEditor(page));
+    check();
+    await waitForComposerControls(page, 18000, isCancelled);
     check();
     onStage("ui_mode");
     const uiModeInfo = await selectGeminiUiMode(page, uiMode, isCancelled);
@@ -2333,11 +2458,22 @@ export async function executePromptOnPage({
       };
       const slow = !text && elapsed >= Math.max(1, Number(stallSeconds) || 75) * 1000;
       if (slow) sawSlowResponse = true;
+      const stream = telemetry ? telemetry.snapshot(now) : null;
+      const streamInfo = stream && stream.requests_seen > 0 ? { stream_diagnostics: stream } : {};
       // A click is not a receipt. Require repeated exact matches on the
       // original idle page. Any sign of activity disables early failure.
       checkRetainedDraft &&= !reconnectCount && route === initialPath && !generating &&
         !snap.thinkingActive && snap.count === before.count && snap.userCount === before.userCount;
       if (checkRetainedDraft && elapsed >= 2000) {
+        if (await detectConsentDialog(page)) {
+          abandonedDrafts.add(page);
+          return {
+            ok: false, error: "CONSENT_REQUIRED", wait_reason: "consent_required", ...streamInfo,
+            conversation_url: verifiedUrl, ...settings, timing, is_generating: false,
+            active_model: modelInfo.applied_model, fallback_used: fallbackUsed,
+            message: "Gemini Web is showing a one-time terms or feature consent dialog in the dedicated browser window. Review and accept or dismiss it directly in that window before retrying.",
+          };
+        }
         const draft = await inspectDraft(editor, {
           expected: normalized, requireSend: true, sendSelector: rawSendSelector,
         }).catch(() => null);
@@ -2350,8 +2486,6 @@ export async function executePromptOnPage({
         if (checkRetainedDraft) retainedSince ??= now;
       }
       const retained = checkRetainedDraft && retainedSince !== null;
-      const stream = telemetry ? telemetry.snapshot(now) : null;
-      const streamInfo = stream && stream.requests_seen > 0 ? { stream_diagnostics: stream } : {};
       const reason = text ? null
         : stream?.state === "rate_limited" ? "rate_limited"
         : (stream?.state === "http_error" || stream?.state === "network_failed") && stream.active_streams === 0 ? "stream_error"

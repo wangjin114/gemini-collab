@@ -24,6 +24,21 @@ export function isChat(value) {
   return Boolean(p && /\/app\/(?!download$)[\w-]+$/i.test(p));
 }
 
+export function geminiUsagePath(value) {
+  try {
+    const u = new URL(value);
+    if (u.protocol !== "https:" || u.origin !== "https://gemini.google.com" || u.username || u.password ||
+        !/^\/(?:u\/\d+\/)?usage\/?$/.test(u.pathname)) return null;
+    return u.pathname.replace(/\/$/, "");
+  } catch { return null; }
+}
+
+export function requireGeminiUsage(value) {
+  const current = geminiUsagePath(value);
+  if (!current) throw new Error("UNTRUSTED_GEMINI_URL");
+  return current;
+}
+
 export function profileMatches(actual, expected) {
   if (!actual || !expected || !path.isAbsolute(actual)) return false;
   try {

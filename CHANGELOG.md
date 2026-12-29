@@ -2,6 +2,12 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [4.2.0] - 2026-12-29
+
+- Add `gemini_web_quota` (18th annotated MCP tool) and `server/quota.mjs` to fetch official real-time Gemini Web usage limits (5-hour rolling block & weekly ceiling percentages, reset times, and plan tier) from `gemini.google.com/usage` across one or all running accounts concurrently without launching closed browsers. Includes a 60-second in-memory cache with `refresh: true`, headroom scoring & account recommendation, Unicode bar chart (`visual_summary`), and optional zero-dependency HTML dashboard export (`output_html`) with strict path/symlink/sensitive-directory guards (`validateSafeHtmlPath`) and atomic writes.
+- Isolate `/usage` navigation via dedicated `geminiUsagePath` / `requireGeminiUsage` checks in `server/browser-safety.mjs` without widening chat `conversation_url` validation, and always close temporary quota tabs while respecting cross-process `TabLocks` slot limits.
+- Upgrade Gemini Lumi UI compatibility and multi-account reliability: support `button[aria-label*="mode picker" i]:visible` with concatenated label normalization (`GeminiHelium`, `NeonHigh`), segmented `button.gem-segmented-button-action` (`aria-pressed`) Chat/Task mode switching, click-expandable `Thinking level` accordions (`Neon High` & `aria-checked` confirmation for `Low`), `waitForComposerControls` for delayed Lumi top-bar hydration, `gem-icon-button.send-button button` with enter-animation opacity/pointer-events send readiness, `--window-size=1280,900` default launches with `dismissDrawerBackdrop`, `CONSENT_REQUIRED` detection for one-time in-page Google Terms/Task dialogs without auto-accepting, and `readOnly: true` tab acquisition for read-only inspection (`gemini_web_read_chat` / `gemini_web_save_assets`).
+
 ## [4.1.0] - 2026-12-29
 
 - Add `gemini_web_accounts` and an optional top-level `account` on the other 16 tools. Check readiness across profiles without launching browsers or submitting prompts.

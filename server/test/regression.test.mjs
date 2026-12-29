@@ -678,3 +678,33 @@ test("validateSafeFilePath blocks global .git access, redactSecrets covers moder
     }
   }
 });
+
+test("inspectPageState recognizes Lumi mode picker, segmented Chat/Task buttons, and gem-icon send button", async t => {
+  const rect = () => ({ width: 100, height: 36 });
+  const editor = { getBoundingClientRect: rect };
+  const picker = { getBoundingClientRect: rect, innerText: "NeonHigh" };
+  const chatBtn = { getBoundingClientRect: rect, innerText: "Chat", getAttribute: k => k === "aria-pressed" ? "false" : null };
+  const taskBtn = { getBoundingClientRect: rect, innerText: "Task", getAttribute: k => k === "aria-pressed" ? "true" : null };
+  const sendBtn = { getBoundingClientRect: rect };
+  const match = sel => {
+    if (sel.includes("ql-editor")) return [editor];
+    if (sel.includes('mode picker')) return [picker];
+    if (sel.includes("gem-segmented-button-action")) return [chatBtn, taskBtn];
+    if (sel.includes("gem-icon-button.send-button")) return [sendBtn];
+    return [];
+  };
+  globalThis.document = { querySelectorAll: match, querySelector: sel => match(sel)[0] ?? null };
+  globalThis.window = { getComputedStyle: () => ({ visibility: "visible", display: "block" }) };
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  const state = await edge.inspectPageState({
+    url: () => home,
+    title: async () => "Google Gemini",
+    evaluate: (fn, arg) => fn(arg),
+  });
+  assert.equal(state.ready, true);
+  assert.equal(state.active_model, "Neon High");
+  assert.equal(state.active_ui_mode, "task");
+  assert.equal(state._canary.model_picker_visible, true);
+  assert.equal(state._canary.task_mode_tab_present, true);
+  assert.equal(state._canary.send_button_visible, true);
+});
