@@ -3,7 +3,7 @@ import { isChat, requireGemini } from "./browser-safety.mjs";
 import { redactSecrets } from "./context-packer.mjs";
 import { fingerprint } from "./collaboration.mjs";
 import {
-  acquireGeminiTab, domSelectors, executePromptOnPage, inspectPageState,
+  acquireGeminiTab, composerExcludeNot, domSelectors, executePromptOnPage, inspectPageState,
   readResearchReport, waitForEditorReady,
 } from "./edge-browser.mjs";
 
@@ -50,13 +50,17 @@ export function validResearchRequest(args) {
   return action === "report" && keys.length === 2;
 }
 
-const chip = 'button[aria-label*="取消选择 Deep Research"], button[aria-label*="Deselect Deep Research" i], button[aria-label*="取消选择深度研究"]';
+const chip = [
+  `button[aria-label^="取消选择 Deep Research"]${composerExcludeNot}`,
+  `button[aria-label^="Deselect Deep Research" i]${composerExcludeNot}`,
+  `button[aria-label^="取消选择深度研究"]${composerExcludeNot}`,
+].join(", ");
 const researchMode = {
   async activate(page, check) {
-    const selected = page.locator(chip);
+    const selected = page.locator(chip).first();
     if (await selected.isVisible()) return;
     check();
-    await page.locator('button[aria-label*="打开输入菜单"], button[aria-label*="上传和工具"], button[aria-label*="Upload" i], button[aria-label*="Open input menu" i]')
+    await page.locator(domSelectors.inputMenu).first()
       .click({ timeout: 4000 });
     const more = page.locator('[role="menuitem"]:visible').filter({ hasText: /更多工具|More tools/i });
     check();
@@ -91,17 +95,27 @@ async function observe(page, url, action, expected) {
       return fail("CONVERSATION_MISMATCH");
     }
     const id = name => `[data-testid="${name}"], [data-test-id="${name}"]`;
-    const visible = node => node?.getClientRects().length && getComputedStyle(node).visibility === "visible";
+    const visible = node => {
+      if (!node || node.closest?.("[hidden], [inert]") || node.getAttribute?.("aria-hidden") === "true") return false;
+      if (!node.getClientRects?.().length) return false;
+      const st = getComputedStyle(node);
+      if (st.visibility === "hidden" || st.visibility === "collapse" || st.display === "none") return false;
+      const opacity = parseFloat(st.opacity || "1");
+      return Number.isNaN(opacity) || opacity > 0;
+    };
+    const isComposerControl = node => Boolean(node) &&
+      !node.matches?.(selectors.excludedControls) &&
+      !node.closest?.(selectors.nonComposer);
     const replies = [...document.querySelectorAll(selectors.responses)];
     const users = [...document.querySelectorAll(selectors.users)];
     const last = replies.at(-1);
     const plan = last?.querySelector(id("deep-research-confirmation"));
-    const generating = [...document.querySelectorAll(selectors.stop)].some(visible);
-    const thinking = Boolean(last?.querySelector(selectors.thinking));
+    const generating = [...document.querySelectorAll(selectors.stop)].some(el => visible(el) && isComposerControl(el));
+    const thinking = Boolean(last && [...last.querySelectorAll(selectors.thinking)].some(visible));
     const hasDraft = () =>
       [...document.querySelectorAll(selectors.editors.join(","))].some(el =>
-        visible(el) && (el.textContent.trim() || el.querySelector("img, [contenteditable=false]"))) ||
-      [...document.querySelectorAll(selectors.attachments)].some(visible);
+        visible(el) && isComposerControl(el) && (el.textContent.trim() || el.querySelector("img, [contenteditable=false]"))) ||
+      [...document.querySelectorAll(selectors.attachments)].some(el => visible(el) && isComposerControl(el));
     if (action === "check_draft") return hasDraft() ? fail("DRAFT_PRESENT") : { ok: true };
     const marker = Symbol.for("gemini-collab.research-submitted");
     if (plan && !window[marker]) {

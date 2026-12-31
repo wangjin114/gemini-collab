@@ -495,3 +495,201 @@ test("Lumi UI real Edge fixture: dismisses drawer backdrop, selects Neon High in
   assert.deepEqual(quotaRes.quota.weekly, { used_pct: 6, remaining_pct: 94, reset_text: "1月2日17:45" });
   assert.equal(context.pages().length, tabsBefore);
 });
+
+test("status detection resists sidebar aria-label poisoning, hidden spinners/captchas, turn-content login links, and unrelated tabs in real Edge", { skip: process.env.TEST_EDGE !== "1" }, async t => {
+  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  t.after(() => browser.close());
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collab-status-poison-"));
+  const origEnv = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME, GEMINI_MAX_TABS: process.env.GEMINI_MAX_TABS };
+  process.env.USERPROFILE = process.env.HOME = dir;
+  process.env.GEMINI_MAX_TABS = "2";
+  t.after(() => {
+    for (const [k, v] of Object.entries(origEnv)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const edge = await import("../server/edge-browser.mjs?status-poison");
+  const { readGeminiQuotaFromBrowser, clearQuotaCache } = await import("../server/quota.mjs?status-poison");
+  const context = await browser.newContext({ serviceWorkers: "block" });
+
+  // Mirror real Lumi UI layout: <main> contains <nav> (recent chats) BEFORE composer <form>.
+  const poisonedHtml = `<!doctype html><meta charset="utf-8"><style>
+    .ql-editor{white-space:pre-wrap;min-height:24px}
+    .grecaptcha-badge{position:fixed;right:0;bottom:0;width:70px;height:60px}
+  </style>
+  <main>
+    <nav aria-label="近期对话">
+      <div data-test-id="conversation">
+        <a href="/app/old1">Conversation not found debug log</a>
+        <button id="poison-menu" data-test-id="actions-menu-button"
+          aria-label="“stop 停止 停止回答 model 模型 mode picker 已选模型 Send 发送 提交 Upload 打开输入菜单 Remove file 移除文件 Deselect Deep Research”的更多选项">more_vert</button>
+      </div>
+      <a data-test-id="sidenav-error-action-link" href="#retry">重试</a>
+    </nav>
+    <div role="menu">
+      <a href="https://accounts.google.com/AccountChooser">Switch account</a>
+      <button>Sign in</button>
+    </div>
+    <button role="tab" aria-selected="true">History</button>
+    <iframe src="https://www.google.com/recaptcha/api2/anchor" style="display:none"></iframe>
+    <div class="grecaptcha-badge"><iframe src="https://www.google.com/recaptcha/api2/anchor" width="70" height="60"></iframe></div>
+    <mat-progress-spinner aria-busy="true" style="display:block;width:24px;height:24px">loading</mat-progress-spinner>
+    <article id="turns">
+      <user-query><p>Explain https://accounts.google.com/ServiceLogin</p></user-query>
+      <model-response>
+        <h2 id="captcha-handling">CAPTCHA Handling</h2>
+        <p>Visit <a href="https://accounts.google.com/ServiceLogin">Sign in</a> to test OAuth.</p>
+        <button>Sign in</button>
+        <button aria-label="Stop listening">Stop</button>
+        <mat-progress-spinner style="display:none">hidden spinner</mat-progress-spinner>
+      </model-response>
+    </article>
+    <form>
+      <div data-test-id="prompt-input" class="ql-editor" contenteditable="true" role="textbox"></div>
+      <button type="button" data-test-id="bard-mode-menu-button" aria-label="已选模型：Neon">Neon <mat-icon>keyboard_arrow_down</mat-icon></button>
+    </form>
+  </main>
+  <script>
+    window.poisonClicks = 0;
+    window.sends = 0;
+    document.getElementById("poison-menu").onclick = () => { window.poisonClicks++; };
+  </script>`;
+
+  await context.route("**/*", route => {
+    const reqUrl = route.request().url();
+    if (reqUrl.includes("recaptcha")) {
+      return route.fulfill({ contentType: "text/html", body: "<!doctype html><div>mock recaptcha</div>" });
+    }
+    if (reqUrl.includes("/usage")) {
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><meta charset="utf-8">
+          <div role="menu"><a href="https://accounts.google.com/ServiceLogin">Add account</a><button>Sign in</button></div>
+          <iframe src="https://www.google.com/recaptcha/api2/anchor" style="display:none"></iframe>
+          <div class="grecaptcha-badge"><iframe src="https://www.google.com/recaptcha/api2/anchor" width="70" height="60"></iframe></div>
+          <main id="usage-root"><h1>用量限额</h1><span>PRO</span></main>
+          <script>
+            setTimeout(() => {
+              document.getElementById("usage-root").insertAdjacentHTML("beforeend",
+                '<p data-testid="usage-updated">刚刚更新</p>' +
+                '<ul><li data-testid="current-usage">当前用量 已使用 9% 重置时间：22:00</li>' +
+                '<li data-testid="weekly-usage">每周限额 已使用 4% 重置时间：1月5日</li></ul>');
+            }, 300);
+          </script>`,
+      });
+    }
+    if (reqUrl.includes("/app/cold-hydrate")) {
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><meta charset="utf-8">
+          <main>
+            <nav aria-label="近期对话">
+              <div data-test-id="conversation">
+                <a href="/app/old1">Conversation not found test</a>
+                <button data-test-id="actions-menu-button" aria-label="“stop 停止 model”的更多选项">more_vert</button>
+              </div>
+            </nav>
+            <mat-progress-spinner aria-busy="true" style="display:block;width:20px;height:20px">loading</mat-progress-spinner>
+            <form><div data-test-id="prompt-input" contenteditable="true" role="textbox"></div></form>
+          </main>
+          <script>
+            setTimeout(() => {
+              document.querySelector("mat-progress-spinner").remove();
+              document.querySelector("main").insertAdjacentHTML("beforeend",
+                '<user-query>hi</user-query><model-response><p>hydrated reply</p></model-response>');
+            }, 700);
+          </script>`,
+      });
+    }
+    return route.fulfill({ contentType: "text/html", body: poisonedHtml });
+  });
+
+  const page = await context.newPage();
+  await page.goto(home + "/chat1");
+
+  // 1) inspectPageState ignores all poison vectors and reports true ready status + real active model
+  const st = await edge.inspectPageState(page);
+  assert.equal(st.state, "ready");
+  assert.equal(st.ready, true);
+  assert.equal(st.logged_in, true);
+  assert.equal(st.active_model, "Neon");
+  assert.equal(st.is_generating, false);
+  assert.equal(st.active_ui_mode, null);
+  assert.equal(st._canary.model_picker_visible, true);
+  assert.equal(st._canary.send_button_visible, false);
+  assert.equal(st._canary.input_menu_visible, false);
+
+  // 2) extractTurns ignores sidebar actions-menu-button, TTS stop inside response, and hidden spinner
+  const turns = await edge.extractTurns(page, { maxTurns: 1 });
+  assert.equal(turns.isGenerating, false);
+  assert.equal(turns.thinkingActive, false);
+
+  // 3) Real input menu button is detected only when mounted in composer
+  await page.evaluate(() => {
+    document.querySelector("form").insertAdjacentHTML("beforeend",
+      '<button aria-label="打开输入菜单，选择上传类型">plus</button>');
+  });
+  assert.equal((await edge.inspectPageState(page))._canary.input_menu_visible, true);
+
+  // 4) Real composer stop button or visible active thinking inside last response sets is_generating=true
+  await page.evaluate(() => {
+    document.querySelector("form").insertAdjacentHTML("beforeend",
+      '<button id="real-stop" data-test-id="stop-button" aria-label="停止回答">stop</button>');
+  });
+  assert.equal((await edge.inspectPageState(page)).is_generating, true);
+  assert.equal((await edge.extractTurns(page)).isGenerating, true);
+  await page.locator("#real-stop").evaluate(el => el.remove());
+  assert.equal((await edge.inspectPageState(page)).is_generating, false);
+
+  await page.evaluate(() => {
+    document.querySelector("model-response").insertAdjacentHTML("beforeend",
+      '<div id="real-think" data-testid="chat-turn-thinking">正在思考…</div>');
+  });
+  assert.equal((await edge.inspectPageState(page)).is_generating, true);
+  assert.equal((await edge.extractTurns(page)).isGenerating, true);
+  await page.locator("#real-think").evaluate(el => el.remove());
+  assert.equal((await edge.inspectPageState(page)).is_generating, false);
+
+  // 5) executePromptOnPage succeeds without triggering GENERATION_IN_PROGRESS, DRAFT_PRESENT, or clicking poison-menu
+  await page.evaluate(() => {
+    document.getElementById("turns").innerHTML = "";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.setAttribute("aria-label", "发送消息");
+    btn.textContent = "Send";
+    btn.onclick = () => {
+      window.sends++;
+      const ed = document.querySelector('[data-test-id="prompt-input"]');
+      const u = document.createElement("user-query");
+      u.innerText = ed.innerText;
+      const r = document.createElement("model-response");
+      r.innerText = "clean-answer";
+      document.getElementById("turns").append(u, r);
+      ed.innerHTML = "";
+    };
+    document.querySelector("form").append(btn);
+  });
+  const sent = await edge.executePromptOnPage({
+    page, prompt: "hello clean", uiMode: "task", model: "neon", thinkingLevel: "high",
+    timeoutSeconds: 10, sleepFn: ms => page.waitForTimeout(Math.min(100, ms)),
+  });
+  assert.equal(sent.ok, true, JSON.stringify(sent));
+  assert.equal(sent.active_model, "Neon");
+  assert.equal(sent.response, "clean-answer");
+  assert.equal(await page.evaluate(() => window.poisonClicks), 0);
+  assert.equal(await page.evaluate(() => window.sends), 1);
+
+  // 6) waitForChatHydrated ignores document-level page spinner, sidebar stop label, and sidebar "conversation not found"
+  await page.goto(home + "/cold-hydrate");
+  const hydrated = await edge.waitForChatHydrated(page, home + "/cold-hydrate", { timeoutMs: 4000 });
+  assert.equal(hydrated.status, "ready");
+  assert.equal(hydrated.snap.responseCount, 1);
+
+  // 7) Quota /usage page ignores hidden reCAPTCHA iframe, grecaptcha badge, and account-switcher menu links
+  clearQuotaCache();
+  const quotaRes = await readGeminiQuotaFromBrowser(browser, { refresh: true });
+  assert.equal(quotaRes.ok, true, JSON.stringify(quotaRes));
+  assert.equal(quotaRes.quota.current.used_pct, 9);
+  assert.equal(quotaRes.quota.weekly.used_pct, 4);
+});

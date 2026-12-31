@@ -199,15 +199,37 @@ export async function readGeminiQuotaFromBrowser(
     const initialNavErr = classifyNav(page.url() || "");
     if (initialNavErr) return { ...initialNavErr, cached: false };
 
-    // Wait for official usage blocks or a sign-in/captcha prompt.
+    // Wait for official usage blocks or a visible sign-in/captcha prompt.
     await page
       .waitForFunction(
-        () =>
-          Boolean(
-            document.querySelector(
-              '[data-testid="current-usage"], [data-test-id="current-usage"], [data-testid="weekly-usage"], [data-test-id="weekly-usage"], a[href*="accounts.google.com/ServiceLogin"], iframe[src*="recaptcha"], iframe[src*="turnstile"]'
-            )
-          ) || /\d{1,3}\s*%/.test(document.body?.innerText || ""),
+        () => {
+          const isVisible = (el) => {
+            if (!el || el.closest?.("[hidden], [inert]") || el.getAttribute?.("aria-hidden") === "true") return false;
+            const r = el.getBoundingClientRect?.();
+            if (!r || r.width === 0 || r.height === 0) return false;
+            const s = window.getComputedStyle?.(el);
+            if (!s) return true;
+            if (s.visibility === "hidden" || s.visibility === "collapse" || s.display === "none") return false;
+            const opacity = parseFloat(s.opacity || "1");
+            return Number.isNaN(opacity) || opacity > 0;
+          };
+          if (document.querySelector('[data-testid="current-usage"], [data-test-id="current-usage"], [data-testid="weekly-usage"], [data-test-id="weekly-usage"]')) {
+            return true;
+          }
+          if (Array.from(document.querySelectorAll('a[href*="accounts.google.com/ServiceLogin"]')).some((el) => isVisible(el) && !el.closest?.('[role="menu"]'))) {
+            return true;
+          }
+          if (Array.from(document.querySelectorAll('iframe[src*="recaptcha"], iframe[src*="turnstile"]')).some((el) => isVisible(el) && !el.closest?.(".grecaptcha-badge"))) {
+            return true;
+          }
+          const mainEl = document.querySelector("main, [role='main']");
+          if (mainEl && typeof mainEl.cloneNode === "function") {
+            const clone = mainEl.cloneNode(true);
+            clone.querySelectorAll?.('nav, [role="navigation"]').forEach((n) => n.remove());
+            return /\d{1,3}\s*%/.test(clone.textContent || "");
+          }
+          return /\d{1,3}\s*%/.test(document.body?.innerText || "");
+        },
         { timeout: timeoutMs }
       )
       .catch(() => {});
@@ -217,22 +239,50 @@ export async function readGeminiQuotaFromBrowser(
 
     const raw = await page.evaluate(() => {
       const isVisible = (el) => {
-        if (!el) return false;
-        const r = el.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) return false;
-        const s = window.getComputedStyle(el);
-        return s.visibility !== "hidden" && s.display !== "none";
+        if (!el || el.closest?.("[hidden], [inert]") || el.getAttribute?.("aria-hidden") === "true") return false;
+        const r = el.getBoundingClientRect?.();
+        if (!r || r.width === 0 || r.height === 0) return false;
+        const s = window.getComputedStyle?.(el);
+        if (!s) return true;
+        if (s.visibility === "hidden" || s.visibility === "collapse" || s.display === "none") return false;
+        const opacity = parseFloat(s.opacity || "1");
+        return Number.isNaN(opacity) || opacity > 0;
       };
-      const captchaFound = Boolean(
-        document.querySelector('iframe[src*="recaptcha"], iframe[src*="turnstile"], [id*="captcha" i]')
-      );
-      const signInLinks = Array.from(
-        document.querySelectorAll(
-          'a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/AccountChooser"], a[data-test-id="sidenav-error-action-link"]'
-        )
-      ).filter(isVisible);
-      const signInButtons = Array.from(document.querySelectorAll("button")).filter((el) => {
+      const hasVisibleCaptcha = () => {
+        for (const el of document.querySelectorAll('iframe[src*="recaptcha"], iframe[src*="turnstile"]')) {
+          if (!isVisible(el) || el.closest?.(".grecaptcha-badge") || el.closest?.('nav, [role="navigation"]')) continue;
+          return true;
+        }
+        for (const el of document.querySelectorAll('[id*="captcha" i]')) {
+          const tag = (el.tagName || "").toLowerCase();
+          if (tag && /^(?:script|style|meta|link|template|noscript|h[1-6]|code|pre|a|p|li)$/.test(tag)) continue;
+          if (!isVisible(el) || el.closest?.(".grecaptcha-badge") || el.closest?.('nav, [role="navigation"]')) continue;
+          return true;
+        }
+        return false;
+      };
+      const captchaFound = hasVisibleCaptcha();
+      const signInTextRx = /^(?:Sign in|登录|登入|Log in)$/i;
+      const serviceLoginLinks = Array.from(
+        document.querySelectorAll('a[href*="accounts.google.com/ServiceLogin"]')
+      ).filter((el) => isVisible(el) && !el.closest?.('[role="menu"]'));
+      const chooserLinks = Array.from(
+        document.querySelectorAll('a[href*="accounts.google.com/AccountChooser"]')
+      ).filter((el) => {
+        if (!isVisible(el) || el.closest?.('[role="menu"]')) return false;
+        const text = (el.innerText || el.textContent || "").trim();
+        return !text || signInTextRx.test(text);
+      });
+      const sidenavErrorLinks = Array.from(
+        document.querySelectorAll('a[data-test-id="sidenav-error-action-link"], a[data-testid="sidenav-error-action-link"]')
+      ).filter((el) => {
         if (!isVisible(el)) return false;
+        const href = el.getAttribute?.("href") || "";
+        const text = (el.innerText || el.textContent || "").trim();
+        return /accounts\.google\.com/i.test(href) || signInTextRx.test(text);
+      });
+      const signInButtons = Array.from(document.querySelectorAll("button")).filter((el) => {
+        if (!isVisible(el) || el.closest?.('[role="menu"]')) return false;
         const t = (el.innerText || "").trim();
         return t === "登录" || t === "Sign in" || t === "登入";
       });
@@ -261,7 +311,11 @@ export async function readGeminiQuotaFromBrowser(
         url: location.href,
         title: document.title,
         captcha_found: captchaFound,
-        is_logged_out: signInLinks.length > 0 || signInButtons.length > 0,
+        is_logged_out:
+          serviceLoginLinks.length > 0 ||
+          chooserLinks.length > 0 ||
+          sidenavErrorLinks.length > 0 ||
+          signInButtons.length > 0,
         updated_text: updatedText,
         current_text: currentEl?.innerText || "",
         current_bar_style: findPctBar(currentEl),

@@ -747,3 +747,56 @@ test("inspectPageState recognizes Lumi mode picker, segmented Chat/Task buttons,
   assert.equal(state._canary.task_mode_tab_present, true);
   assert.equal(state._canary.send_button_visible, true);
 });
+
+test("cleanModelLabel strips Material icon ligatures and selectStatusPage/waitForStatusPage survive transient navigation errors", async () => {
+  assert.equal(edge.cleanModelLabel("more_vert"), "");
+  assert.equal(edge.cleanModelLabel("more_horiz"), "");
+  assert.equal(edge.cleanModelLabel("gemini_chat_temp"), "");
+  assert.equal(edge.cleanModelLabel("Neon keyboard_arrow_down"), "Neon");
+  assert.equal(edge.cleanModelLabel("自动 arrow_drop_down"), "自动");
+  assert.equal(edge.cleanModelLabel("NeonHigh"), "Neon High");
+  assert.equal(edge.cleanModelLabel("Gemini 2.5 Pro"), "Gemini 2.5 Pro");
+
+  const navigating = {
+    url: () => home,
+    title: async () => "",
+    isClosed: () => false,
+    evaluate: async () => {
+      throw new Error("Execution context was destroyed, most likely because of a navigation");
+    },
+  };
+  const ready = {
+    url: () => home + "/ok1",
+    title: async () => "Google Gemini",
+    isClosed: () => false,
+    evaluate: async () => ({ hasEditor: true, activeModel: "Neon", isGenerating: false }),
+  };
+
+  // Multi-tab status skips a navigating tab and selects a ready sibling cleanly.
+  const picked = await edge.selectStatusPage([navigating, ready]);
+  assert.equal(picked?.page, ready);
+  assert.equal(picked?.state.ready, true);
+
+  // Single navigating tab degrades to loading_or_unrecognized and waitForStatusPage retries until ready.
+  let polls = 0;
+  const waits = [];
+  const recovered = await edge.waitForStatusPage(
+    () => (++polls === 1 ? [navigating] : [ready]),
+    async (ms) => waits.push(ms)
+  );
+  assert.equal(recovered?.page, ready);
+  assert.equal(recovered?.state.ready, true);
+  assert.equal(waits.length, 1);
+
+  // Login prompts are never retried by waitForStatusPage.
+  const login = {
+    url: () => home,
+    title: async () => "",
+    isClosed: () => false,
+    evaluate: async () => ({ isLoggedOut: true }),
+  };
+  waits.length = 0;
+  const loginPicked = await edge.waitForStatusPage(() => [login], async (ms) => waits.push(ms));
+  assert.equal(loginPicked?.state.state, "login_required");
+  assert.equal(waits.length, 0);
+});

@@ -475,21 +475,34 @@ async function idleGuard(page, mode, token) {
     const key = Symbol.for("gemini-collab.idle");
     if (mode === "check") {
       if (window[key]?.token !== token || (!headless && (!document.hidden || document.hasFocus()))) return false;
-      const visible = sel => [...document.querySelectorAll(sel)].filter(el =>
-        el.getClientRects().length && getComputedStyle(el).visibility !== "hidden");
-      const editors = visible(selectors.editors.join(","));
+      const isVisible = el => {
+        if (!el || el.closest?.("[hidden], [inert]") || el.getAttribute?.("aria-hidden") === "true") return false;
+        if (!el.getClientRects?.().length) return false;
+        const st = getComputedStyle(el);
+        if (st.visibility === "hidden" || st.visibility === "collapse" || st.display === "none") return false;
+        const opacity = parseFloat(st.opacity || "1");
+        return Number.isNaN(opacity) || opacity > 0;
+      };
+      const isComposerControl = el => Boolean(el) &&
+        !el.matches?.(selectors.excludedControls) &&
+        !el.closest?.(selectors.nonComposer);
+      const visible = (sel, composerOnly = false) => [...document.querySelectorAll(sel)]
+        .filter(el => isVisible(el) && (!composerOnly || isComposerControl(el)));
+      const editors = visible(selectors.editors.join(","), true);
       const last = document.querySelectorAll(selectors.responses);
+      const lastTurn = last[last.length - 1];
       // A research job can run without a stop button, including when the side
       // panel is collapsed or right after confirmation before the card renders.
       if (window[Symbol.for("gemini-collab.research-submitted")] ||
           document.querySelector('[data-testid="deep-research-in-progress-banner"], [data-test-id="deep-research-in-progress-banner"], [data-testid="deep-research-thinking-skeleton"], [data-test-id="deep-research-thinking-skeleton"]') ||
-          last[last.length - 1]?.querySelector('[data-testid="deep-research-confirmation"], [data-test-id="deep-research-confirmation"], [data-testid="canvas-artifact-card"][aria-busy="true"], [data-test-id="canvas-artifact-card"][aria-busy="true"]')) {
+          lastTurn?.querySelector('[data-testid="deep-research-confirmation"], [data-test-id="deep-research-confirmation"], [data-testid="canvas-artifact-card"][aria-busy="true"], [data-test-id="canvas-artifact-card"][aria-busy="true"]')) {
         return false;
       }
+      const thinkingActive = Boolean(lastTurn && [...lastTurn.querySelectorAll(selectors.thinking)].some(isVisible));
       return editors.length === 1 && !editors[0].textContent &&
         !editors[0].querySelector("img, [contenteditable=false]") &&
-        !visible(selectors.attachments).length && !visible(selectors.stop).length &&
-        !last[last.length - 1]?.querySelector(selectors.thinking);
+        !visible(selectors.attachments, true).length && !visible(selectors.stop, true).length &&
+        !thinkingActive;
     }
     window[key]?.controller.abort();
     delete window[key];
@@ -626,23 +639,143 @@ function outermost(selector) {
   return group + ":not(" + group + " " + group + ")";
 }
 
+const navOrSidebarSelector = [
+  "nav",
+  '[role="navigation"]',
+  "bard-sidenav",
+  "mat-sidenav",
+  '[data-test-id="side-nav"]',
+  '[data-testid="side-nav"]',
+  '[data-test-id="conversation"]',
+  '[data-testid="conversation"]',
+  '[data-test-id="conversations-list"]',
+  '[data-testid="conversations-list"]',
+].join(", ");
+
+const turnContentSelector = [
+  "model-response",
+  '[data-test-id="model-response"]',
+  '[data-testid="model-response"]',
+  "user-query",
+  '[data-test-id="user-query"]',
+  '[data-testid="user-query"]',
+  "message-content",
+  '[data-testid="canvas-side-panel"]',
+  '[data-test-id="canvas-side-panel"]',
+  '[data-testid="immersive-panel"]',
+  '[data-test-id="immersive-panel"]',
+  '[data-testid="side-panel-deep-research-content"]',
+  '[data-test-id="side-panel-deep-research-content"]',
+].join(", ");
+
+const excludedControlButtonSelector = [
+  '[data-test-id="actions-menu-button"]',
+  '[data-testid="actions-menu-button"]',
+  '[data-test-id="side-nav-menu-button"]',
+  '[data-testid="side-nav-menu-button"]',
+  '[data-test-id="temp-chat-button"]',
+  '[data-testid="temp-chat-button"]',
+].join(", ");
+
+const nonComposerSelector = `${navOrSidebarSelector}, ${turnContentSelector}`;
+
+// Sidebar conversation menus embed full titles/prompts inside aria-label and
+// sit before the composer in DOM order. Exclude nav, turns and menu buttons.
+export const composerExcludeNot =
+  ':not([data-test-id="actions-menu-button"]):not([data-testid="actions-menu-button"])' +
+  ':not([data-test-id="side-nav-menu-button"]):not([data-testid="side-nav-menu-button"])' +
+  ':not([data-test-id="temp-chat-button"]):not([data-testid="temp-chat-button"])' +
+  ':not(nav *):not([role="navigation"] *):not(bard-sidenav *):not(mat-sidenav *)' +
+  ':not([data-test-id="side-nav"] *):not([data-testid="side-nav"] *)' +
+  ':not([data-test-id="conversation"] *):not([data-testid="conversation"] *)' +
+  ':not(model-response *):not([data-testid="model-response"] *):not([data-test-id="model-response"] *)' +
+  ':not(user-query *):not([data-testid="user-query"] *):not([data-test-id="user-query"] *)' +
+  ':not([data-testid="canvas-side-panel"] *):not([data-test-id="canvas-side-panel"] *)' +
+  ':not([data-testid="immersive-panel"] *):not([data-test-id="immersive-panel"] *)' +
+  ':not([data-testid="side-panel-deep-research-content"] *):not([data-test-id="side-panel-deep-research-content"] *)';
+
+const stopButtonSelector = [
+  'button[data-test-id="stop-button"]',
+  'button[data-testid="stop-button"]',
+  "button.stop",
+  'button[aria-label="Stop" i]',
+  'button[aria-label="Stop response" i]',
+  'button[aria-label="Stop generating" i]',
+  'button[aria-label="Stop generation" i]',
+  'button[aria-label="Stop answering" i]',
+  'button[aria-label="Stop task" i]',
+  'button[aria-label="停止"]',
+  'button[aria-label="停止回答"]',
+  'button[aria-label="停止生成"]',
+  'button[aria-label="停止响应"]',
+  'button[aria-label="停止任务"]',
+  'button[aria-label="停止回應"]',
+  'button[aria-label="停止產生"]',
+].join(", ");
+
+const stopLocatorSelector = stopButtonSelector
+  .split(", ")
+  .map((sel) => `${sel}${composerExcludeNot}`)
+  .join(", ");
+
+const inputMenuSelector = [
+  `button[aria-label^="打开输入菜单"]${composerExcludeNot}`,
+  `button[aria-label^="上传和工具"]${composerExcludeNot}`,
+  `button[aria-label^="上传文件"]${composerExcludeNot}`,
+  `button[aria-label^="Upload" i]${composerExcludeNot}`,
+  `button[aria-label^="Open input menu" i]${composerExcludeNot}`,
+  `button[aria-label^="Add files" i]${composerExcludeNot}`,
+].join(", ");
+
 export const domSelectors = {
   editors: [
     'rich-textarea div.ql-editor[contenteditable="true"]',
     'div[data-testid="prompt-input"][contenteditable="true"]',
     'div[data-test-id="prompt-input"][contenteditable="true"]',
     'div.ql-editor[role="textbox"][contenteditable="true"]',
-    'div[role="textbox"][contenteditable="true"]:not(.ql-clipboard)',
+    `div[role="textbox"][contenteditable="true"]:not(.ql-clipboard)${composerExcludeNot}`,
     'rich-textarea [role="textbox"][contenteditable="plaintext-only"]',
   ],
   send: [
     "button.send-button", "gem-icon-button.send-button button", 'button[data-test-id="send-button"]', 'button[data-testid="send-button"]',
-    'button[aria-label*="Send" i]', 'button[aria-label*="发送"]', 'button[aria-label*="提交"]',
-    'button[mattooltip*="Send" i]', 'button[mattooltip*="发送"]',
+    `button[aria-label^="Send" i]${composerExcludeNot}`, `button[aria-label^="Submit" i]${composerExcludeNot}`,
+    `button[aria-label^="发送"]${composerExcludeNot}`, `button[aria-label^="提交"]${composerExcludeNot}`,
+    `button[mattooltip^="Send" i]${composerExcludeNot}`, `button[mattooltip^="发送"]${composerExcludeNot}`,
   ],
-  attachments: '[data-test-id="file-preview"], [data-testid="file-preview"], .attachment-chip, file-preview, button[aria-label*="Remove file" i], button[aria-label*="移除文件"], button[aria-label*="删除附件"]',
-  thinking: '[data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], mat-progress-spinner, .thinking-indicator, .loading-indicator, [aria-busy="true"]',
-  stop: 'button[data-test-id="stop-button"], button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop',
+  attachments: [
+    '[data-test-id="file-preview"]',
+    '[data-testid="file-preview"]',
+    ".attachment-chip",
+    "file-preview",
+    `button[aria-label^="Remove file" i]${composerExcludeNot}`,
+    `button[aria-label^="移除文件"]${composerExcludeNot}`,
+    `button[aria-label^="删除附件"]${composerExcludeNot}`,
+  ].join(", "),
+  thinking: '[data-testid="chat-turn-thinking"], [data-test-id="chat-turn-thinking"], [data-testid="thinking-dots-animation"], [data-test-id="thinking-dots-animation"], mat-progress-spinner, .thinking-indicator, .loading-indicator, [aria-busy="true"]',
+  activeThinking: '[data-testid="chat-turn-thinking"], [data-test-id="chat-turn-thinking"], [data-testid="thinking-dots-animation"], [data-test-id="thinking-dots-animation"]',
+  stop: stopButtonSelector,
+  inputMenu: inputMenuSelector,
+  pickerPrimary: [
+    'button[data-test-id="bard-mode-menu-button"]',
+    'button[data-testid="bard-mode-menu-button"]',
+    'button[data-test-id*="bard-mode"]',
+    'button[data-testid*="bard-mode"]',
+  ].join(", "),
+  pickerFallback: [
+    `button[aria-label^="Open mode picker" i]${composerExcludeNot}`,
+    `button[aria-label^="Mode picker" i]${composerExcludeNot}`,
+    `button[aria-label*="mode picker" i]${composerExcludeNot}`,
+    `button[aria-label^="Selected model" i]${composerExcludeNot}`,
+    `button[aria-label^="Model picker" i]${composerExcludeNot}`,
+    `button[aria-label^="模式选择器"]${composerExcludeNot}`,
+    `button[aria-label^="已选模型"]${composerExcludeNot}`,
+    `button[aria-label^="选择模型"]${composerExcludeNot}`,
+    `button[aria-label^="切换模型"]${composerExcludeNot}`,
+  ].join(", "),
+  navOrSidebar: navOrSidebarSelector,
+  turnContent: turnContentSelector,
+  nonComposer: nonComposerSelector,
+  excludedControls: excludedControlButtonSelector,
   responses: outermost('[data-test-id="model-response"], [data-testid="model-response"], model-response'),
   users: outermost('[data-test-id="user-query"], [data-testid="user-query"], user-query'),
   actions: '[data-testid="chat-response-action-bar"]',
@@ -650,20 +783,27 @@ export const domSelectors = {
 };
 
 const modePickerSelector = [
-  'button[data-test-id="bard-mode-menu-button"]:visible',
-  'button[data-test-id*="bard-mode"]:visible',
-  'button[aria-label*="mode picker" i]:visible',
-  'button[aria-label*="模式选择器"]:visible',
-  'button[aria-label*="已选模型"]:visible',
+  `button[data-test-id="bard-mode-menu-button"]${composerExcludeNot}:visible`,
+  `button[data-testid="bard-mode-menu-button"]${composerExcludeNot}:visible`,
+  `button[data-test-id*="bard-mode"]${composerExcludeNot}:visible`,
+  `button[data-testid*="bard-mode"]${composerExcludeNot}:visible`,
+  `button[aria-label^="Open mode picker" i]${composerExcludeNot}:visible`,
+  `button[aria-label^="Mode picker" i]${composerExcludeNot}:visible`,
+  `button[aria-label*="mode picker" i]${composerExcludeNot}:visible`,
+  `button[aria-label^="Selected model" i]${composerExcludeNot}:visible`,
+  `button[aria-label^="Model picker" i]${composerExcludeNot}:visible`,
+  `button[aria-label^="模式选择器"]${composerExcludeNot}:visible`,
+  `button[aria-label^="已选模型"]${composerExcludeNot}:visible`,
 ].join(", ");
 
 export function cleanModelLabel(value) {
-  return String(value || "")
-    .replace(/\b(keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down)\b/gi, "")
+  const cleaned = String(value || "")
+    .replace(/\b(keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down|arrow_drop_up|more_vert|more_horiz|chevron_right|chevron_left|unfold_more|check_small)\b/gi, "")
     .replace(/(Gemini)(Neon|Helium|Carbon|Auto)/gi, "$1 $2")
     .replace(/(Neon|Pro)(Low|Medium|High|低|中|高)/gi, "$1 $2")
     .replace(/\s+/g, " ")
     .trim();
+  return /^[a-z]+(?:_[a-z0-9]+)+$/.test(cleaned) ? "" : cleaned;
 }
 
 export async function dismissDrawerBackdrop(page) {
@@ -772,47 +912,84 @@ export async function waitForChatHydrated(
     try {
       snap = await page.evaluate((selectors) => {
         const isStyleVisible = (el) => {
-          if (!el) return false;
-          const style = window.getComputedStyle(el);
-          return style.visibility !== "hidden" && style.display !== "none";
+          if (!el || el.closest?.("[hidden], [inert]") || el.getAttribute?.("aria-hidden") === "true") return false;
+          const style = window.getComputedStyle?.(el);
+          if (!style) return true;
+          if (style.visibility === "hidden" || style.visibility === "collapse" || style.display === "none") return false;
+          const opacity = parseFloat(style.opacity || "1");
+          return Number.isNaN(opacity) || opacity > 0;
         };
         const isVisible = (el) => {
           if (!isStyleVisible(el)) return false;
-          const rect = el.getBoundingClientRect();
-          return rect.width !== 0 && rect.height !== 0;
+          const rect = el.getBoundingClientRect?.();
+          return Boolean(rect && rect.width !== 0 && rect.height !== 0);
         };
-        const captchaFound = Boolean(
-          document.querySelector('iframe[src*="recaptcha"], iframe[src*="turnstile"], [id*="captcha" i]')
-        );
-        const signInLinks = Array.from(
-          document.querySelectorAll(
-            'a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/AccountChooser"], a[data-test-id="sidenav-error-action-link"]'
-          )
-        ).filter(isVisible);
+        const isComposerControl = (el) => Boolean(el) &&
+          !el.matches?.(selectors.excludedControls) &&
+          !el.closest?.(selectors.nonComposer);
+        const isTurnContent = (el) => Boolean(el?.closest?.(selectors.turnContent));
+        const hasVisibleCaptcha = () => {
+          for (const el of document.querySelectorAll('iframe[src*="recaptcha"], iframe[src*="turnstile"]')) {
+            if (!isVisible(el) || el.closest?.(".grecaptcha-badge") || isTurnContent(el) || el.closest?.(selectors.navOrSidebar)) continue;
+            return true;
+          }
+          for (const el of document.querySelectorAll('[id*="captcha" i]')) {
+            const tag = (el.tagName || "").toLowerCase();
+            if (tag && /^(?:script|style|meta|link|template|noscript|h[1-6]|code|pre|a|p|li)$/.test(tag)) continue;
+            if (!isVisible(el) || el.closest?.(".grecaptcha-badge") || isTurnContent(el) || el.closest?.(selectors.navOrSidebar)) continue;
+            return true;
+          }
+          return false;
+        };
+        const captchaFound = hasVisibleCaptcha();
+        const signInTextRx = /^(?:Sign in|登录|登入|Log in)$/i;
+        const serviceLoginLinks = Array.from(
+          document.querySelectorAll('a[href*="accounts.google.com/ServiceLogin"]')
+        ).filter((el) => isVisible(el) && !isTurnContent(el) && !el.closest?.('[role="menu"]'));
+        const chooserLinks = Array.from(
+          document.querySelectorAll('a[href*="accounts.google.com/AccountChooser"]')
+        ).filter((el) => {
+          if (!isVisible(el) || isTurnContent(el) || el.closest?.('[role="menu"]')) return false;
+          if (typeof el.getAttribute !== "function") return true;
+          const text = (el.innerText || el.textContent || "").trim();
+          return !text || signInTextRx.test(text);
+        });
+        const sidenavErrorLinks = Array.from(
+          document.querySelectorAll('a[data-test-id="sidenav-error-action-link"], a[data-testid="sidenav-error-action-link"]')
+        ).filter((el) => {
+          if (!isVisible(el) || isTurnContent(el)) return false;
+          if (typeof el.getAttribute !== "function") return true;
+          const href = el.getAttribute("href") || "";
+          const text = (el.innerText || el.textContent || "").trim();
+          return /accounts\.google\.com/i.test(href) || signInTextRx.test(text);
+        });
         const signInButtons = Array.from(document.querySelectorAll("button")).filter((el) => {
-          if (!isVisible(el)) return false;
+          if (!isVisible(el) || isTurnContent(el) || el.closest?.('[role="menu"]')) return false;
           const t = (el.innerText || "").trim();
           return t === "登录" || t === "Sign in" || t === "登入";
         });
-        const hasEditor = selectors.editors.some(sel => Array.from(document.querySelectorAll(sel)).some(isVisible));
+        const hasEditor = selectors.editors.some(sel =>
+          Array.from(document.querySelectorAll(sel)).some((el) => isVisible(el) && isComposerControl(el))
+        );
         const userCount = document.querySelectorAll(selectors.users).length;
         const primaryResponses = Array.from(document.querySelectorAll(selectors.responses));
         const responseEls = primaryResponses.length ? primaryResponses : Array.from(document.querySelectorAll(selectors.fallback));
         const responseCount = responseEls.length;
-        const isGenerating = Boolean(
-          Array.from(document.querySelectorAll(selectors.stop)).find(isVisible) ||
-          Array.from(document.querySelectorAll(selectors.thinking)).find(isVisible)
+        const last = responseEls.at(-1);
+        const stopBtn = Array.from(document.querySelectorAll(selectors.stop)).find((el) => isVisible(el) && isComposerControl(el));
+        const thinkingActive = Boolean(
+          last && Array.from(last.querySelectorAll?.(selectors.thinking) || []).some(isVisible)
         );
+        const isGenerating = Boolean(stopBtn) || thinkingActive;
 
         let lastTextLen = 0;
         let totalImgs = 0;
         let loadedLargeImgs = 0;
         let pendingImgs = 0;
-        const last = responseEls.at(-1);
         if (last) {
           const clone = last.cloneNode(true);
           clone.querySelectorAll(
-            'button, mat-icon, svg, style, script, .thought-header, model-thoughts, .thoughts-container, [data-test-id="thoughts-content"], [data-testid="chat-thought-card"], [data-testid="spark-thinking-steps"], [data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], [data-testid="chat-response-action-bar"], [data-testid="response-language-live-region"]'
+            'button, mat-icon, svg, style, script, .thought-header, model-thoughts, .thoughts-container, [data-test-id="thoughts-content"], [data-testid="chat-thought-card"], [data-testid="spark-thinking-steps"], [data-testid="chat-turn-thinking"], [data-test-id="chat-turn-thinking"], [data-testid="thinking-dots-animation"], [data-test-id="thinking-dots-animation"], [data-testid="chat-response-action-bar"], [data-testid="response-language-live-region"]'
           ).forEach(n => n.remove());
           lastTextLen = (clone.textContent || "").trim().length;
           for (const im of last.querySelectorAll("img")) {
@@ -835,8 +1012,16 @@ export async function waitForChatHydrated(
         if (userCount === 0 && responseCount === 0 && !isGenerating) {
           const notFoundRx = /conversation\s+not\s+found|unable\s+to\s+load\s+(?:this\s+)?conversation|chat\s+not\s+found|couldn'?t\s+load\s+(?:this\s+)?conversation|找不到.{0,12}对话|无法加载.{0,12}对话|对话不存在|该对话.{0,12}删除/i;
           for (const el of document.querySelectorAll('[role="alert"], [role="status"], [role="dialog"], mat-dialog-container, main, .error-message, .empty-state')) {
-            if (!isVisible(el)) continue;
-            if (notFoundRx.test((el.innerText || "").slice(0, 600))) {
+            if (!isVisible(el) || el.closest?.(selectors.navOrSidebar)) continue;
+            let text = "";
+            if ((el.tagName || "").toUpperCase() === "MAIN" && typeof el.cloneNode === "function") {
+              const clone = el.cloneNode(true);
+              clone.querySelectorAll?.(selectors.navOrSidebar).forEach((n) => n.remove());
+              text = (clone.textContent || "").trim().slice(0, 600);
+            } else {
+              text = (el.innerText || "").slice(0, 600);
+            }
+            if (notFoundRx.test(text)) {
               notFoundBanner = true;
               break;
             }
@@ -845,7 +1030,7 @@ export async function waitForChatHydrated(
 
         return {
           hasEditor,
-          isLoggedOut: signInLinks.length > 0 || signInButtons.length > 0,
+          isLoggedOut: serviceLoginLinks.length > 0 || chooserLinks.length > 0 || sidenavErrorLinks.length > 0 || signInButtons.length > 0,
           captchaFound,
           userCount,
           responseCount,
@@ -962,78 +1147,139 @@ export async function inspectPageState(page) {
   }
   const domInfo = await page.evaluate((selectors) => {
     const isVisible = (el) => {
-      if (!el) return false;
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return false;
-      const style = window.getComputedStyle(el);
-      return style.visibility !== "hidden" && style.display !== "none";
+      if (!el || el.closest?.("[hidden], [inert]") || el.getAttribute?.("aria-hidden") === "true") return false;
+      const rect = el.getBoundingClientRect?.();
+      if (!rect || rect.width === 0 || rect.height === 0) return false;
+      const style = window.getComputedStyle?.(el);
+      if (!style) return true;
+      if (style.visibility === "hidden" || style.visibility === "collapse" || style.display === "none") return false;
+      const opacity = parseFloat(style.opacity || "1");
+      return Number.isNaN(opacity) || opacity > 0;
+    };
+    const isComposerControl = (el) => Boolean(el) &&
+      !el.matches?.(selectors.excludedControls) &&
+      !el.closest?.(selectors.nonComposer);
+    const isTurnContent = (el) => Boolean(el?.closest?.(selectors.turnContent));
+
+    const cleanLabel = (value) => {
+      const cleaned = String(value || "")
+        .replace(
+          /\b(keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down|arrow_drop_up|more_vert|more_horiz|chevron_right|chevron_left|unfold_more|check_small)\b/gi,
+          ""
+        )
+        .replace(/(Gemini)(Neon|Helium|Carbon|Auto)/gi, "$1 $2")
+        .replace(/(Neon|Pro)(Low|Medium|High|低|中|高)/gi, "$1 $2")
+        .trim()
+        .replace(/\s+/g, " ");
+      return /^[a-z]+(?:_[a-z0-9]+)+$/.test(cleaned) ? "" : cleaned;
     };
 
-    const captchaFound = Boolean(
-      document.querySelector(
-        'iframe[src*="recaptcha"], iframe[src*="turnstile"], [id*="captcha" i]'
-      )
-    );
+    const readPickerLabel = (el) => {
+      let rawText = el.innerText || "";
+      if (typeof el.cloneNode === "function" && el.querySelectorAll?.("mat-icon, svg, .google-symbols, .material-icons, .material-symbols-outlined")?.length) {
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll?.("mat-icon, svg, .google-symbols, .material-icons, .material-symbols-outlined").forEach((n) => n.remove());
+        rawText = clone.textContent || rawText;
+      }
+      const cleaned = cleanLabel(rawText);
+      if (cleaned) return cleaned;
+      const aria = el.getAttribute?.("aria-label") || "";
+      const fromAria = aria.match(/^(?:已选模型|Selected model|Model)[：:\s]+(.+)$/i)?.[1] ||
+        aria.match(/mode picker,\s*currently\s+(.+)$/i)?.[1] || "";
+      return cleanLabel(fromAria);
+    };
+
+    const hasVisibleCaptcha = () => {
+      for (const el of document.querySelectorAll('iframe[src*="recaptcha"], iframe[src*="turnstile"]')) {
+        if (!isVisible(el) || el.closest?.(".grecaptcha-badge") || isTurnContent(el) || el.closest?.(selectors.navOrSidebar)) continue;
+        return true;
+      }
+      for (const el of document.querySelectorAll('[id*="captcha" i]')) {
+        const tag = (el.tagName || "").toLowerCase();
+        if (tag && /^(?:script|style|meta|link|template|noscript|h[1-6]|code|pre|a|p|li)$/.test(tag)) continue;
+        if (!isVisible(el) || el.closest?.(".grecaptcha-badge") || isTurnContent(el) || el.closest?.(selectors.navOrSidebar)) continue;
+        return true;
+      }
+      return false;
+    };
+    const captchaFound = hasVisibleCaptcha();
 
     const matchedEditorSelector = selectors.editors.find(sel =>
-      Array.from(document.querySelectorAll(sel)).some(isVisible));
+      Array.from(document.querySelectorAll(sel)).some((el) => isVisible(el) && isComposerControl(el))
+    );
 
-    const signInLinks = Array.from(
-      document.querySelectorAll(
-        'a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/AccountChooser"], a[data-test-id="sidenav-error-action-link"]'
-      )
-    ).filter(isVisible);
+    const signInTextRx = /^(?:Sign in|登录|登入|Log in)$/i;
+    const serviceLoginLinks = Array.from(
+      document.querySelectorAll('a[href*="accounts.google.com/ServiceLogin"]')
+    ).filter((el) => isVisible(el) && !isTurnContent(el) && !el.closest?.('[role="menu"]'));
+    const chooserLinks = Array.from(
+      document.querySelectorAll('a[href*="accounts.google.com/AccountChooser"]')
+    ).filter((el) => {
+      if (!isVisible(el) || isTurnContent(el) || el.closest?.('[role="menu"]')) return false;
+      if (typeof el.getAttribute !== "function") return true;
+      const text = (el.innerText || el.textContent || "").trim();
+      return !text || signInTextRx.test(text);
+    });
+    const sidenavErrorLinks = Array.from(
+      document.querySelectorAll('a[data-test-id="sidenav-error-action-link"], a[data-testid="sidenav-error-action-link"]')
+    ).filter((el) => {
+      if (!isVisible(el) || isTurnContent(el)) return false;
+      if (typeof el.getAttribute !== "function") return true;
+      const href = el.getAttribute("href") || "";
+      const text = (el.innerText || el.textContent || "").trim();
+      return /accounts\.google\.com/i.test(href) || signInTextRx.test(text);
+    });
 
     const signInButtons = Array.from(document.querySelectorAll("button")).filter(
       (el) => {
-        if (!isVisible(el)) return false;
+        if (!isVisible(el) || isTurnContent(el) || el.closest?.('[role="menu"]')) return false;
         const t = (el.innerText || "").trim();
         return t === "登录" || t === "Sign in" || t === "登入";
       }
     );
 
-    const isLoggedOut = signInLinks.length > 0 || signInButtons.length > 0;
+    const isLoggedOut =
+      serviceLoginLinks.length > 0 ||
+      chooserLinks.length > 0 ||
+      sidenavErrorLinks.length > 0 ||
+      signInButtons.length > 0;
 
     let activeModel = null;
     let hasModelPicker = false;
-    const pickerCandidates = document.querySelectorAll(
-      'button[data-test-id="bard-mode-menu-button"], button[data-test-id*="bard-mode"], button[aria-label*="mode picker" i], button[aria-label*="模式选择器"], button[aria-label*="已选模型"], button[aria-label*="model" i], button[aria-label*="模型"]'
-    );
-    for (const el of pickerCandidates) {
-      if (isVisible(el)) {
+    for (const tier of [selectors.pickerPrimary, selectors.pickerFallback]) {
+      const candidates = Array.from(document.querySelectorAll(tier));
+      for (const el of candidates) {
+        if (!isVisible(el) || !isComposerControl(el)) continue;
         hasModelPicker = true;
-        const raw = (el.innerText || "")
-          .replace(
-            /\b(keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down)\b/gi,
-            ""
-          )
-          .replace(/(Gemini)(Neon|Helium|Carbon|Auto)/gi, "$1 $2")
-          .replace(/(Neon|Pro)(Low|Medium|High|低|中|高)/gi, "$1 $2")
-          .trim()
-          .replace(/\s+/g, " ");
+        const raw = readPickerLabel(el);
         if (raw && raw.length <= 60) {
           activeModel = raw;
           break;
         }
       }
+      if (hasModelPicker) break;
     }
 
-    const responses = document.querySelectorAll(selectors.responses);
-    const stopBtn = Array.from(document.querySelectorAll(selectors.stop)).find(isVisible);
+    const responses = Array.from(document.querySelectorAll(selectors.responses));
+    const fallbackResponses = responses.length ? [] : Array.from(document.querySelectorAll(selectors.fallback));
+    const lastResponse = responses.length ? responses[responses.length - 1] : fallbackResponses[fallbackResponses.length - 1];
+    const stopBtn = Array.from(document.querySelectorAll(selectors.stop)).find((el) => isVisible(el) && isComposerControl(el));
+    const activeThinking = Boolean(
+      lastResponse && Array.from(lastResponse.querySelectorAll?.(selectors.activeThinking) || []).some(isVisible)
+    );
 
     const fileInputCount = document.querySelectorAll('input[type="file"]').length;
     const hasInputMenu = Array.from(
-      document.querySelectorAll(
-        'button[aria-label*="打开输入菜单"], button[aria-label*="上传和工具"], button[aria-label*="Upload" i], button[aria-label*="Open input menu" i]'
-      )
-    ).some(isVisible);
+      document.querySelectorAll(selectors.inputMenu)
+    ).some((el) => isVisible(el) && isComposerControl(el));
     const sidebarLinkCount = Array.from(document.querySelectorAll('a[href*="/app/"]'))
-      .filter((a) => !/\/app\/download(?:$|[/?#])/i.test(a.getAttribute("href") || "")).length;
+      .filter((a) => !/\/app\/download(?:$|[/?#])/i.test(a.getAttribute?.("href") || "")).length;
+    const modeTabRx = /^(?:任务|Tasks?|对话|Chat)$/i;
     const modeTabs = Array.from(
       document.querySelectorAll('[role="tab"], button.gem-segmented-button-action')
-    ).filter(isVisible);
+    ).filter((el) => isVisible(el) && isComposerControl(el) && modeTabRx.test((el.innerText || "").trim()));
     const selectedModeTab = modeTabs.find(
-      (el) => el.getAttribute("aria-selected") === "true" || el.getAttribute("aria-pressed") === "true"
+      (el) => el.getAttribute?.("aria-selected") === "true" || el.getAttribute?.("aria-pressed") === "true"
     );
     const hasTaskModeTab = modeTabs.some((el) => /^(?:任务|Tasks?)$/i.test((el.innerText || "").trim()));
     const hasRemyPill = Boolean(
@@ -1056,11 +1302,12 @@ export async function inspectPageState(page) {
       activeUiMode,
       hasTaskModeTab,
       hasModelPicker,
-      responseCount: responses.length || document.querySelectorAll(selectors.fallback).length,
-      responseFallback: !responses.length && Boolean(document.querySelector(selectors.fallback)),
+      responseCount: responses.length || fallbackResponses.length,
+      responseFallback: !responses.length && fallbackResponses.length > 0,
       userCount: document.querySelectorAll(selectors.users).length,
-      sendVisible: Array.from(document.querySelectorAll(selectors.send.join(", "))).some(isVisible),
-      isGenerating: Boolean(stopBtn),
+      sendVisible: Array.from(document.querySelectorAll(selectors.send.join(", ")))
+        .some((el) => isVisible(el) && isComposerControl(el)),
+      isGenerating: Boolean(stopBtn) || activeThinking,
       fileInputCount,
       hasInputMenu,
       sidebarLinkCount,
@@ -1134,12 +1381,13 @@ export async function inspectPageState(page) {
 export async function selectStatusPage(pages) {
   let loading = null, redirect = null;
   for (const page of pages) {
-    if (page.isClosed()) continue;
-    if (!geminiPath(page.url())) {
+    if (page.isClosed?.()) continue;
+    const url = page.url?.() || "";
+    if (!geminiPath(url)) {
       // A dedicated profile may be mid-sign-in. Only inspect the origin.
       // Do not read its title, DOM, query parameters or screenshot.
       let origin;
-      try { origin = new URL(page.url()).origin; } catch { continue; }
+      try { origin = new URL(url).origin; } catch { continue; }
       const verification = origin === "https://sorry.google.com";
       if (verification || origin === "https://accounts.google.com" || origin === "https://consent.google.com") {
         redirect ??= { page, redirect: true, state: {
@@ -1150,11 +1398,42 @@ export async function selectStatusPage(pages) {
       }
       continue;
     }
-    const state = await inspectPageState(page);
+    let state;
+    try {
+      state = await inspectPageState(page);
+    } catch (err) {
+      if (page.isClosed?.()) continue;
+      const msg = String(err?.message ?? "");
+      if (/execution context was destroyed|navigation|cannot find context|target page, context or browser has been closed|frame was detached/i.test(msg)) {
+        loading ??= {
+          page,
+          state: {
+            state: "loading_or_unrecognized",
+            ready: false,
+            logged_in: null,
+            url: page.url?.() || url,
+            title: "",
+            message: "Gemini prompt input box is not visible yet. The page may still be loading or navigating in Edge.",
+          },
+        };
+        continue;
+      }
+      throw err;
+    }
     if (state.state !== "loading_or_unrecognized") return { page, state };
     loading ??= { page, state };
   }
   return redirect ?? loading;
+}
+
+export async function waitForStatusPage(getPages, pause = sleep, delays = [300, 600, 1000]) {
+  let selected = await selectStatusPage(getPages());
+  for (const delay of delays) {
+    if (selected?.state?.state !== "loading_or_unrecognized") break;
+    await pause(delay);
+    selected = await selectStatusPage(getPages());
+  }
+  return selected;
 }
 
 export async function inspectDoctorPages(pages) {
@@ -1164,13 +1443,8 @@ export async function inspectDoctorPages(pages) {
 // A cold tab can exist several seconds before its editor. Do not retry a
 // login/verification result, open tabs, or navigate during a health check.
 export async function waitForDoctorPage(getPages, pause = sleep) {
-  let state = await inspectDoctorPages(getPages());
-  for (const delay of [500, 1000, 1500, 2500, 3500]) {
-    if (state?.state !== "loading_or_unrecognized") break;
-    await pause(delay);
-    state = await inspectDoctorPages(getPages());
-  }
-  return state;
+  const selected = await waitForStatusPage(getPages, pause, [500, 1000, 1500, 2500, 3500]);
+  return selected?.state ?? null;
 }
 
 export async function runDoctorDiagnostics() {
@@ -1537,9 +1811,7 @@ export async function attachFilesToPage(page, filePaths = [], check = () => requ
   }
 
   const plusBtn = page
-    .locator(
-      'button[aria-label*="打开输入菜单"], button[aria-label*="上传和工具"], button[aria-label*="Upload" i]'
-    )
+    .locator(domSelectors.inputMenu)
     .first();
   if (await plusBtn.isVisible().catch(() => false)) {
     check();
@@ -1823,12 +2095,18 @@ export async function readCanvasArtifact(page, targetUrl) {
 export async function extractTurns(page, { maxTurns = 1 } = {}) {
   return await page.evaluate(({ limit, selectors }) => {
     const isVisible = (el) => {
-      if (!el) return false;
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return false;
-      const style = window.getComputedStyle(el);
-      return style.visibility !== "hidden" && style.display !== "none";
+      if (!el || el.closest?.("[hidden], [inert]") || el.getAttribute?.("aria-hidden") === "true") return false;
+      const rect = el.getBoundingClientRect?.();
+      if (!rect || rect.width === 0 || rect.height === 0) return false;
+      const style = window.getComputedStyle?.(el);
+      if (!style) return true;
+      if (style.visibility === "hidden" || style.visibility === "collapse" || style.display === "none") return false;
+      const opacity = parseFloat(style.opacity || "1");
+      return Number.isNaN(opacity) || opacity > 0;
     };
+    const isComposerControl = (el) => Boolean(el) &&
+      !el.matches?.(selectors.excludedControls) &&
+      !el.closest?.(selectors.nonComposer);
 
     // The app puts disclaimer paragraphs after its toolbar. Do not filter
     // identical text quoted inside the actual answer.
@@ -2010,7 +2288,7 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
         : Array.from(document.querySelectorAll(selectors.fallback));
 
     const count = list.length;
-    const stopBtn = Array.from(document.querySelectorAll(selectors.stop)).find(isVisible);
+    const stopBtn = Array.from(document.querySelectorAll(selectors.stop)).find((el) => isVisible(el) && isComposerControl(el));
 
     const userQueries = document.querySelectorAll(selectors.users);
     if (count === 0) {
@@ -2023,7 +2301,10 @@ export async function extractTurns(page, { maxTurns = 1 } = {}) {
       isVisible(actions.querySelector('button[data-testid="response-copy-button"]')) &&
       isVisible(actions.querySelector('button[data-testid="response-thumbs-up-button"]')) &&
       !last.querySelector("img, video, canvas, [aria-busy=true], .math-block:empty, .math-inline:empty"));
-    const thinkingActive = Boolean(last.querySelector(selectors.thinking));
+    const thinkingMatches = Array.from(last.querySelectorAll?.(selectors.thinking) || []);
+    const thinkingActive = thinkingMatches.length > 0
+      ? thinkingMatches.some(isVisible)
+      : isVisible(last.querySelector?.(selectors.thinking));
 
     const slice = list.slice(Math.max(0, count - limit));
     // textContent alone joins adjacent paragraphs, breaking multiline turn identity.
@@ -2082,7 +2363,7 @@ export async function listSidebarChats(page, { keyword = "", limit = 20 } = {}) 
   if (!hasHydratedChats) {
     const menuToggle = page
       .locator(
-        'button[data-test-id="side-nav-menu-button"], button[aria-label*="主菜单"], button[aria-label*="展开边栏"], button[aria-label*="Main menu" i], button[aria-label*="menu" i]'
+        'button[data-test-id="side-nav-menu-button"], button[data-testid="side-nav-menu-button"], button[aria-label^="主菜单"], button[aria-label^="展开边栏"], button[aria-label^="Main menu" i], button[aria-label^="Toggle menu" i], button[aria-label^="Navigation menu" i]'
       )
       .first();
     if (await menuToggle.isVisible().catch(() => false)) {
@@ -2143,7 +2424,7 @@ const primaryEditorGroup = [
   'div.ql-editor[role="textbox"][contenteditable="true"]:visible',
   'rich-textarea [role="textbox"][contenteditable="plaintext-only"]:visible',
 ].join(", ");
-const fallbackEditorSelector = 'div[role="textbox"][contenteditable="true"]:not(.ql-clipboard):visible';
+const fallbackEditorSelector = `div[role="textbox"][contenteditable="true"]:not(.ql-clipboard)${composerExcludeNot}:visible`;
 
 const primarySendGroup = [
   'button.send-button:not([disabled]):not([aria-disabled="true"]):visible',
@@ -2152,11 +2433,12 @@ const primarySendGroup = [
   'button[data-testid="send-button"]:not([disabled]):not([aria-disabled="true"]):visible',
 ].join(", ");
 const fallbackSendSelectors = [
-  'button[aria-label*="Send" i]',
-  'button[aria-label*="发送"]',
-  'button[aria-label*="提交"]',
-  'button[mattooltip*="Send" i]',
-  'button[mattooltip*="发送"]',
+  `button[aria-label^="Send" i]${composerExcludeNot}`,
+  `button[aria-label^="Submit" i]${composerExcludeNot}`,
+  `button[aria-label^="发送"]${composerExcludeNot}`,
+  `button[aria-label^="提交"]${composerExcludeNot}`,
+  `button[mattooltip^="Send" i]${composerExcludeNot}`,
+  `button[mattooltip^="发送"]${composerExcludeNot}`,
 ];
 const rawSendSelector = domSelectors.send.join(", ");
 
@@ -2204,9 +2486,12 @@ async function clickSendButton(page, editor, check, verify) {
 // indentation and blank paragraphs. Quill's empty editor contains <p><br></p>.
 async function inspectDraft(editor, options = {}) {
   return editor.evaluate(async (el, opts) => {
+    const isComposerControl = (node) => Boolean(node) &&
+      !node.matches?.(opts.excludedControls) &&
+      !node.closest?.(opts.nonComposer);
     const hasProtectedMediaOrFiles = () => {
       if (!opts.allowFiles && Array.from(document.querySelectorAll(opts.attachments))
-        .some(node => node.getClientRects().length && getComputedStyle(node).visibility !== "hidden")) {
+        .some(node => isComposerControl(node) && node.getClientRects().length && getComputedStyle(node).visibility !== "hidden")) {
         return true;
       }
       return Boolean(el.querySelector("img, [contenteditable=false]"));
@@ -2241,7 +2526,7 @@ async function inspectDraft(editor, options = {}) {
     }
     const sendReady = () => !opts.sendSelector || Array.from(document.querySelectorAll(opts.sendSelector))
       .some(b => {
-        if (b.disabled || b.getAttribute("aria-disabled") === "true" || !b.getClientRects().length) return false;
+        if (!isComposerControl(b) || b.disabled || b.getAttribute("aria-disabled") === "true" || !b.getClientRects().length) return false;
         const style = getComputedStyle(b);
         if (style.visibility === "hidden" || style.display === "none" ||
             style.pointerEvents === "none" || parseFloat(style.opacity || "1") <= 0) return false;
@@ -2264,7 +2549,12 @@ async function inspectDraft(editor, options = {}) {
       state = readDraft();
     }
     return state;
-  }, { attachments: domSelectors.attachments, ...options }, { timeout: options.requireSend ? 500 : 3000 });
+  }, {
+    attachments: domSelectors.attachments,
+    nonComposer: domSelectors.nonComposer,
+    excludedControls: domSelectors.excludedControls,
+    ...options,
+  }, { timeout: options.requireSend ? 500 : 3000 });
 }
 
 async function ensureEmpty(editor, options) {
@@ -2392,9 +2682,7 @@ export async function executePromptOnPage({
     if (!sent || reconnectAttempts || !geminiPath(page.url()) ||
         (expected && geminiPath(page.url()) !== geminiPath(expected))) return;
     const stopBtn = page
-      .locator(
-        'button[data-test-id="stop-button"], button[data-testid="stop-button"], button[aria-label*="停止回答"], button[aria-label*="Stop" i]'
-      )
+      .locator(stopLocatorSelector)
       .first();
     if (await stopBtn.isVisible().catch(() => false)) {
       await stopBtn.click({ timeout: 2000 }).catch(() => {});

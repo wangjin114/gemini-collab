@@ -54,6 +54,7 @@ import {
   waitForChatHydrated,
   waitForComposerControls,
   waitForEditorReady,
+  waitForStatusPage,
 } from "./edge-browser.mjs";
 import {
   COLLAB_PRESETS,
@@ -650,30 +651,32 @@ export async function handleStatus({ screenshot_path } = {}) {
   const resolved = resolveBrowserAndProfile();
   const sessions = listSessions();
 
+  const notRunningStatus = () => ({
+    ok: true,
+    edge_running: false,
+    browser_running: false,
+    ready: false,
+    browser_preference: BROWSER_PREFERENCE,
+    available_browsers: browsers,
+    selected_browser: resolved.brand,
+    edge_executable: resolved.executable,
+    cdp_endpoint: CDP_BASE,
+    profile_dir: resolved.profileDir,
+    defaults: {
+      routing_mode: DEFAULT_ROUTING_MODE,
+      ui_mode: DEFAULT_UI_MODE,
+      model: DEFAULT_MODEL,
+      thinking_level: DEFAULT_THINKING,
+      max_parallel_tabs: MAX_PARALLEL_TABS,
+    },
+    saved_sessions: Object.keys(sessions).length,
+    ...taskMetrics(),
+    next_step:
+      "Call gemini_web_launch (or run scripts/launch-gemini-browser.ps1) to start the dedicated Chrome or Edge window.",
+  });
+
   if (!ver) {
-    return {
-      ok: true,
-      edge_running: false,
-      browser_running: false,
-      ready: false,
-      browser_preference: BROWSER_PREFERENCE,
-      available_browsers: browsers,
-      selected_browser: resolved.brand,
-      edge_executable: resolved.executable,
-      cdp_endpoint: CDP_BASE,
-      profile_dir: resolved.profileDir,
-      defaults: {
-        routing_mode: DEFAULT_ROUTING_MODE,
-        ui_mode: DEFAULT_UI_MODE,
-        model: DEFAULT_MODEL,
-        thinking_level: DEFAULT_THINKING,
-        max_parallel_tabs: MAX_PARALLEL_TABS,
-      },
-      saved_sessions: Object.keys(sessions).length,
-      ...taskMetrics(),
-      next_step:
-        "Call gemini_web_launch (or run scripts/launch-gemini-browser.ps1) to start the dedicated Chrome or Edge window.",
-    };
+    return notRunningStatus();
   }
 
   if (!ver._isSupportedBrowser) {
@@ -715,9 +718,12 @@ export async function handleStatus({ screenshot_path } = {}) {
       message: "Could not verify dedicated browser profile ownership. Run gemini_web_doctor.",
     };
   }
-  const pages = browser?.contexts()[0]?.pages().filter((p) => !p.isClosed()) || [];
-  const geminiPages = pages.filter((p) => Boolean(geminiPath(p.url())));
-  const selected = await selectStatusPage(pages);
+  if (!browser || browser.isConnected?.() === false) {
+    return notRunningStatus();
+  }
+  const getPages = () => browser.contexts()[0]?.pages().filter((p) => !p.isClosed()) || [];
+  const selected = await waitForStatusPage(getPages);
+  const geminiPages = getPages().filter((p) => Boolean(geminiPath(p.url())));
   if (!selected) {
     return {
       ok: true,
