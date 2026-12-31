@@ -143,10 +143,15 @@ export function resolveBrowserAndProfile(preferred = BROWSER_PREFERENCE) {
     const profileDir =
       EXPLICIT_PROFILE_DIR ||
       path.join(os.homedir(), ".gemini", `${brand}-gemini-profile`);
-    return { brand, executable: explicitPath, profileDir };
+    if (!isAccountWorker || brand === BROWSER_PREFERENCE) return { brand, executable: explicitPath, profileDir };
   }
 
   const found = findAllBrowsers();
+  // A named worker must never launch the other brand in its profile, even
+  // when the default profile has a custom executable or only one is installed.
+  if (isAccountWorker) {
+    return { brand: BROWSER_PREFERENCE, executable: found[BROWSER_PREFERENCE], profileDir: EXPLICIT_PROFILE_DIR };
+  }
   const pref = String(preferred || "auto").toLowerCase();
 
   let brand = null;
@@ -940,14 +945,29 @@ export async function inspectPageState(page) {
 }
 
 export async function selectStatusPage(pages) {
-  let loading = null;
+  let loading = null, redirect = null;
   for (const page of pages) {
-    if (page.isClosed() || !geminiPath(page.url())) continue;
+    if (page.isClosed()) continue;
+    if (!geminiPath(page.url())) {
+      // A dedicated profile may be mid-sign-in. Only inspect the origin.
+      // Do not read its title, DOM, query parameters or screenshot.
+      let origin;
+      try { origin = new URL(page.url()).origin; } catch { continue; }
+      const verification = origin === "https://sorry.google.com";
+      if (verification || origin === "https://accounts.google.com" || origin === "https://consent.google.com") {
+        redirect ??= { page, redirect: true, state: {
+          state: verification ? "verification_required" : "login_required",
+          ready: false, logged_in: false,
+          message: "Complete sign-in or verification in this account's dedicated browser window.",
+        } };
+      }
+      continue;
+    }
     const state = await inspectPageState(page);
     if (state.state !== "loading_or_unrecognized") return { page, state };
     loading ??= { page, state };
   }
-  return loading;
+  return redirect ?? loading;
 }
 
 export async function inspectDoctorPages(pages) {

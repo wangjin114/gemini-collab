@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.2.0"><img src="https://img.shields.io/badge/v4.2.0-111827?style=flat-square&labelColor=090D16" alt="v4.2.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.3.0"><img src="https://img.shields.io/badge/v4.3.0-111827?style=flat-square&labelColor=090D16" alt="v4.3.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/18%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="18 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v4.2.0** 新增多账号 Gemini 官方实时额度可视化看板（`gemini_web_quota`），直读 `gemini.google.com/usage` 的 5 小时滚动与每周限额、自动评分推荐账号并可导出独立 HTML 仪表盘，同时全面兼容 Gemini Lumi 新界面（`Neon High` 高思考、分段任务按钮、延迟水合与 `CONSENT_REQUIRED` 弹窗识别）。[查看完整更新](./CHANGELOG.md)
+> **v4.3.0** 支持一次提交多个账号的任务、按任务 ID 取回回复和跨账号查找任务。[查看双账号示例](#同时使用两个账号)
 
 <br />
 
@@ -103,18 +103,27 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugin
 
 ## 同时使用两个账号
 
+从 v4.3.0 起支持在同一批次内指定多个账号，并在当前 MCP 服务中按 ID 查找任务。v4.1 和 v4.2 需要分别启动任务并在查询时传入原账号。
+
 1. 调用 `gemini_web_accounts`，参数为 `{}`。默认提供 `default`、`account2`、`account3`、`account4`，依次使用 9333–9336 端口。省略 `account` 会沿用原来的浏览器配置和会话文件。
 2. 调用 `gemini_web_launch`，传入 `{"account":"account2"}`，在新窗口登录第二个 Google 账号。每个配置只登录一个账号。别名对应浏览器配置，登录身份需在窗口内核对。快速开始中的 PowerShell 脚本用于默认账号。
-3. 调用 `gemini_web_accounts`，传入 `{"probe":true}` 检查就绪状态。检查不会启动浏览器。接着分别调用两次 `gemini_web_task_start`，无需等待前一个账号回答。
+3. 调用 `gemini_web_accounts`，传入 `{"probe":true}` 检查就绪状态。检查不会启动浏览器。两个账号都就绪后，调用一次 `gemini_web_batch_start` 即可并行提交。
 
 ```json
-{"account":"default","session_key":"review","prompt":"列出成本估算中容易遗漏的项目。"}
-```
-```json
-{"account":"account2","session_key":"review","prompt":"列出验证成本估算假设的方法。"}
+{
+  "tasks": [
+    {"id":"cost","account":"default","session_key":"review","prompt":"列出成本估算中容易遗漏的项目。"},
+    {"id":"check","account":"account2","session_key":"review","prompt":"列出验证成本估算假设的方法。"}
+  ],
+  "wait_seconds": 0
+}
 ```
 
-两个 `review` 会话相互独立。查询进度、取消任务、续聊、读取文件或确认研究时，继续传入原来的 `account`。每个批次或多阶段委派只在顶层指定一个账号。不同账号可并行调用，分别使用自己的队列和 `GEMINI_MAX_TABS` 上限。未知账号会在发送前被拒绝。进程中断后，请先检查对应账号的会话历史再决定是否重试。
+两个 `review` 会话相互独立。每个账号使用自己的队列和 `GEMINI_MAX_TABS` 上限。跨账号批次必须在每一项写明账号，省略顶层 `account`。依赖只能指向同账号中靠前的任务。单账号批次和委派仍可在顶层指定账号，也可以分别调用 `gemini_web_task_start`。
+
+- 用 `gemini_web_task_status` 传 `batch_id` 查看进度，再分别传各项的 `task_id` 读取完整回复。同一个 MCP 服务会按 ID 查找所属账号。忘了 ID 可以传 `{"all_accounts":true}` 查看各账号近期任务编号和进度，列表不含提示词和回复。
+- `gemini_web_task_cancel` 支持按任务或批次 ID 取消。显式传入 `account` 会将查询或取消限定到该账号。续聊、读取文件和确认研究仍需指定原账号。
+- 如果返回 `partial: true`，其他账号可能已经提交成功。请先核对各任务，避免整批重发。已完成的回复只保存在原 MCP 进程内。重启后可用原账号和 `session_key` 或 `conversation_url` 调用 `gemini_web_read_chat` 读取原对话的最新回复。
 
 需要自定义名称时，在 MCP 服务环境变量中设置 **GEMINI_ACCOUNTS**，例如 `work:9444:edge,study:9445:chrome`，再重载服务。此设置会替换额外的预设账号，保留 `default`。最多配置 7 个额外账号，名称以小写字母开头，可含小写字母、数字、下划线和连字符，长度不超过 32。端口取 1024–65535 且不能重复。省略最后一段时沿用默认账号选定的浏览器。未自定义时，额外端口从默认端口依次递增，超出范围的会跳过。
 
@@ -192,7 +201,7 @@ flowchart TB
 | `gemini_web_task_start` | **默认首选**：提交后台任务并立即返回 `task_id`（若在 `wait_seconds` 内完成则直接附带 `response`） | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `result_check`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
 | `gemini_web_delegate` | 根据目标制定分工计划，预览或执行协作任务 | `prompt`, `plan_only`, `policy`, `strategy`, `expected_strategy`, `max_calls`, `project_root`, `context_mode`, `context_files`, `git_diff`, `result_check` |
 | `gemini_web_batch_start` | 一次提交 2–10 项任务，可指定依赖和结果校验 | `tasks`, `wait_seconds` |
-| `gemini_web_task_status` | 轮询单项或整批进度，最长等待 25 秒，也可以列出近期任务 | `task_id` 或 `batch_id`, `wait_seconds` |
+| `gemini_web_task_status` | 轮询单项或整批进度，最长等待 25 秒，也可以列出近期任务 | `task_id` 或 `batch_id`, `wait_seconds`, `all_accounts` |
 | `gemini_web_task_cancel` | 取消单项或整个批次 | `task_id` 或 `batch_id` |
 | `gemini_web_ask` | 提问入口（默认 `mode: "task"` 走非阻塞后台任务模式；仅显式传 `mode: "sync"` 时单次阻塞等待） | 同上 + `mode`（`task` 默认 / `sync`） |
 | `gemini_web_list_chats` | 按关键词检索侧边栏历史对话与当前作用域 `session_key` | `project_root`, `keyword`, `limit` |

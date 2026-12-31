@@ -1,65 +1,28 @@
+import { openClient } from "../test-support/stdio-client.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { createInterface } from "node:readline";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { validateSafeFilePath, validateSafeScreenshotPath } from "../context-packer.mjs";
 import { validateSafeAssetDir } from "../asset-extractor.mjs";
 import { accountCatalog } from "../accounts.mjs";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { randomUUID } from "node:crypto";
 
-async function start(t, config = "work:49762,study:49763") {
+async function start(t, config = "work:49762,study:49763", overrides = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "collab-accounts-"));
   const sessions = path.join(home, "sessions.json");
   const root = path.join(home, ".gemini", "collab-accounts");
   fs.writeFileSync(sessions, JSON.stringify({ same: { conversation_url: "https://gemini.google.com/app/main" } }));
-  const proc = spawn(process.execPath, [fileURLToPath(new URL("../index.mjs", import.meta.url))], {
-    windowsHide: true, stdio: ["pipe", "pipe", "inherit"],
-    env: { ...process.env, HOME: home, USERPROFILE: home, GEMINI_ACCOUNTS: config,
-      GEMINI_BROWSER_PORT: "49761", GEMINI_BROWSER: "edge", GEMINI_EDGE_SESSIONS_FILE: sessions,
-      GEMINI_BROWSER_PROFILE: path.join(home, "default"), GEMINI_METRICS_FILE: path.join(home, "metrics.json") },
-  });
-  const pending = new Map(), progress = [];
+  const client = await openClient({ ...process.env, HOME: home, USERPROFILE: home, GEMINI_ACCOUNTS: config,
+    GEMINI_BROWSER_PORT: "49761", GEMINI_BROWSER: "edge", GEMINI_EDGE_SESSIONS_FILE: sessions,
+    GEMINI_BROWSER_PROFILE: path.join(home, "default"), GEMINI_METRICS_FILE: path.join(home, "metrics.json"), ...overrides });
   t.after(async () => {
-    const closed = once(proc, "exit");
-    proc.stdin.end();
-    const timer = setTimeout(() => proc.kill(), 12000);
-    if (proc.exitCode === null && !proc.signalCode) await closed;
-    clearTimeout(timer);
-    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
-    assert.equal(proc.exitCode, 0);
+    try { await client.close(); }
+    finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 }); }
   });
-  createInterface({ input: proc.stdout }).on("line", line => {
-    const m = JSON.parse(line);
-    if (m.method === "notifications/progress") progress.push(m.params);
-    else pending.get(m.id)?.(m);
-  });
-  let seq = 0;
-  function request(method, params) {
-    const id = ++seq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("timeout " + method)), 30000);
-      pending.set(id, m => {
-        clearTimeout(timer);
-        pending.delete(id);
-        if (m.error) reject(new Error(m.error.message));
-        else resolve(m.result);
-      });
-      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
-  }
-  await request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "accounts", version: "1" } });
-  proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-  async function call(tool, args = {}, progressToken) {
-    const res = await request("tools/call", { name: "gemini_web_" + tool, arguments: args, _meta: { progressToken } });
-    const result = JSON.parse(res.content[0].text);
-    assert.equal(!!res.isError, result.ok === false);
-    return result;
-  }
-  return { root, sessions, progress, call, request };
+  return { root, sessions, ...client };
 }
 
 test("account discovery and explicit routing isolate sessions, task IDs, cancellation and progress", async t => {
@@ -115,6 +78,106 @@ test("account discovery and explicit routing isolate sessions, task IDs, cancell
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(sessions))), ["same"]);
 });
 
+test("task IDs route follow-ups without reading a different account or leaking previews", async t => {
+  const { call } = await start(t);
+  const job = await call("task_start", { account: "work", prompt: "private-prompt", auto_launch: false, wait_seconds: 0 });
+  assert.ok(job.task_id);
+  const id = { task_id: job.task_id };
+  const result = await call("task_status", { ...id, wait_seconds: 3 });
+  assert.equal(result.task_id, job.task_id);
+  assert.equal(result.account, "work");
+  assert.equal((await call("task_status", { account: "default", ...id })).error, "TASK_NOT_FOUND");
+  assert.equal((await call("task_cancel", { account: "study", ...id })).error, "TASK_NOT_FOUND");
+  assert.equal((await call("task_cancel", id)).account, "work");
+  assert.deepEqual((await call("task_status")).tasks, []);
+  const all = await call("task_status", { all_accounts: true });
+  assert.deepEqual(all.tasks.map(x => [x.account, x.task_id]), [["work", job.task_id]]);
+  assert.doesNotMatch(JSON.stringify(all), /private-prompt|session_key|prompt_preview|conversation_url|"response"/);
+  for (const args of [{ all_accounts: "true" }, { all_accounts: true, ...id }, { account: "work", all_accounts: true }]) {
+    assert.equal((await call("task_status", args)).ok, false);
+  }
+  assert.equal((await call("task_cancel", { account: "work" })).ok, false);
+  assert.equal((await call("task_status", { task_id: "" })).ok, false);
+});
+
+test("strict MCP clients accept explicit account + cancel ID, but never two IDs", async t => {
+  const { request } = await start(t);
+  const { tools } = await request("tools/list", {});
+  const schema = name => tools.find(tool => tool.name === "gemini_web_" + name).inputSchema;
+  const validate = new AjvJsonSchemaValidator().getValidator(schema("task_cancel"));
+  for (const args of [{ account: "work", task_id: "t" }, { account: "study", batch_id: "b" }, { task_id: "t" }]) {
+    assert.equal(validate(args).valid, true);
+  }
+  assert.equal(validate({ account: "work" }).valid, false);
+  assert.equal(validate({ batch_id: "b", task_id: "t" }).valid, false);
+  for (const name of ["task_status", "task_cancel", "batch_start"]) {
+    assert.equal(schema(name).properties.account.default, undefined);
+  }
+  assert.deepEqual(schema("batch_start").properties.tasks.items.properties.account.enum, ["default", "work", "study"]);
+  assert.equal(schema("task_status").properties.all_accounts.type, "boolean");
+});
+
+test("multi-account batch preflights all items, preserves order and supports ID-only batch and task polling", async t => {
+  const { call, progress } = await start(t);
+  const tasks = ["work", "default", "study"].map((account, i) => ({
+    account, id: "item" + i, prompt: "private-" + i, auto_launch: false, session_key: "same",
+  }));
+  for (const patch of [{ account: "bad" }, { account: undefined }, { depends_on: ["item0"] },
+    { prompt: "" }, { project_root: "not-absolute" }, { result_check: "verified_review" }]) {
+    assert.equal((await call("batch_start", { tasks: [tasks[0], { ...tasks[1], ...patch }] })).ok, false);
+  }
+  assert.equal((await call("batch_start", { account: "work", tasks })).ok, false);
+  const all = () => call("task_status", { all_accounts: true });
+  assert.deepEqual((await all()).tasks, []);
+  const batch = await call("batch_start", { tasks }, "across");
+  assert.ok(batch.batch_id, JSON.stringify(batch));
+  assert.deepEqual(batch.tasks.map(x => [x.id, x.account]), tasks.map(x => [x.id, x.account]));
+  assert.ok(progress.length >= 3);
+  assert.deepEqual(progress.map(p => p.progress), progress.map((_, i) => i + 1));
+  assert.ok(progress.every(p => p.progressToken === "across" && /^(work|default|study) /.test(p.message)));
+  assert.doesNotMatch(JSON.stringify(batch), /private-|session_key|prompt_preview|conversation_url|"response"/);
+  const done = await call("task_status", { batch_id: batch.batch_id, wait_seconds: 4 });
+  assert.equal(done.counts.failed, 3);
+  assert.deepEqual(done.tasks.map(x => x.task_id), batch.tasks.map(x => x.task_id));
+  for (const item of done.tasks) {
+    const reply = await call("task_status", { task_id: item.task_id });
+    assert.equal(reply.account, item.account);
+    assert.equal(reply.batch_id, batch.batch_id);
+    assert.equal(reply.error, "EDGE_NOT_RUNNING");
+  }
+  assert.equal((await call("task_cancel", { batch_id: batch.batch_id })).tasks.length, 3);
+  const scoped = await call("task_status", { batch_id: batch.batch_id, account: "work" });
+  assert.equal(scoped.tasks.length, 1);
+  const single = await call("batch_start", { account: "study", tasks: tasks.slice(0, 2).map(({ account, ...rest }) => rest) });
+  assert.ok(single.batch_id);
+  assert.equal((await call("task_status", { batch_id: single.batch_id })).account, "study");
+  assert.equal((await all()).tasks.length, 5);
+});
+
+test("cold multi-account discovery recovers fragments, rejects duplicate IDs and never replays", async t => {
+  const { call, root } = await start(t);
+  const now = new Date().toISOString(), batch_id = "gwb_" + randomUUID();
+  for (const [i, name] of ["work", "study"].entries()) {
+    const dir = path.join(root, name, "edge", "sessions.json.tasks");
+    fs.mkdirSync(dir, { recursive: true });
+    for (const task_id of ["gw_duplicate_123456", "gw_partial_" + (100000 + i)]) {
+      const marker = { task_id, pid: 2147483647, phase: "waiting", created_at: now, updated_at: now, started_at: now,
+        ...(task_id.includes("partial") && { batch_id, batch_size: 3, batch_index: i + 1 }) };
+      fs.writeFileSync(path.join(dir, task_id + ".json"), JSON.stringify(marker));
+    }
+  }
+  const recovered = await call("task_status", { batch_id });
+  assert.equal(recovered.partial, true);
+  assert.equal(recovered.ok, false);
+  assert.equal(recovered.status, "interrupted");
+  assert.deepEqual(recovered.tasks.map(t => t.account), ["work", "study"]);
+  for (const name of ["task_status", "task_cancel"]) {
+    assert.equal((await call(name, { task_id: "gw_duplicate_123456" })).error, "AMBIGUOUS_TASK_ID");
+  }
+  assert.equal((await call("task_status", { task_id: "gw_partial_100000" })).account, "work");
+  assert.ok((await call("task_status", { all_accounts: true })).tasks.every(t => t.status === "interrupted"));
+});
+
 test("aliases have unique local ports, fixed brands and bounded names", () => {
   const parse = config => accountCatalog(9333, "edge", config);
   assert.deepEqual(parse("office:9444:chrome").accounts[1], { account: "office", browser: "chrome", port: 9444 });
@@ -126,6 +189,15 @@ test("aliases have unique local ports, fixed brands and bounded names", () => {
     assert.deepEqual(catalog.accounts.map(a => a.account), ["default"]);
     assert.ok(!JSON.stringify(catalog).includes("secret"));
   }
+});
+
+test("a default Edge executable does not override an explicitly named Chrome worker", async t => {
+  const { call } = await start(t, "other:49762:chrome,same:49763:edge", { GEMINI_BROWSER_PATH: process.execPath });
+  const same = await call("status", { account: "same" });
+  assert.equal(same.edge_executable, process.execPath);
+  const other = await call("status", { account: "other" });
+  assert.equal(other.selected_browser, "chrome");
+  assert.notEqual(other.edge_executable, process.execPath);
 });
 
 test("interruption rejects the in-flight IPC call and never replays on default", async t => {

@@ -5,29 +5,19 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
+import { openClient } from "../server/test-support/stdio-client.mjs";
 
 const { chromium } = createRequire(new URL("../server/package.json", import.meta.url))("playwright-core");
 
-// Cross the real loopback CDP + PID/profile checks. No Google login or network
-// needed. Both editors must submit BEFORE either fake model can respond.
-test("two account workers concurrently send and resume the same session key in separate Edge profiles", {
+const edgeTest = {
   skip: process.env.TEST_EDGE !== "1" || process.platform !== "win32", timeout: 90000,
-}, async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "collab-dual-edge-"));
+};
+
+async function launchProfiles(home, names, contexts) {
   const root = path.join(home, ".gemini", "collab-accounts");
-  const names = ["work", "study"];
-  const contexts = [];
-  const original = { ...process.env };
-  let router;
-  t.after(async () => {
-    await router?.close();
-    await Promise.all(contexts.map(c => c.close()));
-    process.env = original;
-    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
-  });
   const ports = [];
   for (const account of names) {
-    const profile = path.join(root, account, "edge", "profile");
+    const profile = account === "default" ? path.join(home, "primary") : path.join(root, account, "edge", "profile");
     const context = await chromium.launchPersistentContext(profile, {
       channel: "msedge", headless: true, serviceWorkers: "block",
       args: ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
@@ -57,6 +47,24 @@ test("two account workers concurrently send and resume the same session key in s
         };
       </script>` }));
   }
+  return ports;
+}
+
+// Cross the real loopback CDP + PID/profile checks. No Google login or network
+// needed. Both editors must submit BEFORE either fake model can respond.
+test("two account workers concurrently send and resume the same session key in separate Edge profiles", edgeTest, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "collab-dual-edge-"));
+  const names = ["work", "study"];
+  const contexts = [];
+  const original = { ...process.env };
+  let router;
+  t.after(async () => {
+    await router?.close();
+    await Promise.all(contexts.map(c => c.close()));
+    process.env = original;
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const ports = await launchProfiles(home, names, contexts);
   process.env.USERPROFILE = process.env.HOME = home;
   process.env.GEMINI_MAX_TABS = "1";
   for (const key of ["GEMINI_BROWSER_PROFILE", "GEMINI_EDGE_PROFILE", "GEMINI_EDGE_SESSIONS_FILE",
@@ -100,4 +108,73 @@ test("two account workers concurrently send and resume the same session key in s
   router = make([...ports].reverse());
   const wrong = await call("status", "work");
   assert.equal(wrong.error, "BROWSER_PROFILE_MISMATCH", JSON.stringify(wrong));
+  const quota = await call("quota", "work");
+  assert.equal(quota.ok, false);
+  assert.equal(quota.error, "BROWSER_PROFILE_MISMATCH");
+  assert.equal(quota.summary.running_accounts, 1);
+  assert.equal(quota.recommended_account, null);
+});
+
+test("one MCP batch sends on default and secondary concurrently, returns both replies by ID", edgeTest, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "collab-batch-edge-"));
+  const names = ["default", "second"], contexts = [];
+  let client;
+  t.after(async () => {
+    try { await client?.close(); }
+    finally {
+      await Promise.all(contexts.map(c => c.close()));
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+  const ports = await launchProfiles(home, names, contexts);
+  const env = { ...process.env, HOME: home, USERPROFILE: home, GEMINI_BROWSER: "edge",
+    GEMINI_BROWSER_PORT: String(ports[0]), GEMINI_BROWSER_PROFILE: path.join(home, "primary"),
+    GEMINI_EDGE_SESSIONS_FILE: path.join(home, "sessions.json"), GEMINI_MAX_TABS: "1",
+    GEMINI_ACCOUNTS: "second:" + ports[1], GEMINI_BROWSER_PATH: "", GEMINI_EDGE_PATH: "", GEMINI_METRICS_FILE: "" };
+  client = await openClient(env);
+  const { call } = client;
+  const login = contexts[1].pages()[0];
+  await login.goto("https://accounts.google.com/?code=fake-private");
+  const shot = path.join(home, "forbidden.png");
+  const status = await call("status", { account: "second", screenshot_path: shot });
+  assert.equal(status.state, "login_required");
+  assert.equal(status.open_gemini_tabs, 0);
+  assert.equal(fs.existsSync(shot), false);
+  assert.doesNotMatch(JSON.stringify(status), /fake-private/);
+  await login.goto("about:blank");
+  const tasks = names.map(account => ({
+    account, id: account, session_key: "shared", prompt: "only-" + account, auto_launch: false, timeout_seconds: 30,
+  }));
+  const batch = await call("batch_start", { tasks });
+  assert.ok(batch.batch_id, JSON.stringify(batch));
+  const pages = await Promise.all(contexts.map(async (context, i) => {
+    for (let attempt = 0; attempt < 250; attempt++) {
+      const page = context.pages().find(p => p.url().endsWith("/app/" + names[i]));
+      if (page) return page;
+      await delay(100);
+    }
+    assert.fail(JSON.stringify(await call("task_status", { batch_id: batch.batch_id })));
+  }));
+  const active = await call("task_status", { all_accounts: true });
+  assert.equal(active.tasks.filter(t => t.status === "running").length, 2);
+  for (const [i, page] of pages.entries()) {
+    assert.deepEqual(await page.evaluate(() => window.sent), ["only-" + names[i]]);
+  }
+  await Promise.all(pages.map(page => page.evaluate(() => window.respond())));
+  const done = await call("task_status", { batch_id: batch.batch_id, wait_seconds: 20 });
+  assert.equal(done.status, "completed", JSON.stringify(done));
+  assert.equal(done.counts.completed, 2);
+  assert.doesNotMatch(JSON.stringify(done), /only-|reply-/);
+  for (const [i, item] of done.tasks.entries()) {
+    const reply = await call("task_status", { task_id: item.task_id });
+    assert.equal(reply.account, names[i]);
+    assert.equal(reply.response, "reply-" + names[i]);
+    assert.equal(reply.conversation_url, "https://gemini.google.com/app/" + names[i]);
+  }
+  await client.close();
+  client = await openClient(env);
+  for (const account of names) {
+    const resumed = await client.call("read_chat", { account, session_key: "shared" });
+    assert.equal(resumed.response, "reply-" + account);
+  }
 });

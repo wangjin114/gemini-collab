@@ -76,6 +76,7 @@ import {
   queueSummary,
   recoverInterruptedTasks,
   serializeTask,
+  taskRefs,
   subscribeTaskProgress,
   updateTask,
   upsertSession,
@@ -582,7 +583,16 @@ export async function handleQuota({ refresh = false } = {}) {
     by_model: snap.models,
     research_completed: snap.research?.completed_reports ?? 0,
   };
-  const { browser } = await ensureEdgeConnected(false);
+  let browser;
+  try {
+    ({ browser } = await ensureEdgeConnected(false));
+  } catch (err) {
+    // Distinguish a live but unverified endpoint from an offline account.
+    const ver = await fetchCdpVersion();
+    return { ok: false, error: requestError(err, "QUOTA_UNAVAILABLE"),
+      browser_running: Boolean(ver?._isSupportedBrowser), ready: false, logged_in: null,
+      state: "connection_failed", quota: null, cached: false, ...taskMetrics(), metrics_summary: metricsSummary };
+  }
   if (!browser) {
     return {
       ok: true,
@@ -705,7 +715,7 @@ export async function handleStatus({ screenshot_path } = {}) {
   }
   const pages = browser?.contexts()[0]?.pages().filter((p) => !p.isClosed()) || [];
   const geminiPages = pages.filter((p) => Boolean(geminiPath(p.url())));
-  const selected = await selectStatusPage(geminiPages);
+  const selected = await selectStatusPage(pages);
   if (!selected) {
     return {
       ok: true,
@@ -726,7 +736,7 @@ export async function handleStatus({ screenshot_path } = {}) {
 
   const { page: geminiPage, state: pageState } = selected;
   let savedScreenshot = null;
-  if (resolvedShot) {
+  if (resolvedShot && !selected.redirect && geminiPath(geminiPage.url())) {
     validateSafeScreenshotPath(resolvedShot);
     fs.mkdirSync(path.dirname(resolvedShot), { recursive: true });
     validateSafeScreenshotPath(resolvedShot);
@@ -850,19 +860,24 @@ async function batchStatus(tasks, seconds, onProgress) {
   return summarizeBatch(tasks);
 }
 
-export async function handleBatchStart(args = {}, run = runSessionRequest, onProgress = null) {
-  let prepared;
+async function prepareBatch(args) {
   try {
     const invalid = validateBatch(args);
     if (invalid) return invalid;
-    prepared = await Promise.all(args.tasks.map(async ({ id, depends_on = [], result_check, ...item }) => ({
+    const prepared = await Promise.all(args.tasks.map(async ({ id, depends_on = [], result_check, ...item }) => ({
       meta: { item_id: id, depends_on, result_check },
       request: await prepareRequest(item),
     })));
+    return { prepared };
   } catch (err) {
     return { ok: false, error: requestError(err, "INVALID_BATCH") };
   }
-  return dispatchPrepared(prepared, args.wait_seconds, run, undefined, onProgress);
+}
+
+export async function handleBatchStart(args = {}, run = runSessionRequest, onProgress = null) {
+  const result = await prepareBatch(args);
+  if (!result.prepared) return result;
+  return dispatchPrepared(result.prepared, args.wait_seconds, run, undefined, onProgress);
 }
 
 export async function handleDelegate(args = {}, run = runSessionRequest, onProgress = null) {
@@ -895,14 +910,14 @@ export async function handleDelegate(args = {}, run = runSessionRequest, onProgr
 
 async function dispatchPrepared(prepared, waitSeconds, run, snapshot, onProgress = null) {
   const tasks = [];
-  const batchId = prepared.length > 1 ? "gwb_" + randomUUID() : null;
+  const batchId = prepared[0].meta.batch_id ?? (prepared.length > 1 ? "gwb_" + randomUUID() : null);
   try {
     // No await between capacity check, creating every marker and dispatching
     // to the shared queue. Roll back a partial reservation before any send.
     const { waiting, max_waiting } = tabQueue.stats;
     if (waiting + prepared.length > max_waiting) return { ok: false, error: "QUEUE_FULL" };
     for (const { request, meta } of prepared) {
-      const group = batchId ? { batch_id: batchId, batch_index: tasks.length + 1, batch_size: prepared.length } : {};
+      const group = batchId && !meta.batch_id ? { batch_id: batchId, batch_index: tasks.length + 1, batch_size: prepared.length } : {};
       tasks.push(createQueuedTask(request, { ...meta, ...group }));
     }
   } catch (err) {
@@ -1546,7 +1561,7 @@ const delegateInput = delegationSchema(COMMON_TASK_PROPERTIES);
 const planDelegation = delegationPlanner(delegateInput);
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "4.2.0" },
+  { name: "gemini-edge-mcp", version: "4.3.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -1591,10 +1606,10 @@ function createProgressReporter(token, notify) {
 }
 
 const catalog = accountCatalog(EDGE_PORT, resolveBrowserAndProfile().brand || "edge");
-const router = new AccountRouter(catalog, callLocalTool);
+const router = new AccountRouter(catalog, callLocalTool, prepareBatch);
 const accountProperty = {
-  type: "string", enum: catalog.accounts.map(a => a.account), default: "default",
-  description: "Isolated Gemini account. Use the same account for follow-up calls, task polling, cancellation and research. Omit for the original profile.",
+  type: "string", enum: catalog.accounts.map(a => a.account),
+  description: "Isolated profile. Omit for the default on sends, or to resolve a task/batch ID. An explicit account always restricts the operation to that profile.",
 };
 const accountsTool = {
   name: "gemini_web_accounts",
@@ -1733,9 +1748,9 @@ const localTools = [
     },
     {
       name: "gemini_web_batch_start",
-      description: "Queue 2–10 tasks. Give each a unique id. depends_on accepts earlier IDs and gates execution without copying responses. Poll batch_id for progress, task_id for a reply.",
+      description: "Queue 2–10 tasks. For parallel accounts set account on every item and omit the top-level account. Dependencies must be earlier items on the same account. Poll batch_id for progress and each task_id for its reply.",
       annotations: { title: "Start Gemini Task Batch", ...SEND_ANNOTATIONS },
-      inputSchema: batchInput,
+      inputSchema: batchSchema({ ...COMMON_TASK_PROPERTIES, account: accountProperty }),
     },
     {
       name: "gemini_web_ask",
@@ -1776,14 +1791,15 @@ const localTools = [
     {
       name: "gemini_web_task_status",
       description:
-        "Poll task_id for a reply or batch_id for summaries (wait_seconds up to 25s). Omit both IDs to list recent tasks. During reconnecting keep polling. On RECONNECT_FAILED check Gemini history before retrying.",
+        "Poll task_id for a reply or batch_id for summaries. Omit account to resolve ID ownership in this MCP server. Without IDs list one profile, or use all_accounts:true for a privacy-filtered list. Keep polling during reconnecting. Never resubmit on a missed lookup.",
       annotations: { title: "Poll Gemini Task Status", ...READ_ONLY_ANNOTATIONS },
       inputSchema: {
         type: "object",
         additionalProperties: false,
         properties: {
-          task_id: { type: "string" },
-          batch_id: { type: "string" },
+          task_id: { type: "string", minLength: 1 },
+          batch_id: { type: "string", minLength: 1 },
+          all_accounts: { type: "boolean", description: "List task IDs and progress across profiles. Do not combine with account or an ID." },
           wait_seconds: { type: "integer", default: 0, minimum: 0, maximum: 25 },
         },
       },
@@ -1791,7 +1807,7 @@ const localTools = [
     {
       name: "gemini_web_task_cancel",
       description:
-        "Pass either task_id or batch_id. Remove queued tasks and request cancellation of running work.",
+        "Pass either task_id or batch_id. Omit account to resolve the owner or cancel an entire multi-account batch. An explicit account limits cancellation to that profile.",
       annotations: {
         title: "Cancel Gemini Task",
         readOnlyHint: false,
@@ -1802,10 +1818,15 @@ const localTools = [
       inputSchema: {
         type: "object",
         additionalProperties: false,
-        minProperties: 1, maxProperties: 1,
+        // Avoid top-level oneOf, which some MCP hosts reject on registration.
+        minProperties: 1, maxProperties: 2,
+        dependencies: {
+          account: { minProperties: 2 },
+          task_id: { properties: { batch_id: false } },
+        },
         properties: {
-          task_id: { type: "string" },
-          batch_id: { type: "string" },
+          task_id: { type: "string", minLength: 1 },
+          batch_id: { type: "string", minLength: 1 },
         },
       },
     },
@@ -1935,7 +1956,12 @@ async function callLocalTool(name, args, token, notify) {
   const onProgress = createProgressReporter(token, notify);
   try {
     let result;
-    if (name === researchTool.name) {
+    // Private parent/worker messages. The public handler accepts only listed tools.
+    if (name === "internal:task_refs") {
+      return { ok: true, tasks: taskRefs(args) };
+    } else if (name === "internal:batch_part") {
+      return await dispatchPrepared(args.prepared, args.wait_seconds, runSessionRequest, undefined, onProgress);
+    } else if (name === researchTool.name) {
       if (!validResearchRequest(args)) {
         result = { ok: false, error: "INVALID_RESEARCH_REQUEST" };
       } else {

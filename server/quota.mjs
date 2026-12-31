@@ -396,8 +396,13 @@ export function buildQuotaReport(accounts = []) {
     ),
   };
 
+  const failed = enriched.filter(a => a.ok === false);
   const report = {
-    ok: true,
+    ok: failed.length === 0 || failed.length < enriched.length,
+    ...(failed.length && failed.length === enriched.length && {
+      error: failed.length === 1 ? failed[0].error : "QUOTA_UNAVAILABLE",
+    }),
+    ...(failed.length > 0 && failed.length < enriched.length && { partial: true }),
     generated_at: new Date().toISOString(),
     recommended_account: recommended?.account || null,
     recommendation_reason: recommendationReason,

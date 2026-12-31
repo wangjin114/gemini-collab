@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.2.0"><img src="https://img.shields.io/badge/v4.2.0-111827?style=flat-square&labelColor=090D16" alt="v4.2.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.3.0"><img src="https://img.shields.io/badge/v4.3.0-111827?style=flat-square&labelColor=090D16" alt="v4.3.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
   <a href="#reference"><img src="https://img.shields.io/badge/18%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="18 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v4.2.0** adds live multi-account Gemini quota visualization (`gemini_web_quota`) from `gemini.google.com/usage` with headroom recommendations & HTML dashboard export, plus full Gemini Lumi UI (`Neon High`, segmented Chat/Task buttons, delayed top-bar hydration, and `CONSENT_REQUIRED` detection) support. [See all changes](./CHANGELOG.md).
+> **v4.3.0** runs one batch across multiple Gemini profiles and finds replies by task ID. [Run two accounts together](#run-two-accounts-together).
 
 <br />
 
@@ -103,18 +103,27 @@ Run gemini_web_doctor to verify my Gemini Collab Chrome/Edge connection, login s
 
 ## Run two accounts together
 
+Version 4.3.0 adds per-item accounts in a single batch and ID lookup across profiles within the same MCP server. On v4.1 and v4.2, make separate task calls and pass the original account when polling.
+
 1. Call `gemini_web_accounts` with `{}`. The standard ports are 9333 for `default` and 9334–9336 for `account2`, `account3` and `account4`. An omitted `account` keeps the original profile and session file.
 2. Call `gemini_web_launch` with `{"account":"account2"}`. Sign in to the second Google account in that window. Keep one identity per profile. The alias identifies the browser profile, so check the signed-in identity yourself. The PowerShell launcher in Quick Start opens the default profile.
-3. Use `gemini_web_accounts` with `{"probe":true}` to check readiness without launching browsers. Then issue these two independent `gemini_web_task_start` calls without waiting for the first answer.
+3. Use `gemini_web_accounts` with `{"probe":true}` to check readiness without launching browsers. Once both accounts are ready, call `gemini_web_batch_start` once to run both tasks concurrently.
 
 ```json
-{"account":"default","session_key":"review","prompt":"Check the reasoning behind this estimate."}
-```
-```json
-{"account":"account2","session_key":"review","prompt":"List assumptions to test in a cost estimate."}
+{
+  "tasks": [
+    {"id":"cost","account":"default","session_key":"review","prompt":"Check the reasoning behind this estimate."},
+    {"id":"check","account":"account2","session_key":"review","prompt":"List assumptions to test in a cost estimate."}
+  ],
+  "wait_seconds": 0
+}
 ```
 
-Keep the same `account` when polling or cancelling by ID, continuing a session, reading an artifact or confirming research. Each batch and delegation uses one top-level account. Separate calls can run in parallel, each with its own queue and `GEMINI_MAX_TABS` limit. Unknown accounts fail without sending. On interruption, inspect that account's history before retrying.
+The two `review` sessions are independent. Each account has its own queue and `GEMINI_MAX_TABS` limit. For a multi-account batch specify an account on every item and omit the top-level account. Dependencies must refer to earlier items on the same account. Single-account batches and delegations still accept a top-level account. Separate `gemini_web_task_start` calls also work.
+
+- Poll `gemini_web_task_status` with the batch ID for progress, then each task ID for its full reply. The same MCP server resolves ownership by ID. To find a lost ID, pass `{"all_accounts":true}` for recent IDs and progress without prompts or replies.
+- Use `gemini_web_task_cancel` with either ID. An explicit `account` limits polling or cancellation to that profile. Keep using the original account when continuing a session, reading an artifact or confirming research.
+- When `partial: true`, check individual tasks before retrying. Other accounts may already have submitted their prompts. Completed replies live in the original MCP process. After a restart use `gemini_web_read_chat` with the original account and its `session_key` or `conversation_url` to read the latest reply in that chat.
 
 Optional **GEMINI_ACCOUNTS** replaces the extra slots. Set it in the MCP server environment, for example `work:9444:edge,study:9445:chrome`, then reload the server. Use up to seven unique lowercase aliases (letter first, then letters, digits, underscores or hyphens, 32 characters maximum) and distinct ports 1024–65535. Omit the last field to inherit the resolved browser. Without a custom list, extra ports follow the configured default port when available.
 
@@ -192,7 +201,7 @@ flowchart TB
 | `gemini_web_task_start` | **Default entry point**: queue a background task and return `task_id` (or `response` immediately if completed within `wait_seconds`) | `prompt`, `preset`, `custom_template`, `project_root`, `context_files`, `context_mode`, `context_budget_chars`, `git_diff`, `attachments`, `result_check`, `session_key`, `routing_mode`, `ui_mode`, `model`, `thinking_level`, `fallback_model`, `timeout_seconds`, `dedicated_tab`, `wait_seconds`, `priority`, `queue_timeout_seconds` |
 | `gemini_web_delegate` | Plan or run a goal with automatic delegation | `prompt`, `plan_only`, `policy`, `strategy`, `expected_strategy`, `max_calls`, `project_root`, `context_mode`, `context_files`, `git_diff`, `result_check` |
 | `gemini_web_batch_start` | Queue 2–10 tasks with optional dependencies and result checks | `tasks`, `wait_seconds` |
-| `gemini_web_task_status` | Poll a task or a batch for up to 25 seconds, or list recent tasks | `task_id` or `batch_id`, `wait_seconds` |
+| `gemini_web_task_status` | Poll a task or a batch for up to 25 seconds, or list recent tasks | `task_id` or `batch_id`, `wait_seconds`, `all_accounts` |
 | `gemini_web_task_cancel` | Cancel an item or a whole batch | `task_id` or `batch_id` |
 | `gemini_web_ask` | Prompt helper (defaults to `mode: "task"` background task mode; pass `mode: "sync"` only for single-call blocking) | Same as above + `mode` (`task` default / `sync`) |
 | `gemini_web_list_chats` | Search sidebar history + scoped `session_key` entries | `project_root`, `keyword`, `limit` |

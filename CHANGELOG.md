@@ -2,6 +2,12 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [4.3.0] - 2026-12-31
+
+- Run a single batch across profiles by specifying `account` on every task. Validate the batch before dispatch, allow dependencies within each profile, and merge ordered progress and cancellation without copying replies between accounts.
+- Resolve task and batch IDs across account workers within the same server. Use `gemini_web_task_status` with `all_accounts: true` to locate recent tasks without exposing prompts or replies. Explicit account filters stay strict. Interrupted tasks are never automatically replayed.
+- Fix cancellation validation for named accounts, guard against inherited browser paths of the wrong brand, recognize sign-in redirects without taking screenshots, and surface profile mismatches in quota reports.
+
 ## [4.2.0] - 2026-12-29
 
 - Add `gemini_web_quota` (18th annotated MCP tool) and `server/quota.mjs` to fetch official real-time Gemini Web usage limits (5-hour rolling block & weekly ceiling percentages, reset times, and plan tier) from `gemini.google.com/usage` across one or all running accounts concurrently without launching closed browsers. Includes a 60-second in-memory cache with `refresh: true`, headroom scoring & account recommendation, Unicode bar chart (`visual_summary`), and optional zero-dependency HTML dashboard export (`output_html`) with strict path/symlink/sensitive-directory guards (`validateSafeHtmlPath`) and atomic writes.

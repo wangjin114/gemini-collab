@@ -89,22 +89,33 @@ export function passesResultCheck(check, result) {
 
 // Keep full responses and potentially sensitive context details behind an
 // individual task lookup. Batch polling is bounded regardless of reply size.
-export function summarizeBatch(tasks) {
+export function batchTotals(items) {
   const counts = { queued: 0, running: 0, completed: 0, failed: 0, login_required: 0, skipped: 0, cancelled: 0 };
+  for (const t of items) counts[t.status] = (counts[t.status] || 0) + 1;
+  const status = counts.running || counts.queued ? "running"
+    : counts.interrupted ? "interrupted"
+    : counts.failed || counts.login_required ? "failed"
+    : counts.cancelled ? "cancelled"
+    : counts.skipped ? "failed" : "completed";
+  return { ok: status !== "failed" && status !== "interrupted", status, counts };
+}
+
+export function summarizeBatch(tasks) {
+  const totals = batchTotals(tasks);
   if (tasks[0].status === "interrupted") {
     const { batch_id, batch_size } = tasks[0];
     return {
       ok: false, batch_id, batch_size, status: "interrupted", partial: tasks.length < batch_size,
-      counts: { ...counts, interrupted: tasks.length },
+      counts: totals.counts,
       tasks: tasks.map(({ task_id, batch_index, phase, status, error, started_at }) =>
         ({ task_id, batch_index, phase, status, error, started_at })),
       message: "Only interrupted items are available. Check the original chats before retrying. No automatic replay.",
     };
   }
   const items = tasks.map(t => {
-    counts[t.status]++;
     return {
       id: t.item_id, task_id: t.task_id, depends_on: t.depends_on,
+      ...(t.batch_size > tasks.length && { batch_index: t.batch_index }),
       status: t.status, phase: t.phase, started_at: t.started_at,
       queue_position: t.queue_position, wait_reason: t.wait_reason ?? null,
       response_chars: t.response_chars, error: t.error, result_check: t.result_check,
@@ -112,11 +123,9 @@ export function summarizeBatch(tasks) {
       patch_warning: t.details?.patch_warning,
     };
   });
-  const status = counts.running || counts.queued ? "running"
-    : counts.failed || counts.login_required ? "failed"
-    : counts.cancelled ? "cancelled"
-    : counts.skipped ? "failed" : "completed";
   const workflow = tasks[0].strategy
     ? { strategy: tasks[0].strategy, final_task_id: tasks.at(-1).task_id } : {};
-  return { ok: status !== "failed", batch_id: tasks[0].batch_id, ...workflow, status, counts, tasks: items };
+  const { batch_id, batch_size } = tasks[0];
+  return { ...totals, batch_id, ...workflow, tasks: items,
+    ...(batch_size > tasks.length && { batch_size, partial: true }) };
 }

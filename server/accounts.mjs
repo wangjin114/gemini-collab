@@ -1,9 +1,11 @@
 import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { validateSafeHtmlPath } from "./context-packer.mjs";
 import { buildQuotaReport, writeQuotaDashboardHtml } from "./quota.mjs";
+import { batchTotals } from "./batch.mjs";
 
 // Names select fixed profiles, never arbitrary paths, endpoints or credentials.
 const base = path.join(os.homedir(), ".gemini", "collab-accounts");
@@ -143,13 +145,32 @@ function startWorker(env, remove) {
   };
 }
 
+// Merge only the bounded batch summaries. Replies stay in the owning process
+// until a caller asks for one specific task. Never retry a missing fragment.
+function mergeBatch(batch_id, batch_size, parts) {
+  const tasks = [], errors = [];
+  for (const { account, result } of parts) {
+    if (!result.tasks) errors.push({ account, error: result.error });
+    else for (const task of result.tasks) tasks.push({ ...task, account });
+  }
+  tasks.sort((a, b) => a.batch_index - b.batch_index);
+  const summary = { ...batchTotals(tasks), batch_id, batch_size, tasks };
+  if (errors.length || tasks.length !== batch_size) {
+    return { ...summary, ok: false, partial: true, error: "BATCH_INCOMPLETE", errors,
+      status: summary.status === "completed" ? "failed" : summary.status,
+      message: "Some account results are unavailable. Check the listed tasks and original chats before retrying." };
+  }
+  return summary;
+}
+
 export class AccountRouter {
   #workers = new Map();
   #stopped = false;
 
-  constructor(catalog, local) {
+  constructor(catalog, local, prepareBatch) {
     this.catalog = catalog;
     this.local = local;
+    this.prepareBatch = prepareBatch;
   }
 
   async #run(entry, name, args, token, notify) {
@@ -174,7 +195,116 @@ export class AccountRouter {
     return worker.call(name, args, token, notify);
   }
 
+  async #runParts(groups, name, token, notify) {
+    // Each process counts from one. MCP progress must increase across the
+    // entire request, even when several profiles report progress together.
+    let seq = 0;
+    return Promise.all(groups.map(async ({ entry, args }) => {
+      const { account } = entry;
+      const report = notify && (event => notify({
+        ...event, params: { ...event.params, progress: ++seq, message: account + " " + event.params.message },
+      }));
+      const result = await this.#run(entry, name, args, token, report);
+      return { account, result };
+    }));
+  }
+
+  async #startBatch(input, token, notify) {
+    if (input.account !== undefined || input.tasks.some(t => typeof t?.account !== "string")) return fail("INVALID_BATCH");
+    if (!this.catalog.ok) return fail("INVALID_ACCOUNT_CONFIG");
+    const entries = input.tasks.map(t => this.catalog.accounts.find(a => a.account === t.account));
+    if (entries.includes(undefined)) return fail("UNKNOWN_ACCOUNT");
+    const tasks = input.tasks.map(({ account, ...task }) => task);
+    const checked = await this.prepareBatch({ ...input, tasks });
+    if (!checked.prepared) return checked;
+    const owners = new Map(tasks.map((t, i) => [t.id, entries[i]]));
+    const groups = new Map();
+    const batch_id = "gwb_" + randomUUID();
+    for (const [index, item] of checked.prepared.entries()) {
+      const entry = entries[index];
+      if (item.meta.depends_on.some(id => owners.get(id) !== entry)) return fail("CROSS_ACCOUNT_DEPENDENCY");
+      if (!groups.has(entry)) {
+        if (entry.account !== "default") {
+          try { accountEnv(entry); } catch { return fail("UNSAFE_ACCOUNT_STORAGE"); }
+        }
+        groups.set(entry, []);
+      }
+      Object.assign(item.meta, { batch_id, batch_index: index + 1, batch_size: tasks.length });
+      groups.get(entry).push(item);
+    }
+    // Complete schema, project, dependency and storage checks before dispatch.
+    // Runtime failures on one browser must not resend another account's work.
+    const parts = await this.#runParts([...groups].map(([entry, prepared]) => ({
+      entry, args: { prepared, wait_seconds: input.wait_seconds },
+    })), "internal:batch_part", token, notify);
+    if (parts.length === 1) return { ...parts[0].result, account: parts[0].account };
+    return mergeBatch(batch_id, tasks.length, parts);
+  }
+
+  async #tasks(name, input, token, notify) {
+    const { account, task_id, batch_id, all_accounts = false, ...options } = input;
+    const cancel = name === "gemini_web_task_cancel";
+    const id = task_id !== undefined ? task_id : batch_id;
+    const hasId = id !== undefined;
+    if (task_id !== undefined && batch_id !== undefined) return fail("AMBIGUOUS_TASK_ID");
+    if ((hasId && (typeof id !== "string" || !id.trim())) ||
+        (cancel && (!hasId || input.all_accounts !== undefined)) ||
+        typeof all_accounts !== "boolean" || (all_accounts && (account !== undefined || hasId)) ||
+        Object.keys(options).some(k => cancel || k !== "wait_seconds")) return fail("INVALID_TASK_REQUEST");
+    const args = { task_id, batch_id, ...options };
+    if (account !== undefined || (!hasId && !all_accounts)) {
+      const entry = this.catalog.accounts.find(a => a.account === (account === undefined ? "default" : account));
+      if (!entry) return fail(this.catalog.ok ? "UNKNOWN_ACCOUNT" : "INVALID_ACCOUNT_CONFIG");
+      const result = await this.#run(entry, name, args, token, notify);
+      return account === undefined ? result : { ...result, account };
+    }
+    // Discover ownership using IDs only, never by sending cancel or fetching
+    // reply bodies speculatively. Inactive profiles may have recovery markers.
+    const refs = await Promise.all(this.catalog.accounts.map(async entry => {
+      if (entry.account !== "default" && !this.#workers.has(entry.account)) {
+        try {
+          if (!fs.existsSync(accountEnv(entry).GEMINI_EDGE_SESSIONS_FILE + ".tasks")) return { entry, tasks: [] };
+        } catch { return { entry, error: "UNSAFE_ACCOUNT_STORAGE" }; }
+      }
+      const result = await this.#run(entry, "internal:task_refs", { task_id, batch_id });
+      return { entry, tasks: result.tasks, error: result.error };
+    }));
+    const matches = refs.filter(r => r.tasks?.length);
+    const errors = refs.filter(r => r.error).map(r => ({ account: r.entry.account, error: r.error }));
+    if (all_accounts) {
+      const tasks = matches.flatMap(r => r.tasks.map(t => ({ ...t, account: r.entry.account })));
+      tasks.sort((a, b) => b.created_at.localeCompare(a.created_at));
+      return { ok: true, tasks, running_count: tasks.filter(t => t.status === "running").length,
+        queued_count: tasks.filter(t => t.status === "queued").length, ...(errors.length && { partial: true, errors }),
+        ...(!this.catalog.ok && { config_warning: "INVALID_ACCOUNT_CONFIG" }) };
+    }
+    if (!matches.length) return { ...fail(task_id ? "TASK_NOT_FOUND" : "BATCH_NOT_FOUND"),
+      ...(errors.length && { errors }),
+      message: "No matching task in this MCP server. Check the original server or read the original account's chat using session_key or conversation_url. Do not resend automatically." };
+    if (task_id && matches.length !== 1) return fail("AMBIGUOUS_TASK_ID");
+    if (matches.length === 1) {
+      const { entry } = matches[0];
+      const result = await this.#run(entry, name, args, token, notify);
+      if (batch_id && result.partial && result.status !== "interrupted") {
+        return mergeBatch(batch_id, result.batch_size, [{ account: entry.account, result }]);
+      }
+      return { ...result, account: entry.account };
+    }
+    const size = matches[0].tasks[0].batch_size;
+    const items = matches.flatMap(r => r.tasks);
+    if (items.some(t => t.batch_size !== size) || new Set(items.map(t => t.batch_index)).size !== items.length) {
+      return fail("AMBIGUOUS_TASK_ID");
+    }
+    const parts = await this.#runParts(matches.map(({ entry }) => ({ entry, args })), name, token, notify);
+    return mergeBatch(batch_id, size, parts);
+  }
+
   async call(name, input, token, notify) {
+    if (name === "gemini_web_task_status" || name === "gemini_web_task_cancel") {
+      return this.#tasks(name, input, token, notify);
+    }
+    if (name === "gemini_web_batch_start" && Array.isArray(input.tasks) &&
+        input.tasks.some(t => t?.account !== undefined)) return this.#startBatch(input, token, notify);
     if (name === "gemini_web_accounts") {
       if (Object.keys(input).some(k => k !== "probe") ||
           (input.probe !== undefined && typeof input.probe !== "boolean")) return fail("INVALID_ACCOUNT_REQUEST");
@@ -182,7 +312,7 @@ export class AccountRouter {
       const accounts = await Promise.all(this.catalog.accounts.map(async entry => {
         const state = await this.#run(entry, "gemini_web_status", {});
         return {
-          ...entry, ready: state.ready === true, logged_in: state.logged_in ?? null,
+          ...entry, ready: state.ready === true, state: state.state, logged_in: state.logged_in ?? null,
           browser_running: state.browser_running ?? null, error: state.error,
           running_tasks: state.running_tasks, queued_tasks: state.queued_tasks,
         };

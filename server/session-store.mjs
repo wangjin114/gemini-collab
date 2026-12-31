@@ -280,6 +280,14 @@ export function getTask(taskId) {
   return tasks.get(taskId) || null;
 }
 
+// The router needs ownership and progress, never previews, URLs or replies.
+export function taskRefs({ task_id, batch_id } = {}) {
+  const matches = task_id ? [getTask(task_id)].filter(Boolean)
+    : batch_id ? getBatch(batch_id) : Array.from(tasks.values());
+  return matches.map(({ task_id, batch_id, batch_index, batch_size, status, phase, created_at, response_chars }) =>
+    ({ task_id, batch_id, batch_index, batch_size, status, phase, created_at, response_chars }));
+}
+
 export function serializeTask(t, { includeResponse = true, includeDetails = true } = {}) {
   if (!t) return null;
   const out = {

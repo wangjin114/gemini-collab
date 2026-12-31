@@ -92,6 +92,21 @@ test("doctor can skip loading tabs but never bypasses a login prompt", async () 
   assert.equal((await edge.inspectDoctorPages([login, ready])).logged_in, false);
 });
 
+test("status identifies redirected sign-in pages without reading or returning credentials", async () => {
+  const page = url => ({ url: () => url, isClosed: () => false });
+  for (const [host, state] of [["accounts.google.com", "login_required"], ["consent.google.com", "login_required"],
+    ["sorry.google.com", "verification_required"]]) {
+    const redirected = page("https://" + host + "/?code=private");
+    const picked = await edge.inspectDoctorPages([redirected]);
+    assert.equal(picked?.state, state);
+    assert.equal(picked.logged_in, false);
+    assert.doesNotMatch(JSON.stringify(picked), /private/);
+    const ready = { ...page(home), title: async () => "", evaluate: async () => ({ hasEditor: true }) };
+    assert.equal((await edge.selectStatusPage([redirected, ready])).page, ready);
+  }
+  assert.equal(await edge.inspectDoctorPages([page("https://accounts.google.com.example.invalid")]), null);
+});
+
 test("doctor retries only loading pages, refreshes the tab list and bounds the wait", async () => {
   const page = data => ({ url: () => home, title: async () => "", isClosed: () => false,
     evaluate: async () => data });
