@@ -7,6 +7,7 @@ All notable changes to **Gemini Collab** are documented in this file.
 - Run a single batch across profiles by specifying `account` on every task. Validate the batch before dispatch, allow dependencies within each profile, and merge ordered progress and cancellation without copying replies between accounts.
 - Resolve task and batch IDs across account workers within the same server. Use `gemini_web_task_status` with `all_accounts: true` to locate recent tasks without exposing prompts or replies. Explicit account filters stay strict. Interrupted tasks are never automatically replayed.
 - Fix cancellation validation for named accounts, guard against inherited browser paths of the wrong brand, recognize sign-in redirects without taking screenshots, and surface profile mismatches in quota reports.
+- On Windows, verify that the loopback listener still has the same owner after checking its profile. Allow up to 25 seconds for cold startup and retry only transient ownership checks. Reject mismatched profiles immediately.
 
 ## [4.2.0] - 2026-12-29
 

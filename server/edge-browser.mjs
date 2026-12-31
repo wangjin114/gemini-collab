@@ -332,27 +332,15 @@ export async function launchDedicatedEdge(
   });
   child.unref();
 
-  const deadline = Date.now() + 15000;
-  while (Date.now() < deadline) {
-    const ver = await fetchCdpVersion();
-    if (ver) {
-      if (!ver._isSupportedBrowser) {
-        throw new Error(
-          `Port ${EDGE_PORT} responded with unsupported browser "${ver.Browser}". Pick another loopback port.`
-        );
-      }
-      verifiedEndpoint(ver, brand);
-      return {
-        launched: true,
-        already_running: false,
-        browser_brand: ver._browserBrand || brand,
-        profile_dir: profileDir,
-        version: ver,
-        edgeExe: executable,
-      };
-    }
-    await sleep(400);
-  }
+  const ver = await waitForLaunchedBrowser(fetchCdpVersion, v => verifiedEndpoint(v, brand));
+  if (ver) return {
+    launched: true,
+    already_running: false,
+    browser_brand: ver._browserBrand || brand,
+    profile_dir: profileDir,
+    version: ver,
+    edgeExe: executable,
+  };
 
   const profileHeld = detectProfileHolderOnWindows(profileDir);
   if (profileHeld) {
@@ -362,8 +350,31 @@ export async function launchDedicatedEdge(
   }
 
   throw new Error(
-    `Dedicated ${brand || "browser"} launched (${executable}) but CDP on ${CDP_BASE} did not become ready within 15s.`
+    `Dedicated ${brand || "browser"} launched (${executable}) but CDP on ${CDP_BASE} did not become ready within 25s.`
   );
+}
+
+export async function waitForLaunchedBrowser(probe, verify, pause = sleep) {
+  const deadline = Date.now() + 25000;
+  let pending;
+  while (Date.now() < deadline) {
+    const ver = await probe();
+    if (ver) {
+      if (!ver._isSupportedBrowser) throw new Error("UNSUPPORTED_BROWSER");
+      try {
+        verify(ver);
+        return ver;
+      } catch (err) {
+        // CDP can respond before Windows publishes process information.
+        // Only retry this read-only check. Never retry a profile mismatch.
+        if (!err.message?.startsWith("BROWSER_PROFILE_UNVERIFIED:")) throw err;
+        pending = err;
+      }
+    }
+    await pause(400);
+  }
+  if (pending) throw pending;
+  return null;
 }
 
 function verifiedEndpoint(ver, preferred = BROWSER_PREFERENCE) {

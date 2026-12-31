@@ -92,6 +92,30 @@ test("doctor can skip loading tabs but never bypasses a login prompt", async () 
   assert.equal((await edge.inspectDoctorPages([login, ready])).logged_in, false);
 });
 
+test("Windows listener discovery requires a single loopback TCP listener for the exact account port", async () => {
+  const { windowsListenerPid } = await import("../browser-safety.mjs");
+  const row = " TCP    127.0.0.1:9334    0.0.0.0:0    LISTENING   52";
+  const extra = "TCP 127.0.0.1:9334 127.0.0.1:51020 ESTABLISHED 52";
+  assert.equal(windowsListenerPid([extra, row, row.replace("9334", "19334")].join("\r\n"), 9334), "52");
+  for (const value of [extra, row.replace("9334", "9333"), row.replace("127.0.0.1", "0.0.0.0"),
+    row.replace("52", "0"), row.replace("52", "5x"), row + "\n" + row.replace("127.0.0.1", "[::1]")]) {
+    assert.throws(() => windowsListenerPid(value, 9334));
+  }
+});
+
+test("cold launch retries an unverified profile but never a mismatch", async () => {
+  for (const [message, retry] of [["BROWSER_PROFILE_UNVERIFIED: checking", true],
+    ["BROWSER_PROFILE_MISMATCH", false], ["BROWSER_BRAND_MISMATCH", false]]) {
+    let probes = 0;
+    const run = () => edge.waitForLaunchedBrowser(async () => ({ _isSupportedBrowser: true }), () => {
+      if (++probes === 1) throw new Error(message);
+    }, async () => {});
+    if (retry) assert.ok(await run());
+    else await assert.rejects(run, new RegExp(message));
+    assert.equal(probes, retry ? 2 : 1);
+  }
+});
+
 test("status identifies redirected sign-in pages without reading or returning credentials", async () => {
   const page = url => ({ url: () => url, isClosed: () => false });
   for (const [host, state] of [["accounts.google.com", "login_required"], ["consent.google.com", "login_required"],

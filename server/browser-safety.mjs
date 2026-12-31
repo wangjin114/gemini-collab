@@ -50,6 +50,17 @@ export function profileMatches(actual, expected) {
   } catch { return false; }
 }
 
+// Avoid loading the NetTCPIP PowerShell module once per concurrent profile.
+// Reject ambiguous bindings, including IPv6 and wildcard listeners.
+export function windowsListenerPid(output, port) {
+  const rows = output.split(/\r?\n/).map(line => line.trim().split(/\s+/))
+    .filter(([protocol, local, , state]) =>
+      protocol === "TCP" && local?.endsWith(":" + port) && state === "LISTENING");
+  if (rows.length !== 1 || rows[0][1] !== "127.0.0.1:" + port ||
+      rows[0].length !== 5 || !/^[1-9]\d*$/.test(rows[0][4])) throw new Error("UNVERIFIED_LISTENER");
+  return rows[0][4];
+}
+
 // Read only the profile and executable of the listener. Never return its command line.
 export function verifyProfile(port, brand, override) {
   const expected = override || path.join(os.homedir(), ".gemini", brand + "-gemini-profile");
@@ -58,23 +69,24 @@ export function verifyProfile(port, brand, override) {
   }
   let actual;
   const run = (cmd, args) => execFileSync(cmd, args, {
-    encoding: "utf8", windowsHide: true, timeout: 8000, stdio: ["ignore", "pipe", "ignore"],
+    encoding: "utf8", windowsHide: true, timeout: 10000, stdio: ["ignore", "pipe", "ignore"],
   }).trim();
   try {
     if (process.platform === "win32") {
+      const listener = () => windowsListenerPid(run(path.join(process.env.SystemRoot, "System32", "netstat.exe"), ["-ano"]), port);
+      const pid = listener();
       const exe = brand === "edge" ? "msedge.exe" : "chrome.exe";
       const script = [
         "$ErrorActionPreference='Stop'",
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8",
-        "$listeners=@(Get-NetTCPConnection -State Listen -LocalPort " + port + ")",
-        "if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1') { exit 1 }",
-        "$p=Get-CimInstance Win32_Process -Filter ('ProcessId='+$listeners[0].OwningProcess)",
-        "if ($p.Name -ne '" + exe + "') { exit 1 }",
-        String.raw`$m=[regex]::Matches($p.CommandLine,'(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir="([^"]+)"|--user-data-dir=([^\s"]+))(?=\s|$)')`,
+        "$p=@(([wmisearcher]\"SELECT Name,CommandLine FROM Win32_Process WHERE ProcessId=" + pid + "\").Get())",
+        "if ($p.Count -ne 1 -or $p[0].Name -ne '" + exe + "') { exit 1 }",
+        String.raw`$m=[regex]::Matches([string]$p[0].CommandLine,'(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir="([^"]+)"|--user-data-dir=([^\s"]+))(?=\s|$)')`,
         "if ($m.Count -ne 1) { exit 1 }",
         "($m[0].Groups[1].Value + $m[0].Groups[2].Value + $m[0].Groups[3].Value)",
       ].join("; ");
       actual = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
+      if (listener() !== pid) throw new Error("LISTENER_CHANGED");
     } else {
       const pid = run("lsof", ["-nP", "-t", "-iTCP@127.0.0.1:" + port, "-sTCP:LISTEN"]);
       if (!/^\d+$/.test(pid)) throw new Error();
