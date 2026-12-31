@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.3.0"><img src="https://img.shields.io/badge/v4.3.0-111827?style=flat-square&labelColor=090D16" alt="v4.3.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.3.1"><img src="https://img.shields.io/badge/v4.3.1-111827?style=flat-square&labelColor=090D16" alt="v4.3.1" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome 和 Edge" /></a>
   <a href="#技术参考"><img src="https://img.shields.io/badge/18%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="18 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v4.3.0** 支持一次提交多个账号的任务、按任务 ID 取回回复和跨账号查找任务。[查看双账号示例](#同时使用两个账号)
+> **v4.3.1** 修复了冷启动读会话提前返回空正文的问题，支持 Windows 宿主允许脱离作业时让专用浏览器在 MCP 重载后继续存活，并支持重启后跨账号反查已完成任务与批次 ID。[查看双账号示例](#同时使用两个账号)
 
 <br />
 
@@ -103,7 +103,7 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugin
 
 ## 同时使用两个账号
 
-从 v4.3.0 起支持在同一批次内指定多个账号，并在当前 MCP 服务中按 ID 查找任务。v4.1 和 v4.2 需要分别启动任务并在查询时传入原账号。
+从 v4.3.0 起支持在同一批次内指定多个账号并按 ID 跨账号查找任务，v4.3.1 进一步补齐冷启动会话加载等待、Windows 作业脱离启动以及重启后的已完成任务与批次历史反查。v4.1 和 v4.2 需要分别启动任务并在查询时传入原账号。
 
 1. 调用 `gemini_web_accounts`，参数为 `{}`。默认提供 `default`、`account2`、`account3`、`account4`，依次使用 9333–9336 端口。省略 `account` 会沿用原来的浏览器配置和会话文件。
 2. 调用 `gemini_web_launch`，传入 `{"account":"account2"}`，在新窗口登录第二个 Google 账号。每个配置只登录一个账号。别名对应浏览器配置，登录身份需在窗口内核对。快速开始中的 PowerShell 脚本用于默认账号。

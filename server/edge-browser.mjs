@@ -2,12 +2,13 @@ import { randomUUID } from "node:crypto";
 import { TabLocks } from "./tab-locks.mjs";
 import { isAccountWorker } from "./accounts.mjs";
 import { chromium } from "playwright-core";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { geminiPath, requireGemini, isChat, verifyProfile } from "./browser-safety.mjs";
 import { attachStreamTelemetry } from "./stream-telemetry.mjs";
+import { spawnDetachedWindowsBrowser } from "./windows-process.mjs";
 export const EDGE_PORT = Number(
   process.env.GEMINI_BROWSER_PORT || process.env.GEMINI_EDGE_PORT || 9333
 );
@@ -325,12 +326,7 @@ export async function launchDedicatedEdge(
     url,
   ];
 
-  const child = spawn(executable, args, {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: false,
-  });
-  child.unref();
+  const launchedProc = await spawnDetachedWindowsBrowser(executable, args);
 
   const ver = await waitForLaunchedBrowser(fetchCdpVersion, v => verifiedEndpoint(v, brand));
   if (ver) return {
@@ -340,6 +336,8 @@ export async function launchDedicatedEdge(
     profile_dir: profileDir,
     version: ver,
     edgeExe: executable,
+    breakaway_requested: launchedProc.breakaway_requested,
+    in_any_job: launchedProc.in_any_job,
   };
 
   const profileHeld = detectProfileHolderOnWindows(profileDir);
@@ -735,6 +733,184 @@ export async function waitForEditorReady(page, timeoutMs = 8000) {
   } catch {
     return false;
   }
+}
+
+function isAuthGateUrl(url) {
+  let host = "";
+  try { host = new URL(url).hostname.toLowerCase(); } catch { host = ""; }
+  return (
+    host === "accounts.google.com" ||
+    host === "consent.google.com" ||
+    host === "sorry.google.com" ||
+    url.includes("/ServiceLogin") ||
+    url.includes("/v3/signin") ||
+    url.includes("/challenge/") ||
+    url.includes("/sorry/")
+  );
+}
+
+// Wait with one bounded deadline for a /app/<id> conversation to hydrate turns
+// (or generated images when requireImages is true) after cold navigation.
+// Prevents returning false ok:true with empty text before SPA history loads.
+export async function waitForChatHydrated(
+  page,
+  targetUrl,
+  { timeoutMs = 12000, requireImages = false, pause = sleep, nowFn = Date.now } = {}
+) {
+  const deadline = nowFn() + Math.max(0, Number(timeoutMs) || 0);
+  let prevSig = null;
+  let notFoundHits = 0;
+  let textOnlyImgHits = 0;
+  let lastSnap = null;
+
+  while (true) {
+    const currentUrl = page.url() || "";
+    if (isAuthGateUrl(currentUrl)) return { status: "auth_gate", snap: lastSnap };
+    requireGemini(currentUrl, targetUrl);
+
+    let snap;
+    try {
+      snap = await page.evaluate((selectors) => {
+        const isStyleVisible = (el) => {
+          if (!el) return false;
+          const style = window.getComputedStyle(el);
+          return style.visibility !== "hidden" && style.display !== "none";
+        };
+        const isVisible = (el) => {
+          if (!isStyleVisible(el)) return false;
+          const rect = el.getBoundingClientRect();
+          return rect.width !== 0 && rect.height !== 0;
+        };
+        const captchaFound = Boolean(
+          document.querySelector('iframe[src*="recaptcha"], iframe[src*="turnstile"], [id*="captcha" i]')
+        );
+        const signInLinks = Array.from(
+          document.querySelectorAll(
+            'a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/AccountChooser"], a[data-test-id="sidenav-error-action-link"]'
+          )
+        ).filter(isVisible);
+        const signInButtons = Array.from(document.querySelectorAll("button")).filter((el) => {
+          if (!isVisible(el)) return false;
+          const t = (el.innerText || "").trim();
+          return t === "登录" || t === "Sign in" || t === "登入";
+        });
+        const hasEditor = selectors.editors.some(sel => Array.from(document.querySelectorAll(sel)).some(isVisible));
+        const userCount = document.querySelectorAll(selectors.users).length;
+        const primaryResponses = Array.from(document.querySelectorAll(selectors.responses));
+        const responseEls = primaryResponses.length ? primaryResponses : Array.from(document.querySelectorAll(selectors.fallback));
+        const responseCount = responseEls.length;
+        const isGenerating = Boolean(
+          Array.from(document.querySelectorAll(selectors.stop)).find(isVisible) ||
+          Array.from(document.querySelectorAll(selectors.thinking)).find(isVisible)
+        );
+
+        let lastTextLen = 0;
+        let totalImgs = 0;
+        let loadedLargeImgs = 0;
+        let pendingImgs = 0;
+        const last = responseEls.at(-1);
+        if (last) {
+          const clone = last.cloneNode(true);
+          clone.querySelectorAll(
+            'button, mat-icon, svg, style, script, .thought-header, model-thoughts, .thoughts-container, [data-test-id="thoughts-content"], [data-testid="chat-thought-card"], [data-testid="spark-thinking-steps"], [data-testid="chat-turn-thinking"], [data-testid="thinking-dots-animation"], [data-testid="chat-response-action-bar"], [data-testid="response-language-live-region"]'
+          ).forEach(n => n.remove());
+          lastTextLen = (clone.textContent || "").trim().length;
+          for (const im of last.querySelectorAll("img")) {
+            if (!isStyleVisible(im)) continue;
+            if (!im.complete) {
+              // Newly mounted images often have a 0x0 box until decoded; keep them pending.
+              totalImgs++;
+              pendingImgs++;
+              continue;
+            }
+            if (!isVisible(im)) continue;
+            totalImgs++;
+            if ((im.naturalWidth || 0) >= 128 && (im.naturalHeight || 0) >= 128) {
+              loadedLargeImgs++;
+            }
+          }
+        }
+
+        let notFoundBanner = false;
+        if (userCount === 0 && responseCount === 0 && !isGenerating) {
+          const notFoundRx = /conversation\s+not\s+found|unable\s+to\s+load\s+(?:this\s+)?conversation|chat\s+not\s+found|couldn'?t\s+load\s+(?:this\s+)?conversation|找不到.{0,12}对话|无法加载.{0,12}对话|对话不存在|该对话.{0,12}删除/i;
+          for (const el of document.querySelectorAll('[role="alert"], [role="status"], [role="dialog"], mat-dialog-container, main, .error-message, .empty-state')) {
+            if (!isVisible(el)) continue;
+            if (notFoundRx.test((el.innerText || "").slice(0, 600))) {
+              notFoundBanner = true;
+              break;
+            }
+          }
+        }
+
+        return {
+          hasEditor,
+          isLoggedOut: signInLinks.length > 0 || signInButtons.length > 0,
+          captchaFound,
+          userCount,
+          responseCount,
+          lastTextLen,
+          isGenerating,
+          notFoundBanner,
+          totalImgs,
+          loadedLargeImgs,
+          pendingImgs,
+        };
+      }, domSelectors);
+    } catch (err) {
+      if (!/execution context was destroyed|navigation|cannot find context/i.test(String(err?.message ?? ""))) {
+        throw err;
+      }
+      const remaining = deadline - nowFn();
+      if (remaining <= 0) break;
+      await pause(Math.min(300, remaining));
+      continue;
+    }
+
+    lastSnap = snap;
+    if (snap.captchaFound || snap.isLoggedOut) return { status: "auth_gate", snap };
+    if (snap.notFoundBanner && snap.userCount === 0 && snap.responseCount === 0 && !snap.isGenerating) {
+      notFoundHits++;
+      if (notFoundHits >= 2) return { status: "not_found", snap };
+    } else {
+      notFoundHits = 0;
+    }
+
+    if (snap.isGenerating) return { status: "ready", snap };
+
+    if (requireImages) {
+      if (snap.responseCount > 0 && snap.loadedLargeImgs > 0 && snap.pendingImgs === 0) {
+        const sig = `${snap.userCount}:${snap.responseCount}:${snap.loadedLargeImgs}:${snap.totalImgs}`;
+        if (sig === prevSig) return { status: "ready", snap };
+        prevSig = sig;
+        textOnlyImgHits = 0;
+      } else if (snap.responseCount > 0 && snap.loadedLargeImgs === 0 && snap.pendingImgs === 0 && snap.lastTextLen > 0) {
+        textOnlyImgHits++;
+        if (textOnlyImgHits >= 2) return { status: "ready", snap };
+        prevSig = null;
+      } else {
+        prevSig = null;
+        textOnlyImgHits = 0;
+      }
+    } else if (snap.responseCount > 0 && (snap.lastTextLen > 0 || snap.loadedLargeImgs > 0)) {
+      const sig = `${snap.userCount}:${snap.responseCount}:${snap.lastTextLen}:${snap.loadedLargeImgs}`;
+      if (sig === prevSig) return { status: "ready", snap };
+      prevSig = sig;
+    } else {
+      prevSig = null;
+    }
+
+    const remaining = deadline - nowFn();
+    if (remaining <= 0) break;
+    await pause(Math.min(300, remaining));
+  }
+
+  if (lastSnap && (lastSnap.userCount > 0 || lastSnap.responseCount > 0 || lastSnap.isGenerating)) {
+    return { status: "ready", snap: lastSnap };
+  }
+  if (notFoundHits > 0) return { status: "not_found", snap: lastSnap };
+  if (isChat(targetUrl)) return { status: "timeout_empty", snap: lastSnap };
+  return { status: "ready", snap: lastSnap };
 }
 
 export async function inspectPageState(page) {

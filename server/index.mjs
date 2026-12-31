@@ -51,6 +51,7 @@ import {
   runDoctorDiagnostics,
   selectStatusPage,
   sleep,
+  waitForChatHydrated,
   waitForComposerControls,
   waitForEditorReady,
 } from "./edge-browser.mjs";
@@ -93,6 +94,7 @@ const REQUEST_ERRORS = new Set([
   "INVALID_RESULT_CHECK", "INVALID_SCREENSHOT_PATH", "INVALID_QUOTA_REQUEST", "INVALID_QUOTA_HTML_PATH", "QUOTA_UNAVAILABLE", "INVALID_BROWSER", "INVALID_PROFILE_DIR",
   "INVALID_ASSET_DIR", "INVALID_ASSET_PREFIX", "INVALID_READ_OPTIONS",
   "CANVAS_PANEL_NOT_OPEN", "CANVAS_ARTIFACT_MISMATCH", "CANVAS_ARTIFACT_IN_PROGRESS", "CANVAS_ARTIFACT_NOT_READY",
+  "CHAT_NOT_LOADED", "CHAT_NOT_FOUND",
   "NO_GENERATED_IMAGES", "NO_VALID_IMAGES_SAVED",
   "INVALID_PROJECT_ROOT", "PROJECT_CHANGED", "PROJECT_URL_CONFLICT", "RESERVED_SESSION_KEY",
   "INVALID_CONTEXT_OPTIONS", "DIFF_FAILED",
@@ -792,6 +794,17 @@ async function handleLaunch({ url, browser: requestedBrowser } = {}) {
       ok: true,
       launched_new_process: launchInfo.launched,
       already_running: launchInfo.already_running,
+      ...(launchInfo.launched && process.platform === "win32" && typeof launchInfo.breakaway_requested === "boolean"
+        ? {
+            breakaway_requested: launchInfo.breakaway_requested,
+            ...(launchInfo.breakaway_requested === false && launchInfo.in_any_job === true
+              ? {
+                  lifecycle_note:
+                    "Host job object disallowed breakaway; this browser may exit if the MCP host restarts. Run scripts/launch-gemini-browser.ps1 externally to keep it alive across reloads.",
+                }
+              : {}),
+          }
+        : {}),
       browser_brand: launchInfo.browser_brand,
       browser_version: launchInfo.version?.Browser,
       cdp_endpoint: CDP_BASE,
@@ -1311,11 +1324,24 @@ export async function handleReadChat({
     });
     if (research_report === true) return await readResearchReport(lease.page, targetUrl);
     if (canvas_artifact === true) return await readCanvasArtifact(lease.page, targetUrl);
-    if (targetUrl) {
+    let hydration = null;
+    if (isChat(targetUrl)) {
+      hydration = await waitForChatHydrated(lease.page, targetUrl, {
+        timeoutMs: lease.navigated ? 12000 : 3500,
+      });
+    } else if (targetUrl) {
       await waitForEditorReady(lease.page, 6000);
     }
     const state = await inspectPageState(lease.page);
     if (!state.ready) {
+      if (hydration?.status === "not_found" && state.state === "loading_or_unrecognized") {
+        return {
+          ok: false,
+          error: "CHAT_NOT_FOUND",
+          conversation_url: lease.page.url(),
+          message: "Conversation could not be loaded or does not exist in this account.",
+        };
+      }
       return {
         ok: false,
         error: state.state.toUpperCase(),
@@ -1323,6 +1349,25 @@ export async function handleReadChat({
       };
     }
     requireGemini(lease.page.url(), targetUrl);
+    if (hydration?.status === "not_found") {
+      return {
+        ok: false,
+        error: "CHAT_NOT_FOUND",
+        conversation_url: lease.page.url(),
+        message: "Conversation could not be loaded or does not exist in this account.",
+      };
+    }
+    if (hydration?.status === "timeout_empty") {
+      return {
+        ok: false,
+        error: "CHAT_NOT_LOADED",
+        conversation_url: lease.page.url(),
+        active_model: state.active_model,
+        response_count: 0,
+        is_generating: false,
+        message: "Conversation turns did not finish loading in time. Retry gemini_web_read_chat without resending.",
+      };
+    }
     const clampedTurns = Math.min(Math.max(Number(max_turns) || 1, 1), 20);
     const data = await extractTurns(lease.page, { maxTurns: clampedTurns });
     requireGemini(lease.page.url(), targetUrl);
@@ -1365,7 +1410,40 @@ async function handleSaveAssets({
   let lease;
   try {
     lease = await acquireGeminiTab(browser, { targetUrl: targetUrl || undefined, readOnly: true });
-    if (targetUrl && lease.navigated) {
+    if (isChat(targetUrl)) {
+      const hydration = await waitForChatHydrated(lease.page, targetUrl, {
+        timeoutMs: lease.navigated ? 12000 : 3500,
+        requireImages: true,
+      });
+      if (hydration.status === "auth_gate") {
+        const state = await inspectPageState(lease.page);
+        return {
+          ok: false,
+          error: state.ready ? "LOGIN_REQUIRED" : state.state.toUpperCase(),
+          ...stripInternalFields(state),
+        };
+      }
+      if (hydration.status === "not_found") {
+        return {
+          ok: false,
+          error: "CHAT_NOT_FOUND",
+          conversation_url: lease.page.url(),
+          message: "Conversation could not be loaded or does not exist in this account.",
+        };
+      }
+      if (hydration.status === "timeout_empty") {
+        const state = await inspectPageState(lease.page);
+        if (!state.ready && state.state !== "loading_or_unrecognized") {
+          return { ok: false, error: state.state.toUpperCase(), conversation_url: lease.page.url() };
+        }
+        return {
+          ok: false,
+          error: "CHAT_NOT_LOADED",
+          conversation_url: lease.page.url(),
+          message: "Conversation turns did not finish loading in time. Retry gemini_web_save_assets without resending.",
+        };
+      }
+    } else if (targetUrl && lease.navigated) {
       await waitForEditorReady(lease.page, 6000);
     }
     return await saveTurnImages(lease.page, targetUrl, { output_dir, max_images, prefix });
@@ -1561,7 +1639,7 @@ const delegateInput = delegationSchema(COMMON_TASK_PROPERTIES);
 const planDelegation = delegationPlanner(delegateInput);
 
 const server = new Server(
-  { name: "gemini-edge-mcp", version: "4.3.0" },
+  { name: "gemini-edge-mcp", version: "4.3.1" },
   { capabilities: { tools: {} } }
 );
 

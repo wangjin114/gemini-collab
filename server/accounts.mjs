@@ -6,6 +6,7 @@ import path from "node:path";
 import { validateSafeHtmlPath } from "./context-packer.mjs";
 import { buildQuotaReport, writeQuotaDashboardHtml } from "./quota.mjs";
 import { batchTotals } from "./batch.mjs";
+import { hasCandidateDiskTask } from "./task-recovery.mjs";
 
 // Names select fixed profiles, never arbitrary paths, endpoints or credentials.
 const base = path.join(os.homedir(), ".gemini", "collab-accounts");
@@ -69,7 +70,7 @@ function accountEnv({ account, port, browser }) {
     const target = canonical(value.trim());
     if (within(root, target) || within(target, root)) throw new Error();
   }
-  for (const p of [sessions, metrics, sessions + ".tasks", sessions + ".lock", metrics + ".lock"]) {
+  for (const p of [sessions, metrics, sessions + ".tasks", sessions + ".history", sessions + ".lock", metrics + ".lock"]) {
     const st = fs.lstatSync(p, { throwIfNoEntry: false });
     if (st && (st.isSymbolicLink() || (p.endsWith(".json") && (!st.isFile() || st.nlink !== 1)))) throw new Error();
   }
@@ -259,11 +260,13 @@ export class AccountRouter {
       return account === undefined ? result : { ...result, account };
     }
     // Discover ownership using IDs only, never by sending cancel or fetching
-    // reply bodies speculatively. Inactive profiles may have recovery markers.
+    // reply bodies speculatively. Inactive profiles may have recovery markers or terminal history.
     const refs = await Promise.all(this.catalog.accounts.map(async entry => {
       if (entry.account !== "default" && !this.#workers.has(entry.account)) {
         try {
-          if (!fs.existsSync(accountEnv(entry).GEMINI_EDGE_SESSIONS_FILE + ".tasks")) return { entry, tasks: [] };
+          if (!hasCandidateDiskTask(accountEnv(entry).GEMINI_EDGE_SESSIONS_FILE, { task_id, batch_id })) {
+            return { entry, tasks: [] };
+          }
         } catch { return { entry, error: "UNSAFE_ACCOUNT_STORAGE" }; }
       }
       const result = await this.#run(entry, "internal:task_refs", { task_id, batch_id });

@@ -101,31 +101,50 @@ export function batchTotals(items) {
 }
 
 export function summarizeBatch(tasks) {
-  const totals = batchTotals(tasks);
-  if (tasks[0].status === "interrupted") {
-    const { batch_id, batch_size } = tasks[0];
+  const ordered = [...tasks].sort((a, b) => (a.batch_index ?? 0) - (b.batch_index ?? 0));
+  const totals = batchTotals(ordered);
+  const allInterrupted = ordered.every(t => t.status === "interrupted");
+  const hasInterrupted = ordered.some(t => t.status === "interrupted");
+  const hasHistory = ordered.some(t => t.recovered_from_history);
+  if (allInterrupted) {
+    const { batch_id, batch_size } = ordered[0];
     return {
-      ok: false, batch_id, batch_size, status: "interrupted", partial: tasks.length < batch_size,
+      ok: false, batch_id, batch_size, status: "interrupted", partial: ordered.length < batch_size,
       counts: totals.counts,
-      tasks: tasks.map(({ task_id, batch_index, phase, status, error, started_at }) =>
+      tasks: ordered.map(({ task_id, batch_index, phase, status, error, started_at }) =>
         ({ task_id, batch_index, phase, status, error, started_at })),
       message: "Only interrupted items are available. Check the original chats before retrying. No automatic replay.",
     };
   }
-  const items = tasks.map(t => {
+  const includeIndex = ordered[0].batch_size > ordered.length || hasInterrupted || hasHistory;
+  const items = ordered.map(t => {
     return {
-      id: t.item_id, task_id: t.task_id, depends_on: t.depends_on,
-      ...(t.batch_size > tasks.length && { batch_index: t.batch_index }),
+      ...(t.item_id !== undefined && { id: t.item_id }),
+      task_id: t.task_id,
+      ...(t.depends_on !== undefined && { depends_on: t.depends_on }),
+      ...(includeIndex && t.batch_index != null && { batch_index: t.batch_index }),
       status: t.status, phase: t.phase, started_at: t.started_at,
       queue_position: t.queue_position, wait_reason: t.wait_reason ?? null,
       response_chars: t.response_chars, error: t.error, result_check: t.result_check,
+      ...(t.recovered_from_history && { recovered_from_history: true, response_cached: false }),
       session_warning: t.details?.session_warning, review_warning: t.details?.review_warning,
       patch_warning: t.details?.patch_warning,
     };
   });
-  const workflow = tasks[0].strategy
-    ? { strategy: tasks[0].strategy, final_task_id: tasks.at(-1).task_id } : {};
-  const { batch_id, batch_size } = tasks[0];
-  return { ...totals, batch_id, ...workflow, tasks: items,
-    ...(batch_size > tasks.length && { batch_size, partial: true }) };
+  const workflow = ordered[0].strategy
+    ? { strategy: ordered[0].strategy, final_task_id: ordered.at(-1).task_id } : {};
+  const { batch_id, batch_size } = ordered[0];
+  return {
+    ...totals, batch_id, ...workflow, tasks: items,
+    ...(batch_size > ordered.length && { batch_size, partial: true }),
+    ...(hasInterrupted && {
+      batch_size,
+      message: "Some items were interrupted when the previous server exited. Check the listed tasks and original chats before retrying. No automatic replay.",
+    }),
+    ...(!hasInterrupted && hasHistory && {
+      batch_size,
+      recovered_from_history: true,
+      message: "Batch finished in a previous MCP process. Poll individual task_id values for conversation_url/session_key and read via gemini_web_read_chat without resending.",
+    }),
+  };
 }

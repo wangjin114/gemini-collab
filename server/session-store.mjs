@@ -40,8 +40,31 @@ function notifyTaskListeners(task) {
 
 export function recoverInterruptedTasks() {
   try {
+    for (const item of recovery.history(MAX_TASKS_RETAINED)) {
+      if (!tasks.has(item.task_id)) {
+        const msg = item.conversation_url || item.session_key
+          ? "Task finished in a previous MCP process. Reply text is not cached on disk. Call gemini_web_read_chat on this account with conversation_url or session_key without resending."
+          : "Task finished in a previous MCP process. Reply text is not cached on disk. Check this account's chat history before retrying. Do not resend automatically.";
+        tasks.set(item.task_id, {
+          ...item,
+          started_ms: Date.parse(item.created_at),
+          finished_ms: Date.parse(item.finished_at || item.updated_at),
+          response: null,
+          response_cached: false,
+          recovered_from_history: true,
+          prompt_preview: "",
+          queue_position: null,
+          message: msg,
+        });
+      }
+    }
     for (const item of recovery.interrupted(MAX_TASKS_RETAINED)) {
-      if (!tasks.has(item.task_id)) tasks.set(item.task_id, {
+      if (tasks.has(item.task_id)) {
+        // Terminal receipt won a crash-window collision; remove stale active marker.
+        try { recovery.finish(item.task_id); } catch {}
+        continue;
+      }
+      tasks.set(item.task_id, {
         ...item, started_ms: Date.parse(item.created_at), finished_ms: Date.parse(item.updated_at),
         response: "", response_chars: 0, queue_position: null,
       });
@@ -252,8 +275,14 @@ export function updateTask(taskId, patch) {
   }
   if (t.track) {
     try {
-      if (t.finished_ms != null) recovery.finish(t.task_id);
-      else if (patch.phase) recovery.save(t);
+      if (t.finished_ms != null) {
+        // Persist terminal receipt BEFORE deleting the active marker so a crash
+        // between the two operations never drops the task across restarts.
+        recovery.saveHistory(t, MAX_TASKS_RETAINED);
+        recovery.finish(t.task_id);
+      } else if (patch.phase) {
+        recovery.save(t);
+      }
     } catch {
       t.recovery_warning = "TASK_RECOVERY_WRITE_FAILED";
     }
@@ -273,7 +302,9 @@ export function discardReservation(task) {
 
 export function getBatch(batchId) {
   if (typeof batchId !== "string" || !batchId) return [];
-  return Array.from(tasks.values()).filter(t => t.batch_id === batchId);
+  return Array.from(tasks.values())
+    .filter(t => t.batch_id === batchId)
+    .sort((a, b) => (a.batch_index ?? 0) - (b.batch_index ?? 0));
 }
 
 export function getTask(taskId) {
@@ -326,12 +357,13 @@ export function serializeTask(t, { includeResponse = true, includeDetails = true
     slow_response: Boolean(t.slow_response),
     wait_reason: t.wait_reason ?? null,
     ...(t.stream_diagnostics ? { stream_diagnostics: t.stream_diagnostics } : {}),
+    ...(t.recovered_from_history ? { recovered_from_history: true, response_cached: false } : {}),
     error: t.error,
     message: t.message,
   };
   if (includeDetails) Object.assign(out, t.details);
   if (includeResponse) {
-    out.response = t.response;
+    out.response = t.recovered_from_history ? null : t.response;
   }
   return out;
 }

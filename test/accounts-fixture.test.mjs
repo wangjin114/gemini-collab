@@ -25,12 +25,24 @@ async function launchProfiles(home, names, contexts) {
     });
     contexts.push(context);
     ports.push(Number(fs.readFileSync(path.join(profile, "DevToolsActivePort"), "utf8").split("\n")[0]));
-    await context.route("**/*", route => route.fulfill({ contentType: "text/html", body: `<!doctype html>
+    await context.route("**/*", route => {
+      const reqUrl = route.request().url();
+      const delayedChat = reqUrl.includes("/app/delayed-" + account);
+      const missingChat = reqUrl.includes("/app/missing-" + account);
+      return route.fulfill({ contentType: "text/html", body: `<!doctype html>
       <div data-testid="remy-plan-pill"></div>
       <rich-textarea><div class="ql-editor" contenteditable="true"><p><br></p></div></rich-textarea>
       <button class="send-button">Send</button>
+      ${missingChat ? '<div role="alert">Unable to load conversation</div>' : ""}
       <script>
         window.sent = [];
+        ${delayedChat ? `setTimeout(() => {
+          const u = document.createElement("user-query");
+          u.innerText = "cold-prompt-${account}";
+          const r = document.createElement("model-response");
+          r.innerText = "cold-hydrated-${account}";
+          document.body.append(u, r);
+        }, 900);` : ""}
         document.querySelector("button").onclick = () => {
           const editor = document.querySelector(".ql-editor");
           window.sent.push(editor.innerText);
@@ -45,7 +57,8 @@ async function launchProfiles(home, names, contexts) {
             document.body.append(response);
           };
         };
-      </script>` }));
+      </script>` });
+    });
   }
   return ports;
 }
@@ -173,8 +186,41 @@ test("one MCP batch sends on default and secondary concurrently, returns both re
   }
   await client.close();
   client = await openClient(env);
+  // 1) Completed multi-account batch and individual task IDs remain discoverable after MCP restart
+  const persistedBatch = await client.call("task_status", { batch_id: batch.batch_id });
+  assert.equal(persistedBatch.ok, true, JSON.stringify(persistedBatch));
+  assert.equal(persistedBatch.status, "completed");
+  assert.equal(persistedBatch.counts.completed, 2);
+  assert.deepEqual(persistedBatch.tasks.map(t => t.account), names);
+  for (const [i, item] of done.tasks.entries()) {
+    const recovered = await client.call("task_status", { task_id: item.task_id });
+    assert.equal(recovered.ok, true, JSON.stringify(recovered));
+    assert.equal(recovered.account, names[i]);
+    assert.equal(recovered.status, "completed");
+    assert.equal(recovered.recovered_from_history, true);
+    assert.equal(recovered.response_cached, false);
+    assert.equal(recovered.response, null);
+    assert.equal(recovered.conversation_url, "https://gemini.google.com/app/" + names[i]);
+    assert.equal(recovered.session_key, "shared");
+  }
+  // 2) Resume original open chats by session_key
   for (const account of names) {
     const resumed = await client.call("read_chat", { account, session_key: "shared" });
     assert.equal(resumed.response, "reply-" + account);
   }
+  // 3) Cold-start navigation where editor mounts immediately and turns hydrate 900ms later
+  const coldReads = await Promise.all(names.map(account =>
+    client.call("read_chat", { account, conversation_url: "https://gemini.google.com/app/delayed-" + account })
+  ));
+  for (const [i, res] of coldReads.entries()) {
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.response, "cold-hydrated-" + names[i]);
+    assert.equal(res.response_count, 1);
+  }
+  // 4) Missing conversation banner fails fast with CHAT_NOT_FOUND
+  const missing = await client.call("read_chat", {
+    account: "second", conversation_url: "https://gemini.google.com/app/missing-second",
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error, "CHAT_NOT_FOUND");
 });

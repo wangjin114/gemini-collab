@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.3.0"><img src="https://img.shields.io/badge/v4.3.0-111827?style=flat-square&labelColor=090D16" alt="v4.3.0" /></a>
+  <a href="https://github.com/wangjin114/gemini-collab/releases/tag/v4.3.1"><img src="https://img.shields.io/badge/v4.3.1-111827?style=flat-square&labelColor=090D16" alt="v4.3.1" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Chrome%20·%20Edge-111827?style=flat-square&labelColor=090D16" alt="Chrome and Edge" /></a>
   <a href="#reference"><img src="https://img.shields.io/badge/18%20MCP%20Tools-111827?style=flat-square&labelColor=090D16" alt="18 MCP Tools" /></a>
   <a href="./server/test"><img src="https://img.shields.io/badge/Regression%20Tests-111827?style=flat-square&labelColor=090D16" alt="Regression Tests" /></a>
@@ -32,7 +32,7 @@
 <br />
 
 > [!TIP]
-> **v4.3.0** runs one batch across multiple Gemini profiles and finds replies by task ID. [Run two accounts together](#run-two-accounts-together).
+> **v4.3.1** keeps Windows browsers alive across MCP reloads when permitted, waits for cold-start chat hydration before reading, and retains completed task/batch IDs across restarts. [Run two accounts together](#run-two-accounts-together).
 
 <br />
 
@@ -103,7 +103,7 @@ Run gemini_web_doctor to verify my Gemini Collab Chrome/Edge connection, login s
 
 ## Run two accounts together
 
-Version 4.3.0 adds per-item accounts in a single batch and ID lookup across profiles within the same MCP server. On v4.1 and v4.2, make separate task calls and pass the original account when polling.
+Version 4.3.0 adds per-item accounts in a single batch and ID lookup across profiles within the same MCP server, and v4.3.1 adds cold-start hydration waits, Windows Job breakaway launches, and post-restart completed task/batch metadata lookup. On v4.1 and v4.2, make separate task calls and pass the original account when polling.
 
 1. Call `gemini_web_accounts` with `{}`. The standard ports are 9333 for `default` and 9334–9336 for `account2`, `account3` and `account4`. An omitted `account` keeps the original profile and session file.
 2. Call `gemini_web_launch` with `{"account":"account2"}`. Sign in to the second Google account in that window. Keep one identity per profile. The alias identifies the browser profile, so check the signed-in identity yourself. The PowerShell launcher in Quick Start opens the default profile.

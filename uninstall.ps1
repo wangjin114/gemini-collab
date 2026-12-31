@@ -114,7 +114,7 @@ if ($RemoveSessions) {
   } else {
     Join-Path $env:USERPROFILE ".gemini\edge-gemini-sessions.json"
   }
-  foreach ($artifact in @($sessionsBase, "$sessionsBase.lock", "$sessionsBase.tasks")) {
+  foreach ($artifact in @($sessionsBase, "$sessionsBase.lock", "$sessionsBase.tasks", "$sessionsBase.history")) {
     Assert-PlainPath $artifact
     if (Test-Path -LiteralPath $artifact) {
       Remove-Item -LiteralPath $artifact -Recurse -Force -ErrorAction Stop

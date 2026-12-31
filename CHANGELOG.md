@@ -2,6 +2,12 @@
 
 All notable changes to **Gemini Collab** are documented in this file.
 
+## [4.3.1] - 2026-12-31
+
+- Wait for cold-navigated `/app/<id>` conversation turns and generated images to hydrate (`waitForChatHydrated`) before extracting text in `gemini_web_read_chat` or saving images in `gemini_web_save_assets`. Detect missing-conversation banners (`CHAT_NOT_FOUND`), sign-in/verification redirects (`auth_gate`), mid-poll navigation reloads, and empty hydration timeouts (`CHAT_NOT_LOADED`) instead of returning `ok: true` with an empty reply.
+- Launch dedicated Windows browsers via `server/windows-process.mjs` (`CreateProcessW` with `CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS` and explicit null stdio handles) so isolated Edge/Chrome instances outlive MCP server reloads whenever the host Job Object permits breakaway, without inheriting MCP stdio pipes or circumventing restrictive Job Objects.
+- Persist bounded (up to 30 per account), privacy-safe terminal task and batch receipts in per-account `.history/` directories (`0o700` dir, atomic `0o600` files, symlink-guarded in `accountEnv` and blocked from file/asset exports, zero prompts or response bodies). Preserve cross-account `task_id` and `batch_id` lookup across MCP restarts (returning `response: null`, `response_cached: false`, `recovered_from_history: true`, and validated `conversation_url` / `session_key` pointers), resolve crash-window collisions in favor of terminal receipts, handle mixed completed/interrupted batches cleanly, and remove `.history` under `uninstall.ps1 -RemoveSessions`.
+
 ## [4.3.0] - 2026-12-31
 
 - Run a single batch across profiles by specifying `account` on every task. Validate the batch before dispatch, allow dependencies within each profile, and merge ordered progress and cancellation without copying replies between accounts.

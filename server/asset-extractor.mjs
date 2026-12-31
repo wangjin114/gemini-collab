@@ -8,7 +8,7 @@ const MAX_IMAGES = 8;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const PREFIX_RX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
 const BLOCKED_DIR_SEGMENT_RX =
-  /(^|[\\/])(\.git|\.ssh|\.aws|\.kube|\.gnupg|\.git-credentials|collab-accounts|edge-gemini-profile|chrome-gemini-profile)([\\/]|$)/i;
+  /(^|[\\/])(\.git|\.ssh|\.aws|\.kube|\.gnupg|\.git-credentials|collab-accounts|edge-gemini-profile|chrome-gemini-profile|edge-gemini-sessions\.json\.(?:tasks|history|lock))([\\/]|$)/i;
 
 export function validateSafeAssetDir(dirPath) {
   if (typeof dirPath !== "string" || !dirPath.trim()) {

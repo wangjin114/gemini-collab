@@ -376,7 +376,7 @@ test("Pillar 4: MCP server exposes 18 annotated tools, emits notifications/progr
   const init = await call(1, "initialize", {
     protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "v4-test", version: "1" },
   });
-  assert.equal(init.result.serverInfo.version, "4.3.0");
+  assert.equal(init.result.serverInfo.version, "4.3.1");
   send({ method: "notifications/initialized", params: {} });
 
   const list = await call(2, "tools/list", {});
